@@ -262,6 +262,18 @@ impl RecordingManager {
             return Err(error.into());
         }
 
+        #[cfg(windows)]
+        if self.state.get_system_device().is_some() {
+            if let Some(capture) = self.capture_info() {
+                let state = Arc::downgrade(&self.state);
+                super::call_window::watch(capture.session_dir, move || {
+                    let state = state.upgrade()?;
+                    if !state.is_recording() { return None; }
+                    Some((state.get_recording_duration()?, state.is_paused()))
+                });
+            }
+        }
+
         // Start device monitoring to detect disconnects
         self.recording_saver.set_device_info(
             self.state.get_microphone_device().as_ref().map(|device|device.name.clone()),

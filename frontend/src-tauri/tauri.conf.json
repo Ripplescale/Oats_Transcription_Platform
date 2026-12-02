@@ -2,7 +2,7 @@
     "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
     "productName": "oats",
     "mainBinaryName": "xx",
-    "version": "0.8.12",
+    "version": "0.8.15",
     "identifier": "com.sttapp.local",
     "build": {
         "frontendDist": "../out",
@@ -118,7 +118,8 @@
             "icons/app_icon.ico"
         ],
         "resources": [
-            "templates/*.json"
+            "templates/*.json",
+            "resources/callhome/*"
         ],
         "externalBin": [
             "binaries/ffmpeg"

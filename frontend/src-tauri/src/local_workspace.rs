@@ -511,6 +511,12 @@ fn set_job_metadata_at(root: &Path, id: &str, parent: &str, job: &str, status: &
             let mut item=serde_json::json!({"source_track":segment["source_track"],"timestamp_kind":"audio_window",
                 "quality_flags":segment["quality_flags"],"alternative":segment["alternative"],
                 "recovery":segment["recovery"],"replaces_segment_ids":segment["replaces_segment_ids"]});
+            if segment["source_track"] == "system" && segment["live_speakers"].is_object() {
+                item["live_speakers"] = segment["live_speakers"].clone();
+            }
+            if segment["source_track"] == "system" && segment["call_speakers"].is_array() {
+                item["call_speakers"] = segment["call_speakers"].clone();
+            }
             if let Some(original)=segment["recognition_original"]["text"].as_str() {
                 if segment["alternative"]["promoted"]==true || segment["text"].as_str().map(|text|text!=original).unwrap_or(false) {
                     item["original_recognition_text"]=original.into();
@@ -1012,6 +1018,9 @@ mod tests {
         let saved=append_revision(&dir,0,serde_json::json!({"notes":"user notes","corrections":[]})).unwrap();
         let status=serde_json::json!({"profile":"trelis-10","workflow_role":"live-final","segments":[{
             "id":"chunk-one","text":"recovered speech","source_track":"system",
+            "call_speakers":[{"app":"Teams","name":"Priya","start":0.5,"end":1.1}],
+            "live_speakers":{"model":"ls-eend-callhome","slots":[1,2],"overlap":true,
+                "turns":[{"start":0.5,"end":1.1,"slots":[1,2]}]},
             "quality_flags":["retry_applied","needs_review"],
             "alternative":{"text":"recovered speech","promoted":true},
             "recognition_original":{"text":"जब जब जब जब जब जब जब जब जब जब जब जब"}
@@ -1022,6 +1031,8 @@ mod tests {
         assert_eq!(loaded["revision"],1);
         assert_eq!(loaded["segment_metadata"]["chunk-one"]["original_recognition_text"],status["segments"][0]["recognition_original"]["text"]);
         assert_eq!(loaded["segment_metadata"]["chunk-one"]["alternative"]["promoted"],true);
+        assert_eq!(loaded["segment_metadata"]["chunk-one"]["live_speakers"],status["segments"][0]["live_speakers"]);
+        assert_eq!(loaded["segment_metadata"]["chunk-one"]["call_speakers"],status["segments"][0]["call_speakers"]);
         let metadata_dir=dir.join("job-metadata");
         set_job_metadata_at(root.path(),"meeting-one","meeting-one","job-one",&status).unwrap();
         assert_eq!(latest_revision(&metadata_dir).unwrap().unwrap()["revision"],1);

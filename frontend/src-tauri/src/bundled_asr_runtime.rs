@@ -4,6 +4,9 @@ use std::{fs, io::Write, path::{Path, PathBuf}};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+// The installed model is shared by jobs. Only the small worker source is copied per job.
+pub(crate) static CALLHOME_MODEL: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
 const FILES: &[(&str, &[u8])] = &[
     ("worker.py", b"import runpy\nrunpy.run_module('sttbench.local_worker', run_name='__main__')\n"),
     ("models.json", include_bytes!("../../../stt_lab/models.json")),
@@ -12,6 +15,9 @@ const FILES: &[(&str, &[u8])] = &[
     ("sttbench/cli.py", include_bytes!("../../../stt_lab/sttbench/cli.py")),
     ("sttbench/execution.py", include_bytes!("../../../stt_lab/sttbench/execution.py")),
     ("sttbench/local_worker.py", include_bytes!("../../../stt_lab/sttbench/local_worker.py")),
+    ("sttbench/live_speakers.py", include_bytes!("../../../stt_lab/sttbench/live_speakers.py")),
+    ("sttbench/call_names.py", include_bytes!("../../../stt_lab/sttbench/call_names.py")),
+    ("sttbench/callhome.py", include_bytes!("../../../stt_lab/sttbench/callhome.py")),
     ("sttbench/manifest.py", include_bytes!("../../../stt_lab/sttbench/manifest.py")),
     ("sttbench/normalization.py", include_bytes!("../../../stt_lab/sttbench/normalization.py")),
     ("sttbench/reporting.py", include_bytes!("../../../stt_lab/sttbench/reporting.py")),
@@ -93,6 +99,9 @@ pub(crate) fn candidate_config(job: &Path, current: &Path) -> Result<PathBuf, St
     config["worker_script"] = Value::String(directory.join("worker.py").to_string_lossy().into_owned());
     config["registry_path"] = Value::String(directory.join("models.json").to_string_lossy().into_owned());
     config["worker_source_id"] = Value::String(id);
+    if let Some(model) = CALLHOME_MODEL.get() {
+        config["callhome_model"] = Value::String(model.to_string_lossy().into_owned());
+    }
     publish(&candidate, &serde_json::to_vec_pretty(&config).map_err(|e|e.to_string())?)?;
     Ok(candidate)
 }

@@ -9,6 +9,7 @@
       }
     },
     "resources": {
+      "resources/callhome": "resources/callhome",
       "templates": "templates",
       "binaries/onnxruntime": ".",
       "binaries/msvc-runtime": ".",
