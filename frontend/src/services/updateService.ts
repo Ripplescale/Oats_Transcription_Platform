@@ -15,7 +15,7 @@ export interface UpdateInfo {
   blocked_reason?: string | null;
 }
 type Invoke = <T>(command: string, args?: Record<string, unknown>) => Promise<T>;
-const CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
+export const UPDATE_CHECK_INTERVAL_MS = 30 * 60 * 1000;
 const CHECK_KEY = 'oats.updates.last-successful-check';
 const unavailable = (): UpdateInfo => ({ state: 'unconfigured', configured: false, current_version: '', downloaded_bytes: 0 });
 
@@ -47,7 +47,7 @@ export class UpdateService {
     let checked = this.lastCheckTime;
     try { checked = Math.max(checked, Number(window.localStorage.getItem(CHECK_KEY)) || 0); } catch {}
     const elapsed = this.now() - checked;
-    return checked > 0 && elapsed >= 0 && elapsed < CHECK_INTERVAL_MS;
+    return checked > 0 && elapsed >= 0 && elapsed < UPDATE_CHECK_INTERVAL_MS;
   }
   /** Each new app process checks again; repeated focus events share a short
    * in-memory debounce rather than yesterday's persisted background throttle. */

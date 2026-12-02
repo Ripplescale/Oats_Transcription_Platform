@@ -15,7 +15,8 @@ function fixture() {
     getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value), removeItem: key => values.delete(key) };
   const state = { values, localStorage, now: 100_000, calls: [], prepares: 0, listeners: {}, browserListeners: {}, timers: [], status: available(), fail: null, block: false };
   const browser = { localStorage, setTimeout: cb => { state.timers.push(cb); return state.timers.length; }, clearTimeout() {},
-    setInterval: () => 1, clearInterval() {}, addEventListener(name, callback) { state.browserListeners[name] = callback; },
+    setInterval: (callback, delay) => { state.interval = { callback, delay }; return 1; },
+    clearInterval: () => { state.interval = null; }, addEventListener(name, callback) { state.browserListeners[name] = callback; },
     removeEventListener(name, callback) { if (state.browserListeners[name] === callback) delete state.browserListeners[name]; } };
   function load(file, mocks = {}) {
     const scope = { exports: {}, require: name => mocks[name] ?? require(name), console, window: browser };
@@ -35,6 +36,7 @@ function fixture() {
   };
   const module = load('services/updateService.ts', { '@tauri-apps/api/core': { invoke: state.call }, '@/lib/update-safety': state.safety });
   state.Service = module.UpdateService;
+  state.checkInterval = module.UPDATE_CHECK_INTERVAL_MS;
   state.service = new module.UpdateService(state.call, async () => { state.prepares++; await state.safety.prepareForUpdateInstall(); }, () => state.now);
   return state;
 }
@@ -139,13 +141,15 @@ test('install rejects a different version and missing storage fails closed', asy
   assert.equal(f.calls.filter(x => x.command === 'updates_install').length, 0);
 });
 
-test('provider startup and notification perform metadata-only checks; details never starts download', async () => {
-  const f = fixture(); const notifications = []; let stopCount = 0;
-  const hook = f.load('hooks/useUpdateCheck.ts', { '@/services/updateService': { updateService: f.service } });
+test('a release published after startup is waiting on return from the tray until reviewed or dismissed', async () => {
+  const f = fixture(); let stopCount = 0;
+  f.status = { ...available(), state: 'idle', version: null };
+  const hook = f.load('hooks/useUpdateCheck.ts', { '@/services/updateService': { updateService: f.service, UPDATE_CHECK_INTERVAL_MS: f.checkInterval } });
   const Dialog = () => null;
+  const notification = f.load('components/UpdateNotification.tsx');
   const Provider = f.load('components/UpdateCheckProvider.tsx', {
     '@/hooks/useUpdateCheck': hook, '@/services/updateService': { updateService: f.service }, './UpdateDialog': { UpdateDialog: Dialog },
-    './UpdateNotification': { showUpdateNotification: (...args) => notifications.push(args) },
+    './UpdateNotification': notification,
     '@tauri-apps/api/event': { listen: async (name, callback) => { f.listeners[name] = callback; return () => { stopCount++; }; } },
   }).UpdateCheckProvider;
   let renderer;
@@ -153,17 +157,34 @@ test('provider startup and notification perform metadata-only checks; details ne
   assert.deepEqual(f.calls.map(x => x.command), ['updates_status']);
   await act(async () => { f.timers[0](); await flush(); });
   assert.deepEqual(f.calls.map(x => x.command), ['updates_status', 'updates_check']);
-  assert.equal(notifications.length, 1);
+  const notices = () => renderer.root.findAllByType(notification.UpdateNotification);
+  assert.equal(notices().length, 0);
+  assert.equal(f.interval.delay, 30 * 60_000);
   await act(async () => { f.browserListeners.focus(); await flush(); });
   assert.equal(f.calls.filter(x => x.command === 'updates_check').length, 1);
-  f.now += 60_001;
-  await act(async () => { f.browserListeners.focus(); await flush(); });
+  f.now += f.interval.delay;
+  f.status = available();
+  await act(async () => { f.interval.callback(); await flush(); });
   assert.equal(f.calls.filter(x => x.command === 'updates_check').length, 2);
-  await act(async () => { notifications[0][1](); await flush(); });
+  assert.equal(notices()[0].props.version, f.status.version);
+  f.now += 60_001;
+  await act(async () => { f.browserListeners['oats-main-window-opened'](); await flush(); });
+  assert.equal(f.calls.filter(x => x.command === 'updates_check').length, 3);
+  assert.equal(notices().length, 1);
+  const click = label => renderer.root.findAllByType('button').find(b => b.children.includes(label)).props.onClick();
+  await act(async () => { click('Later'); f.service.accept(f.status); });
+  assert.equal(notices().length, 0);
+  await act(async () => { f.status = { ...available(), version: '0.8.4' }; f.service.accept(f.status); });
+  assert.equal(notices()[0].props.version, '0.8.4');
+  await act(async () => { click('View update'); });
   assert.equal(renderer.root.findByType(Dialog).props.open, true);
+  assert.equal(notices().length, 0);
+  await act(async () => { renderer.root.findByType(Dialog).props.onOpenChange(false); });
+  assert.equal(notices().length, 0);
   assert.ok(f.calls.every(x => x.command === 'updates_status' || x.command === 'updates_check'));
   await act(async () => { renderer.unmount(); }); assert.equal(stopCount, 1);
   assert.deepEqual(Object.keys(f.browserListeners), []);
+  assert.equal(f.interval, null);
 });
 
 test('install preflight keeps dialog modal and non-dismissible until failure, without losing staged state', async () => {

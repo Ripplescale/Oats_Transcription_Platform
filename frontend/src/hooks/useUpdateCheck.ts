@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { updateService, type UpdateInfo } from '@/services/updateService';
+import { UPDATE_CHECK_INTERVAL_MS, updateService, type UpdateInfo } from '@/services/updateService';
 
 export function useUpdateCheck() {
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
@@ -19,13 +19,15 @@ export function useUpdateCheck() {
     void updateService.getStatus().catch(() => {});
     const resumed = () => { void checkOnOpen(); };
     const first = window.setTimeout(resumed, 3_000);
-    const daily = window.setInterval(() => { void checkForUpdates(); }, 24 * 60 * 60 * 1000);
+    const periodic = window.setInterval(resumed, UPDATE_CHECK_INTERVAL_MS);
     window.addEventListener('focus', resumed);
     window.addEventListener('online', resumed);
+    window.addEventListener('oats-main-window-opened', resumed);
     return () => {
-      window.clearTimeout(first); window.clearInterval(daily);
+      window.clearTimeout(first); window.clearInterval(periodic);
       window.removeEventListener('focus', resumed); window.removeEventListener('online', resumed);
+      window.removeEventListener('oats-main-window-opened', resumed);
     };
-  }, [checkForUpdates, checkOnOpen]);
+  }, [checkOnOpen]);
   return { updateInfo, isChecking: updateInfo?.state === 'checking', error, checkForUpdates };
 }

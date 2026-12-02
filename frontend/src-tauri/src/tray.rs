@@ -427,7 +427,7 @@ pub(crate) fn focus_main_window<R: Runtime>(app: &AppHandle<R>) {
             log::error!("Failed to focus main window: {}", e);
         }
 
-        if let Err(e) = window.eval("window.focus()") {
+        if let Err(e) = window.eval("window.focus(); window.dispatchEvent(new Event('oats-main-window-opened'))") {
             log::error!("Failed to focus main webview: {}", e);
         }
     } else {
