@@ -42,7 +42,7 @@ Record a call and take notes, or speak into the app where you are already writin
 - **Retry saved audio.** If recognition fails, retry the saved recording without asking everyone to repeat the call. Suspicious repetition and length-limited output can trigger bounded retries using surrounding audio or shorter pieces.
 - **Compare a fallback version.** Choose **Apex fallback** to reprocess saved audio into a separate Roman Hinglish transcript. Trelis output and its corrections remain available.
 - **Export or hand off.** Export TXT, Markdown or JSON, or prepare a transcript for Claude. You choose when to copy, attach and send it; oats does not automatically submit a summary request.
-- **Optionally review speakers.** Separately configured Community-1 speaker identification runs after a saved transcript is ready. It is not live speaker recognition and is not included in the complete setup.
+- **See who is speaking.** On Windows, Oats reads the active-speaker indicator in supported Teams and Zoom desktop meeting windows. When one name covers most of a Trelis transcript window, it appears on that window. Oats also estimates numbered speakers from computer audio. Expand a speaker label to see turn times and overlap. Quiet voices and interruptions can be missed. The optional Community-1 setup provides a second speaker review after the meeting.
 
 ### How transcription works
 
@@ -131,7 +131,7 @@ If a download is interrupted, reopen setup and choose the same download folder. 
 - **Local does not mean encrypted by oats.** Protection depends on Windows permissions, device encryption and your backup settings. Read the [privacy policy](PRIVACY_POLICY.md) for storage and retention details.
 - **Review important details.** Names, numbers, units, overlap and quiet speech can be wrong. A completed transcript means processing finished, not that a person verified it.
 - **Hardware affects timing.** Startup, model loading, retries and queued jobs add delay. Performance on one development laptop is not a guarantee for another PC or a long call. [Measurements and validation limits](docs/HOW_IT_WORKS.md#models-and-timing).
-- **Some integrations are outside the current release.** Outlook calendar sync, automatic meeting recaps, live individual speaker identification, screen video and shared workspaces are not enabled.
+- **Some integrations are outside the current release.** Outlook calendar sync, automatic meeting recaps, automatic identification by name, screen video and shared workspaces are not enabled.
 - **Managed PCs have their own policies.** The app uses signed updater artifacts, but corporate endpoint-security acceptance is separate from download/signature verification.
 
 ## Documentation and development

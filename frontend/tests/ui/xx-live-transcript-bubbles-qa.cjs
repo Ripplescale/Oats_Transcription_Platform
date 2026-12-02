@@ -80,7 +80,7 @@ async function main() {
     assert.equal(await page.evaluate(() => window.qaLiveEditor === document.querySelector('[aria-label="Live meeting notes"]')), true);
     assert.equal(await page.evaluate(() => window.qaCalls.filter(call => /start_.*(recording|transcription)/.test(call.command)).length), startsBeforeMode);
     assert.equal((await page.evaluate(() => window.qaCleanState())).recording, true);
-    await transcript.getByText('Left: computer audio · Right: microphone. Labels identify audio sources, not people.', { exact: true }).waitFor({ state: 'attached' });
+    await transcript.getByText('Computer audio appears on the left and microphone audio on the right. Speaker numbers are estimates for this meeting.', { exact: true }).waitFor({ state: 'attached' });
     assert.deepEqual(await transcript.locator('article').evaluateAll(rows => rows.map(row => row.dataset.segmentId)), raw.map(row => row.id));
     assert.deepEqual(await transcript.locator('.xx-transcript-message-text').allTextContents(), raw.map(row => row.text));
     await transcript.locator('article[data-segment-id="live-microphone"]').getByText('00:10', { exact: true }).waitFor({ state: 'attached' });

@@ -34,6 +34,7 @@ test('live bubbles render Roman fillers without changing the job or other Hindi'
   }] };
   const before = JSON.stringify(state);
   const { LiveTranscriptPanel } = load('components/LiveTranscriptPanel.tsx', {
+    '@/components/WindowSpeakers': load('components/WindowSpeakers.tsx', { '@/lib/transcript-workspace': workspace }),
     'lucide-react': { AudioLines: () => null, Check: () => null, Mic: () => null, NotebookPen: () => null },
     '@/contexts/LocalWorkflowContext': { useLocalWorkflow: () => ({ state }) },
     '@/contexts/RecordingStateContext': { useRecordingState: () => ({ isRecording: false, isPaused: false }) },

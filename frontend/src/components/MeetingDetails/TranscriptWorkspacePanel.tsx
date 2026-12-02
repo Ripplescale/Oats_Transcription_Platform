@@ -13,6 +13,7 @@ import { useLocalWorkflow } from '@/contexts/LocalWorkflowContext';
 import { isTerminalJob, isTrelisProfile, profileLabel, type WorkflowRole } from '@/lib/local-transcription-workflow';
 import { useRouter } from 'next/navigation';
 import { TranscriptProcessingChecks } from '@/components/TranscriptProcessingChecks';
+import { WindowSpeakers } from '@/components/WindowSpeakers';
 import { useDisplayMode, useDisplayModeScroll } from '@/contexts/DisplayModeContext';
 import { registerUpdateSaveGuard } from '@/lib/update-safety';
 
@@ -174,7 +175,7 @@ export function TranscriptWorkspacePanel({ meeting, review, hasMore, isLoadingMo
           </DropdownMenuContent>
         </DropdownMenu>
       </div>
-      {isDev && <p className="xx-transcript-source-help">Left: computer audio · Right: microphone. Labels identify audio sources, not people.</p>}
+      {isDev && <p className="xx-transcript-source-help">Computer audio appears on the left and microphone audio on the right. Speaker numbers are estimates for this meeting.</p>}
       {!!keptCorrections.length && <details className="text-xs leading-6 text-amber-800">
         <summary className="cursor-pointer">{keptCorrections.length} earlier {keptCorrections.length === 1 ? 'correction kept' : 'corrections kept'} for review</summary>
         <p className="mt-2">Recognition changed after these corrections were written. They are kept as reference and have not been applied to the selected transcript.</p>
@@ -226,7 +227,13 @@ export function TranscriptWorkspacePanel({ meeting, review, hasMore, isLoadingMo
             <button type="button" className="rounded px-1 -ml-1 font-mono text-[var(--xx-accent)] hover:bg-[var(--xx-canvas)] focus-visible:outline focus-visible:outline-2 disabled:opacity-40" disabled={!playablePath || segment.audio_start_time == null} onClick={() => seek(segment.audio_start_time!)} title="Play from this segment boundary">{recordingTime(segment.audio_start_time)}</button>
             {isDev && metadata?.recovery?.method === 'context_window_retry' && segment.audio_end_time != null && <span className="font-mono -ml-1">–{recordingTime(segment.audio_end_time)}</span>}
             {isDev && <span className="xx-transcript-source-label" title="Recording source; this label does not identify a person.">{sourceLabel}</span>}
-            {segment.speaker_id && <span>{segment.speaker_id}</span>}
+            {segment.speaker_id ? <span>{review.workspace.speaker_names?.[segment.speaker_id] || segment.speaker_id}</span>
+              : channel === 'system' && speakers?.speaker_candidates.length
+                && (!metadata?.call_speakers?.length || speakers.speaker_candidates.some(id => review.workspace.speaker_names?.[id]))
+                ? <span title="Post-call speaker estimate for this audio window">
+                {speakers.speaker_candidates.map(id => review.workspace.speaker_names?.[id] || id).join(', ')}{speakers.has_overlap && ' · overlap'}
+              </span> : channel === 'system' && <WindowSpeakers estimate={metadata?.live_speakers}
+                observed={metadata?.call_speakers} duration={(segment.audio_end_time ?? 0) - (segment.audio_start_time ?? 0)} />}
             {corrected && <span className="text-emerald-700">Corrected</span>}
             {isDev && (!!metadata?.quality_flags?.length || metadata?.recovery?.requires_review) && <span className="text-amber-700">Review suggested</span>}
             <button type="button" aria-label="Edit" title="Edit transcript text" className={`ml-auto inline-flex items-center gap-1 rounded px-2 py-1 text-[var(--xx-accent)] hover:bg-[var(--xx-canvas)] focus-visible:outline focus-visible:outline-2 disabled:opacity-40${isDev ? '' : ' xx-transcript-edit'}`} disabled={!review.loaded || review.saving || editing !== null} onClick={() => { setEditing({ ...segment }); setDraft(text); }}><Pencil size={11} aria-hidden="true" />{isDev && 'Edit'}</button>

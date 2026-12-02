@@ -99,6 +99,7 @@ function prepareStage(root, version) {
   // Replace the complete stage resource map; JSON config overlays merge object
   // entries and cannot reliably subtract a workstation-specific resource.
   windows.bundle.resources = {
+    'resources/callhome': 'resources/callhome',
     templates: 'templates', 'binaries/onnxruntime': '.', 'binaries/msvc-runtime': '.',
     'INSTALL-WINDOWS.txt': 'INSTALL-WINDOWS.txt',
     'scripts/dictation_worker.py': 'dictation_worker.py',

@@ -27,6 +27,9 @@ export interface TranscriptRecovery {
 }
 
 export interface TranscriptSegmentMetadata {
+  call_speakers?: { app: 'Teams' | 'Zoom'; name: string; start: number; end: number }[];
+  live_speakers?: { model: 'ls-eend-callhome'; slots: number[]; overlap: boolean;
+    turns?: { start: number; end: number; slots: number[] }[] };
   source_track?: string;
   timestamp_kind?: string;
   quality_flags?: string[];
@@ -198,6 +201,10 @@ export function makeTranscriptExport(
     presentation_normalized: !hasTranscriptCorrection(segment, workspace.corrections) && effectiveText(segment, workspace.corrections, workspace.segment_metadata?.[segment.id]) !== segment.text,
     source_track: segment.source_track ?? workspace.segment_metadata?.[segment.id]?.source_track ?? null,
     speaker_id: segment.speaker_id ?? null,
+    ...(workspace.segment_metadata?.[segment.id]?.call_speakers
+      ? { call_speakers: workspace.segment_metadata[segment.id].call_speakers } : {}),
+    ...(workspace.segment_metadata?.[segment.id]?.live_speakers
+      ? { live_speakers: workspace.segment_metadata[segment.id].live_speakers } : {}),
     quality_flags: workspace.segment_metadata?.[segment.id]?.quality_flags ?? [],
     retry_alternative: workspace.segment_metadata?.[segment.id]?.alternative ?? null,
     original_recognition_text: workspace.segment_metadata?.[segment.id]?.original_recognition_text ?? null,

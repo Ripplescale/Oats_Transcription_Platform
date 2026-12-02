@@ -118,7 +118,8 @@
             "icons/app_icon.ico"
         ],
         "resources": [
-            "templates/*.json"
+            "templates/*.json",
+            "resources/callhome/*"
         ],
         "externalBin": [
             "binaries/ffmpeg"

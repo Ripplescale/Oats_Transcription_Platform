@@ -1,5 +1,8 @@
 #[path = "../../src/audio/durable_capture.rs"]
 pub mod durable_capture;
+#[cfg(all(test, windows))]
+#[path = "../../src/audio/call_window.rs"]
+mod call_window;
 // Compile the production state machine too, substituting only the opaque
 // device handle. These tests never open a microphone or a speaker.
 #[cfg(test)]
