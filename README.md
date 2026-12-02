@@ -131,7 +131,7 @@ If a download is interrupted, reopen setup and choose the same download folder. 
 - **Local does not mean encrypted by oats.** Protection depends on Windows permissions, device encryption and your backup settings. Read the [privacy policy](PRIVACY_POLICY.md) for storage and retention details.
 - **Review important details.** Names, numbers, units, overlap and quiet speech can be wrong. A completed transcript means processing finished, not that a person verified it.
 - **Hardware affects timing.** Startup, model loading, retries and queued jobs add delay. Performance on one development laptop is not a guarantee for another PC or a long call. [Measurements and validation limits](docs/HOW_IT_WORKS.md#models-and-timing).
-- **Some integrations are outside the current release.** Outlook calendar sync, automatic meeting recaps, automatic identification by name, screen video and shared workspaces are not enabled.
+- **Other integrations.** Outlook calendar sync, automatic meeting recaps, voiceprint identification, screen video and shared workspaces are outside the current release.
 - **Managed PCs have their own policies.** The app uses signed updater artifacts, but corporate endpoint-security acceptance is separate from download/signature verification.
 
 ## Documentation and development
