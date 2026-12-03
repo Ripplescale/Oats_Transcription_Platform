@@ -156,22 +156,7 @@ async function main() {
       segment_count: result.segments.length, imported_segments: rows.transcripts.length, backlog_seconds: result.backlog_seconds };
     assert(page.url().includes(encodeURIComponent(run.transcriptMeetingId)), 'Stop should automatically open the saved meeting');
     checked('Meeting creation, live-worker startup, completed transcription and transcript import all occurred automatically');
-    const speakerSetup = await invoke('get_speaker_setup_status');
-    if (speakerSetup.available && speakerSetup.enabled !== false) {
-      const speakerDeadline = Date.now() + 180000;
-      while (Date.now() < speakerDeadline) {
-        run = (await workflowState()).runs?.find(item => item.capture.session_id === capture.session_id);
-        if (run?.speakerJob?.job_id) {
-          const status = await invoke('get_speaker_job_status', { jobId: run.speakerJob.job_id });
-          report.automatic_speakers = { job_id: status.job_id, state: status.state, error: status.error,
-            speaker_count: status.result?.speakers?.length, turn_count: status.result?.turns?.length };
-          if (['complete', 'failed', 'stopped'].includes(status.state)) break;
-        }
-        await pause(1000);
-      }
-      assert.equal(report.automatic_speakers?.state, 'complete', 'Configured post-call speakers should run automatically');
-      checked('Configured speaker identification started automatically after transcription and completed');
-    }
+    assert.equal(run.speakerJob, undefined, 'A new recording should not start a post-call speaker job');
     await page.screenshot({ path: path.join(output, 'after-capture.png'), fullPage: true });
     report.state = 'complete';
   } catch (error) {

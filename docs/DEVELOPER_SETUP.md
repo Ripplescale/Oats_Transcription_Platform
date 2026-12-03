@@ -14,7 +14,7 @@ The install includes the desktop application, FFmpeg, and required Microsoft C++
 2. Choose the call language and Trelis chunk duration: **5, 10, or 20 seconds**. New settings use **10 seconds**, and saved choices are retained. OpenVINO GPU FP16 preserves original Hindi/English script. Model loading adds startup time; each update takes a window plus processing time. Repetition or a reached generation limit first triggers a retry with up to 30 seconds of surrounding audio. If usable text and neighboring speech cannot both be preserved, the original window gets a bounded fallback in pieces of at most 5 seconds. A completed, nonempty combined fallback becomes the displayed and copied text even if repetition remains. Originals and attempts stay available for review.
 3. Select a project, then click **New note** at the top right. This immediately starts microphone and system-audio recording and opens a blank notes editor. Notes autosave; the **Transcript** control beside the recording controls reveals live text. For a short test, choose **Finish recording** and let the same job finish remaining audio; there is no second full pass. Check playback and the transcript before relying on a longer call.
 4. If Trelis needs attention, choose **Use Apex fallback**. The app pauses Trelis after its current window and imports its last output before Apex replays the saved audio as a separate version. GPU errors are shown, without a silent Trelis CPU fallback.
-5. Review the transcript and edit text or speakers where needed. “Final transcript” means processing completed, not that a person checked it. Copy/export into Claude only when you want to review and send it yourself.
+5. Review the transcript, correct text as needed, and check speaker labels against the recording. “Final transcript” means processing completed. Copy/export into Claude only when you want to review and send it yourself.
 
 Trelis live text may lag or be incomplete. Its raw output and checkpoint remain available if you switch to Apex. Corrections and notes stay with the version you edited; they are not silently copied between models. Additional manual versions remain available through Tools.
 
@@ -126,18 +126,7 @@ After checking the candidate and stopping capture and worker processes, activate
   --data-root $sttRoot --export-source $verifiedExport --python $ovPython --activate
 ```
 
-Activation must retain the original CPU configuration for older jobs and Apex's separate engine. Keep the source checkpoint, export hashes, and environment setup report. Test the actual app's two-track recording-to-transcript path, fallback, recovery, and corrections before treating the installation as qualified. GPU model startup is additional to warm processing; quiet input, two active tracks, retries, and speaker processing can change elapsed time substantially. See [the benchmark limits](HOW_IT_WORKS.md#models-and-timing).
-
-## Optional speaker identification
-
-Follow [Community-1 setup](../stt_lab/SPEAKER_SETUP.md). Accept access conditions on the model publisher's page using your own Hugging Face account, then authenticate through the local token prompt:
-
-```powershell
-.\stt_lab\tools\login_speaker_model.ps1
-.\stt_lab\tools\setup_speakers.ps1 -DataRoot $sttRoot
-```
-
-Do not put the token in a command argument, repository file, chat, or screenshot. A read token does not grant access until the account has accepted the model conditions. The helper uses an isolated environment, verifies downloaded artifacts, and performs an offline deployment check before publishing `speaker-runtime.json`. Speaker accuracy still needs listening-based validation. Omitting this optional setup does not prevent ASR.
+Activation must retain the original CPU configuration for older jobs and Apex's separate engine. Keep the source checkpoint, export hashes, and environment setup report. Test the actual app's two-track recording-to-transcript path, fallback, recovery, and corrections before treating the installation as qualified. GPU model startup is additional to warm processing. Quiet input, two active tracks, and retries can change elapsed time substantially. See [the benchmark limits](HOW_IT_WORKS.md#models-and-timing).
 
 ## Building the Windows application
 

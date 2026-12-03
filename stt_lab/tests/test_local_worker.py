@@ -1006,6 +1006,42 @@ class LocalWorkerTests(unittest.TestCase):
                 with worker.job_lock(path): self.fail('Second writer entered')
         with worker.job_lock(path): pass
 
+    def test_preloaded_worker_uses_the_dispatched_job_snapshot(self):
+        registry = self.root/'models.json'
+        spec = {'id':'trelis', 'decoding':{}}
+        runtime = {'backend':'openvino', 'device':'GPU'}
+        write_json(registry, {'models':[spec]})
+        config = self.root/'startup.json'
+        write_json(config, {'registry_path':str(registry), 'models':{'trelis':runtime}})
+        job = self.root/'meeting with spaces'; job.mkdir()
+        snapshot, request = job/'runtime-snapshot.json', job/'request.json'
+        handoff = self.root/'handoff.json'
+        events = []
+
+        for preload_succeeded in (True, False):
+            def load(preload_spec, preload_runtime):
+                self.assertEqual((preload_spec, preload_runtime), (spec, runtime))
+                self.assertFalse((job/'status.json').exists())
+                events.append('load')
+                write_json(handoff, {'config':str(snapshot), 'request':str(request)})
+                return {'status':'ok' if preload_succeeded else 'failed', 'error':'synthetic fallback'}
+
+            def execute(job_config, job_request):
+                self.assertEqual((job_config, job_request), (snapshot, request))
+                events.append('run')
+                return 0
+
+            with patch.object(worker, 'disable_network'), patch.object(worker, 'parent_alive', return_value=True), \
+                 patch.object(worker, 'warmup', side_effect=load), patch.object(worker, 'run_job', side_effect=execute):
+                self.assertEqual(worker.prewarm_then_run(config, handoff), 0)
+            self.assertEqual(events[-2:], ['load', 'run'])
+            handoff.unlink()
+
+        with patch.object(worker, 'disable_network'), patch.object(worker, 'parent_alive', return_value=False), \
+             patch.object(worker, 'warmup', return_value={'status':'ok'}), patch.object(worker, 'run_job') as execute:
+            self.assertEqual(worker.prewarm_then_run(config, handoff), 0)
+            execute.assert_not_called()
+
     def test_gpu_warmup_emits_no_transcript_and_failure_keeps_audio(self):
         row = self.chunk(0, np.zeros(16000))
         self.journal([row, {'kind':'capture_stopped','at_seconds':1}, {'kind':'capture_finalized'}])

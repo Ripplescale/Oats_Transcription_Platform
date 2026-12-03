@@ -1,6 +1,6 @@
 # How oats works
 
-oats keeps audio as the source of truth and treats transcripts as editable interpretations of it. Tauri/Rust manages the desktop and capture; Next.js/React provides the interface; SQLite stores meeting metadata. Separate Python workers run local ASR and optional speakers.
+oats keeps audio as the source of truth and treats transcripts as editable interpretations of it. Tauri/Rust manages the desktop and capture; Next.js/React provides the interface; SQLite stores meeting metadata. A Python worker runs local ASR.
 
 ## From recording to transcript
 
@@ -9,8 +9,8 @@ oats keeps audio as the source of truth and treats transcripts as editable inter
 3. **Write while oats listens.** Notes autosave independently. Open the transcript with the microphone/up-arrow control when you want to check it. A compatible OpenVINO GPU supports transcription during recording; a CPU Trelis runtime waits until you finish or recover the recording. Computer audio appears in chat bubbles on the left and microphone audio on the right, in the existing transcript order. Numbered speaker estimates appear on computer-audio windows. Expand a label to see when each voice was active. Older text without a known source stays neutral. Choose Trelis windows of 5, 10, or 20 seconds; new settings default to 10 seconds. Whole quiet microphone windows are omitted before speech detection and inference, as described below. A conservative Silero gate checks retained Trelis windows and retains uncertain speech. Trelis preserves the original Hindi/English script, with a small set of unambiguous hesitation fillers displayed in Roman script.
 4. **Stop and finish remaining audio.** In live GPU mode, stopping capture lets the same Trelis job drain its backlog and process the final partial window; there is no second full pass. CPU or deferred mode starts Trelis on the saved recording after capture finishes. The display changes to Final transcript on completion. “Final” means processing finished, not human verification.
 5. **Recover suspicious output.** Long repeated phrases or a reached generation limit trigger a retry using a neighborhood of up to 30 seconds. While recording, the app waits for the needed following audio and keeps the original text visible as provisional. A clean, nonempty retry replaces its covered range. Any untouched part of a neighboring window is transcribed separately, so the replacement neither duplicates that range nor guesses which words to trim. If that cannot be completed reliably, the app retries the original window in pieces of at most 5 seconds. A completed, nonempty combined fallback becomes the displayed and copied text even if repetition remains. Failed or entirely empty fallbacks retain the original. Every recovery remains marked for review, with originals and attempts preserved.
-6. **Review speakers.** Optional Community-1 runs after that recording and its transcription complete. Speaker labeling for a finished call can continue while Trelis transcribes your next call. Turns are mapped to transcript windows, overlapping candidates remain explicit, and manual names survive reconciliation. When a window has a reviewed speaker assignment, the saved transcript shows that assignment.
-7. **Keep notes or hand off.** Review the transcript, edit text, name speakers, add notes, and play the related audio. Trelis remains the primary version; an explicitly requested Apex fallback has its own notes and corrections. Export or hand the selected version to Claude yourself.
+6. **Review speakers.** Computer-audio windows can show names from supported Windows meeting apps and numbered estimates from the audio. For earlier meetings with saved post-call speaker groups, the Speakers panel in Meeting tools still shows the timeline and lets you edit those names.
+7. **Keep notes or hand off.** Review the transcript, edit text, add notes, and play the related audio. Trelis remains the primary version; an explicitly requested Apex fallback has its own notes and corrections. Export or hand the selected version to Claude yourself.
 
 ```mermaid
 flowchart LR
@@ -23,8 +23,6 @@ flowchart LR
     I --> J[Apex replays saved audio as a separate version]
     B --> J
     J --> E2[Retained Apex fallback]
-    E --> S[Optional post-call speakers]
-    E2 --> S
     E --> F[Corrections, notes, playback and export]
     E2 --> F
     F --> G[User-controlled Claude handoff]
@@ -76,26 +74,13 @@ The app can also offer a shorter retry when there is substantial audio but surpr
 
 The adapter preserves Trelis's custom mixed-code prefix, greedy decoding, 440-token generation limit, and original script. The FP16 export retains the original tokenizer and vocabulary; no INT8 conversion or transliteration is used. The GPU is selected explicitly, and a GPU failure is visible rather than silently changing to CPU. Apex uses its documented English/transcribe decoding profile for Roman output. Exact model revisions are in [`models.json`](../stt_lab/models.json); local configurations record paths and runtime settings.
 
-A chunk duration is a processing unit, not a guarantee that an update appears immediately when its audio ends. Compute and queueing add delay; loading and compiling the GPU model adds startup time. Separate microphone and system tracks require separate inference requests. A call with two fully processed tracks can cost approximately twice a single-track engine run before retries or speakers are added. Segment times identify source-window boundaries, not validated word-level alignments.
+A chunk duration is a processing unit, not a guarantee that an update appears immediately when its audio ends. Compute and queueing add delay; loading and compiling the GPU model adds startup time. Separate microphone and system tracks require separate inference requests. A call with two fully processed tracks can cost approximately twice a single-track engine run before retries. Segment times identify source-window boundaries, not validated word-level alignments.
 
 ### Transcription and speaker labeling together
 
 During a Windows recording, Oats checks the Teams and Zoom desktop meeting windows for an explicit speaking indicator. Two matching readings from the same window establish an interval. The capture folder stores the displayed name, app and interval. Pausing, losing the indicator or observing multiple active speakers breaks the interval. Trelis clips those intervals to each computer-audio window. A name appears in its heading when the app showed that person for more than half the window. Expand the heading for observed names, times and estimated audio overlap. The desktop reader currently recognizes English-language indicators and supported Teams tile layouts. Browser calls and unsupported layouts use the audio-based estimates.
 
 Trelis meeting jobs also run the bundled LS-EEND CALLHOME model locally on a single CPU inference thread. It reads the committed computer-audio track. Each transcript window can list several estimated voices, and simultaneous activity is marked as overlap. Numbers start fresh each meeting. Labels follow the Trelis window cadence, including deferred transcription on CPU-only setups. Missing or slow speaker inference can leave a window unlabeled while recording and transcription continue.
-
-The scheduler allows one transcription worker and one CPU speaker-labeling worker
-to run together. A previous call's speaker job therefore does not reserve the
-transcription slot needed by a new recording. A second transcription job waits
-for the first transcription process to exit; a second speaker job waits for the
-first speaker process to exit. Each speaker job still needs its own completed,
-saved transcript before it can start.
-
-On Windows, speaker workers run at below-normal process priority. They still
-share CPU time and memory with transcription, so concurrent operation does not
-guarantee unchanged live latency. Dictation and idle-model preparation retain
-their exclusive speech-work checks. Installation and recording-storage cleanup
-also wait for both types of worker to finish.
 
 The isolated acceleration experiment on an Intel Ultra 7 268V / Arc 140V laptop found:
 
@@ -107,7 +92,7 @@ The integrated adapter in its independent deployment environment also matched al
 
 The replay **did not pass the strict timing gate**. First text appeared at 49.8 seconds, with 44.5 seconds spent verifying/importing/loading/compiling the model. Window-end delay was 8.5 seconds at the median and 29.8 seconds at the 95th percentile; the oldest audio in a window had a 49.8-second 95th-percentile delay. Both tracks also exceeded the test's late-delay slope threshold. This did not establish a continuously growing queue: every pair after the initial window finished before the next pair was due, and completed-window backlog repeatedly cleared. Full completion is evidence of throughput and checkpoint integrity, not a passing live-latency result. Startup and variable inference time remain visible limitations; neither a 5–15-second speech-to-display target nor 90-minute stability is qualified.
 
-The earlier single-track warm extrapolation of roughly 12–15 minutes for a 90-minute recording, or 24–30 minutes for two fully processed tracks, remains only a planning estimate before startup, retries and speakers. The live workflow normally finishes only the remaining queued audio after stop, so a full post-call estimate does not describe its usual behavior. These engine-study measurements predate the conservative speech gate and the 5/10-second profiles.
+The earlier single-track warm extrapolation of roughly 12–15 minutes for a 90-minute recording, or 24–30 minutes for two fully processed tracks, remains only a planning estimate before startup and retries. The live workflow normally finishes only the remaining queued audio after stop, so a full post-call estimate does not describe its usual behavior. These engine-study measurements predate the conservative speech gate and the 5/10-second profiles.
 
 Silero checks each microphone and system window independently on CPU in 512-sample frames at 16 kHz (32 milliseconds), including an analysis-only amplified pass to protect quiet speech. New worker candidates use the verified 6.2.3 ONNX asset with its additional 64-sample context; earlier job snapshots retain their original model. The analysis gain targets a peak amplitude of 0.25: `min(1000, max(1, 0.25 / original_peak))`. This uses the loudest sample, not an estimate of the noise floor. It skips a window only when both passes remain below the conservative threshold of 0.15; one frame at or above that threshold keeps the full window, with no minimum speech-duration requirement. Missing models, unsupported interfaces, or detection errors retain the audio and attach a warning. The ASR waveform is not amplified or denoised by this gate. Setup copies a verified ONNX asset into a durable model directory, from a supplied local file or explicit provisioning download; inference never downloads it.
 
@@ -115,7 +100,7 @@ Chunk boundaries and decoding can affect omissions and repetition. Language bias
 
 ## Handoff, queueing, and recovery
 
-One transcription worker and one speaker worker can run together. In live GPU mode, stopping capture leaves Trelis running until the saved audio is finished. In CPU or deferred mode, capture finishes before the Trelis job starts. Pausing transcription or choosing Apex fallback is a separate graceful request: the current inference must finish, its output must be saved/imported, and the process must exit before another worker of the same type takes its slot. A saved terminal checkpoint alone does not prove that model teardown is finished.
+In live GPU mode, stopping capture leaves Trelis running until the saved audio is finished. In CPU or deferred mode, capture finishes before the Trelis job starts. Pausing transcription or choosing Apex fallback lets the current inference finish, saves and imports its output, and waits for the process to exit before the next transcription worker starts. A saved terminal checkpoint alone does not prove that model teardown is finished.
 
 When calls happen back-to-back, capture continues even if an earlier worker is busy. Trelis starts when the slot is available and uses the saved recording, even if the call has already ended. This keeps recording independent of inference without claiming immediate live updates for every queued call.
 

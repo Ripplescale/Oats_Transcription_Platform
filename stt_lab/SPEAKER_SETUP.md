@@ -1,4 +1,6 @@
-# Optional local speaker identification
+# Historical Community-1 qualification setup
+
+These setup steps document older Oats builds and standalone lab qualification. Current Oats builds have retired the optional post-call speaker worker. Saved labels and timelines remain available in the meeting workspace.
 
 The app's post-call speaker stage uses a separate Python environment. It does not
 change Apex or Trelis dependencies, transcript text, or the original recording.

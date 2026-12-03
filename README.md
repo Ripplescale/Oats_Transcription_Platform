@@ -32,7 +32,8 @@ Record a call and take notes, or speak into the app where you are already writin
 - **Capture both sides of a call.** Microphone and computer audio are recorded separately, with timing information for playback and recovery.
 - **Write while recording.** Notes autosave independently of transcription. You can return to Home and browse other notes while a meeting continues recording.
 - **Choose when to transcribe.** A compatible Intel GPU supports Trelis updates during recording. CPU mode prepares the Trelis transcript after you finish recording; deferred processing is also available.
-- **Choose a processing window.** Trelis supports 5, 10 or 20-second windows, with 10 seconds as the default for new settings. Loading, inference and queued work add delay beyond that window length.
+- **Get the first transcript sooner.** On a compatible Windows Intel GPU, oats starts loading Trelis in the background when the app opens. The first meeting can use that worker even if loading is still in progress.
+- **Choose a processing window.** Trelis supports 5, 10 or 20-second windows, with 10 seconds as the default for new settings. During a live call, the window length determines how much audio oats collects before each pass. Model loading and inference can add time.
 - **Start from a call prompt.** Supported Zoom and Teams desktop activity can show **Record call / Dismiss**. You decide whether to record; oats does not automatically join or record a meeting. [Detection coverage](docs/MEETING_DETECTION.md).
 
 ### Review and reuse the conversation
@@ -42,7 +43,7 @@ Record a call and take notes, or speak into the app where you are already writin
 - **Retry saved audio.** If recognition fails, retry the saved recording without asking everyone to repeat the call. Suspicious repetition and length-limited output can trigger bounded retries using surrounding audio or shorter pieces.
 - **Compare a fallback version.** Choose **Apex fallback** to reprocess saved audio into a separate Roman Hinglish transcript. Trelis output and its corrections remain available.
 - **Export or hand off.** Export TXT, Markdown or JSON, or prepare a transcript for Claude. You choose when to copy, attach and send it; oats does not automatically submit a summary request.
-- **See who is speaking.** On Windows, Oats reads the active-speaker indicator in supported Teams and Zoom desktop meeting windows. When one name covers most of a Trelis transcript window, it appears on that window. Oats also estimates numbered speakers from computer audio. Expand a speaker label to see turn times and overlap. Quiet voices and interruptions can be missed. The optional Community-1 setup provides a second speaker review after the meeting.
+- **See who is speaking.** On Windows, Oats reads the active-speaker indicator in supported Teams and Zoom desktop meeting windows. When one name covers most of a Trelis transcript window, it appears on that window. Oats also estimates numbered speakers from computer audio. Expand a speaker label to see turn times and overlap. Quiet voices and interruptions can be missed.
 
 ### How transcription works
 

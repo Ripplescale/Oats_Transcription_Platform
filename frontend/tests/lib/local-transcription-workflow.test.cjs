@@ -42,7 +42,7 @@ test('same-count context recovery revision reimports the selected text and survi
 function fixture(previous) {
   const calls = [], imports = [], stops = [], jobs = new Map(), speakers = new Map(), meetings = new Map(), bindings = new Map();
   const importFailures = new Set(), startFailures = new Set();
-  let nextJob = 0, nextSpeaker = 0, stopFailures = 0, speakersEnabled = false, startGate, speakerStartGate, deletionGate, deletionError, profileGate, runtimeTiming='during-recording';
+  let nextJob = 0, stopFailures = 0, startGate, deletionGate, deletionError, profileGate, runtimeTiming='during-recording';
   const dependencies = {
     invoke: async (command, args = {}) => {
       calls.push({ command, args: clone(args) });
@@ -100,15 +100,7 @@ function fixture(previous) {
         bindings.set(id, args.jobId);
         return { meeting_id: id };
       }
-      if (command === 'get_speaker_setup_status') return { available: speakersEnabled, enabled: speakersEnabled };
-      if (command === 'start_speaker_identification') {
-        const job = { job_id: `speaker-${++nextSpeaker}`, state: 'diarizing', transcriptionJobId: args.transcriptionJobId };
-        speakers.set(job.job_id, job);
-        if (speakerStartGate) await speakerStartGate;
-        return clone(job);
-      }
       if (command === 'get_speaker_job_status') return clone(speakers.get(args.jobId));
-      if (command === 'retry_speaker_identification') { speakers.get(args.jobId).state = 'diarizing'; return clone(speakers.get(args.jobId)); }
       throw new Error(command);
     },
     changed: () => {}, imported: id => imports.push(id), stopped: (id, error) => stops.push({ id, error }),
@@ -131,9 +123,7 @@ function fixture(previous) {
     status: (run, values) => Object.assign(jobs.get(run.job.job_id), clone(values)),
     failImport: (run, fail = true) => fail ? importFailures.add(run.job.job_id) : importFailures.delete(run.job.job_id),
     failStart: (role, fail = true) => fail ? startFailures.add(role) : startFailures.delete(role), failStops: count => { stopFailures = count; },
-    enableSpeakers: () => { speakersEnabled = true; result.workflow.state.speakerSetup = undefined; },
     gateStarts: promise => { startGate = promise; },
-    gateSpeakerStarts: promise => { speakerStartGate = promise; },
     gateDeletion: promise => { deletionGate = promise; },
     failDeletion: error => { deletionError = error; },
     gateProfiles: (promise,timing='after-recording') => {profileGate=promise;runtimeTiming=timing;},
@@ -440,16 +430,17 @@ test('failed graceful stop remains visible, is not flooded, and can be retried o
   await finishDraft(f); assert.ok(f.final().job);
 });
 
-test('speakers run only for completed Final, never Draft, and failed speakers do not loop', async () => {
-  const f = fixture(); f.enableSpeakers(); await f.startLegacyCapture(capture);
-  f.status(f.draft(), { state: 'complete', segments: [segment()] }); await f.workflow.captureStopped(capture);
-  assert.equal(f.count('start_speaker_identification'), 0);
-  f.status(f.final(), { state: 'complete', segments: [segment('final-segment')] }); await f.workflow.tick(); await f.workflow.tick();
-  assert.equal(f.count('start_speaker_identification'), 1);
-  const speakerCall = f.calls.find(call => call.command === 'start_speaker_identification');
-  assert.equal(speakerCall.args.transcriptionJobId, f.final().job.job_id);
-  f.speakers.get(f.final().speakerJob.job_id).state = 'failed'; await f.workflow.tick(); await f.workflow.tick();
-  assert.equal(f.count('start_speaker_identification'), 1);
+test('finishing a transcript skips retired speaker setup and processing', async () => {
+  const f = fixture();
+  await f.startLegacyCapture(capture);
+  f.status(f.draft(), { state: 'complete', segments: [segment()] });
+  await f.workflow.captureStopped(capture);
+  f.status(f.final(), { state: 'complete', segments: [segment('final-segment')] });
+  await f.workflow.tick();
+
+  assert.equal(f.final().importedState, 'complete');
+  assert.equal(f.final().importedCount, 1);
+  assert.ok(f.calls.every(call => !call.command.includes('speaker')));
 });
 
 test('stopping while native start is in flight never mistakes the started Draft for skipped', async () => {
@@ -624,49 +615,25 @@ test('interrupted Trelis capture requires recovery and never silently resumes a 
   assert.equal(f.count('resume_local_transcription'), 1); assert.equal(f.count('start_local_transcription'), 1);
 });
 
-test('speaker processing waits for recording to end and the completed primary to be imported', async () => {
-  const f = fixture(); f.enableSpeakers(); await f.workflow.captureStarted(capture);
-  f.status(f.live(), { state: 'complete', segments: [segment()] }); await f.workflow.tick();
-  assert.equal(f.count('start_speaker_identification'), 0); await f.workflow.captureStopped(capture);
-  assert.equal(f.count('start_speaker_identification'), 1);
+test('a completed speaker result from before retirement is imported after reload', async () => {
+  const f = fixture();
+  await f.workflow.captureStarted(capture);
+  await f.workflow.captureStopped(capture);
+  f.status(f.live(), { state: 'complete', segments: [segment('final-speaker-segment')] });
+  await f.workflow.tick();
+  const oldJob = { job_id: 'speaker-legacy', state: 'diarizing' };
+  f.live().speakerJob = oldJob;
+  f.speakers.set(oldJob.job_id, { ...oldJob, state: 'complete' });
+  f.reload();
+  await f.workflow.refreshAfterReload(null);
+
+  assert.equal(f.live().speakerJob.state, 'complete');
+  assert.equal(f.imports.at(-1), f.live().transcriptMeetingId);
+  assert.deepEqual(f.calls.map(call => call.command).filter(command => command.includes('speaker')), ['get_speaker_job_status']);
 });
 
-test('a previous call speaker job overlaps the next live transcript and queues the next speakers', async () => {
-  const f = fixture(); f.enableSpeakers();
-  await f.workflow.captureStarted(capture); await f.workflow.captureStopped(capture);
-  f.status(f.live(), { state: 'complete', segments: [segment('first-final')] }); await f.workflow.tick();
-  const firstSpeaker = f.live().speakerJob.job_id;
-  await f.workflow.captureStarted(second);
-  assert.ok(f.live(second).job, 'Trelis starts before the second call stops');
-  assert.equal(f.live(second).recording, true);
-  assert.equal(f.live().speakerJob.state, 'diarizing');
-  f.status(f.live(second), { segments: [segment('second-progress', 'A separate fictional call.')] });
-  f.speakers.get(firstSpeaker).state = 'matching'; await f.workflow.tick();
-  assert.equal(f.live(second).importedCount, 1);
-  assert.equal(f.live().speakerJob.state, 'matching');
-  assert.equal(f.live(second).speakerJob, undefined);
-  await f.workflow.captureStopped(second);
-  f.status(f.live(second), { state: 'complete' }); await f.workflow.tick();
-  assert.equal(f.count('start_speaker_identification'), 1, 'the second speaker job waits for its own slot');
-  f.speakers.get(firstSpeaker).state = 'complete'; await f.workflow.tick();
-  assert.equal(f.count('start_speaker_identification'), 2);
-  assert.equal(f.speakers.get(f.live(second).speakerJob.job_id).transcriptionJobId, f.live(second).job.job_id);
-  assert.equal(f.count('start_local_transcription'), 2);
-  assert.equal(f.count('stop_local_transcription'), 0);
-});
-
-test('a completed previous call can start speakers while another transcription is already running', async () => {
+test('two transcription jobs remain serialized', async () => {
   const f = fixture(); await f.workflow.captureStarted(capture); await f.workflow.captureStopped(capture);
-  f.status(f.live(), { state: 'complete', segments: [segment('first-final')] }); await f.workflow.tick();
-  await f.workflow.captureStarted(second); assert.equal(f.live(second).job.state, 'running');
-  f.enableSpeakers(); await f.workflow.tick();
-  assert.ok(f.live().speakerJob);
-  assert.equal(f.live(second).job.state, 'running');
-  assert.equal(f.live(second).speakerJob, undefined);
-});
-
-test('two transcription jobs remain serialized while the separate speaker slot is occupied', async () => {
-  const f = fixture(); f.enableSpeakers(); await f.workflow.captureStarted(capture); await f.workflow.captureStopped(capture);
   f.status(f.live(), { state: 'complete' }); await f.workflow.tick();
   await f.workflow.captureStarted(second); await f.workflow.captureStarted(third);
   assert.ok(f.live(second).job); assert.equal(f.live(third).job, undefined);
@@ -675,59 +642,26 @@ test('two transcription jobs remain serialized while the separate speaker slot i
   f.status(f.live(second), { state: 'complete' }); await f.workflow.tick();
   assert.ok(f.live(third).job); assert.equal(f.live(third).recording, true);
   assert.equal(f.count('start_local_transcription'), 3);
-  assert.equal(f.count('start_speaker_identification'), 1);
 });
 
-test('reload retains both jobs and explicit Trelis retry proceeds beside the earlier speakers', async () => {
-  const f = fixture(); f.enableSpeakers(); await f.workflow.captureStarted(capture); await f.workflow.captureStopped(capture);
+test('reload retains the transcription job and explicit Trelis retry retains its checkpoint', async () => {
+  const f = fixture(); await f.workflow.captureStarted(capture); await f.workflow.captureStopped(capture);
   f.status(f.live(), { state: 'complete', segments: [segment('first-final')] }); await f.workflow.tick();
   await f.workflow.captureStarted(second);
-  const asrId = f.live(second).job.job_id, speakerId = f.live().speakerJob.job_id;
+  const asrId = f.live(second).job.job_id;
   f.status(f.live(second), { state: 'failed', segments: [segment('second-checkpoint')], segments_revision: 1 }); await f.workflow.tick();
   f.reload(); await f.workflow.refreshAfterReload(second);
-  assert.equal(f.live(second).job.job_id, asrId); assert.equal(f.live().speakerJob.job_id, speakerId);
+  assert.equal(f.live(second).job.job_id, asrId);
   assert.equal(f.count('resume_local_transcription'), 0, 'reload does not silently retry a failed ASR job');
   await f.workflow.retry(f.live(second));
   assert.equal(f.count('resume_local_transcription'), 1);
   assert.equal(f.live(second).job.job_id, asrId); assert.equal(f.live(second).job.state, 'running');
   assert.equal(f.live(second).job.segments[0].id, 'second-checkpoint');
-  assert.equal(f.live().speakerJob.job_id, speakerId); assert.equal(f.live().speakerJob.state, 'diarizing');
-  assert.equal(f.count('start_speaker_identification'), 1);
   assert.equal(f.count('start_local_transcription'), 2);
 });
 
-test('manual speaker retry requires stopped capture and the fully imported completed source', async () => {
-  const f = fixture(); f.enableSpeakers(); await f.workflow.captureStarted(capture);
-  await f.workflow.retrySpeakers(f.live()); assert.equal(f.count('start_speaker_identification'), 0);
-  f.status(f.live(), { state: 'complete', segments: [segment('before-stop')], segments_revision: 1 }); await f.workflow.tick();
-  await f.workflow.retrySpeakers(f.live()); assert.equal(f.count('start_speaker_identification'), 0);
-  // Hydrate a newer completed checkpoint while the earlier import pointer is still retained.
-  const updated = { segments: [segment('changed-source')], segments_revision: 2 };
-  f.status(f.live(), updated); Object.assign(f.live().job, clone(updated)); f.failImport(f.live());
-  await f.workflow.captureStopped(capture); await f.workflow.retrySpeakers(f.live());
-  assert.equal(f.count('start_speaker_identification'), 0, 'an earlier complete import cannot authorize changed source text');
-  f.failImport(f.live(), false); await f.workflow.tick();
-  assert.equal(f.count('start_speaker_identification'), 1);
-  assert.equal(f.live().importedRevision, 2);
-});
-
-test('one shared launch gate prevents duplicate speaker starts and defers ASR only until launch returns', async () => {
-  const f = fixture(); f.enableSpeakers(); await f.workflow.captureStarted(capture);
-  f.status(f.live(), { state: 'complete' });
-  let release; f.gateSpeakerStarts(new Promise(resolve => { release = resolve; }));
-  const stopped = f.workflow.captureStopped(capture);
-  for (let i = 0; i < 60 && !f.count('start_speaker_identification'); i++) await Promise.resolve();
-  assert.equal(f.count('start_speaker_identification'), 1);
-  await Promise.all([f.workflow.captureStarted(second), f.workflow.retrySpeakers(f.live()), f.workflow.tick()]);
-  assert.equal(f.count('start_local_transcription'), 1, 'ASR launch waits for the shared launch gate');
-  assert.equal(f.count('start_speaker_identification'), 1);
-  release(); await stopped; f.gateSpeakerStarts(undefined); await f.workflow.tick();
-  assert.ok(f.live(second).job); assert.equal(f.live(second).recording, true);
-  assert.equal(f.count('start_local_transcription'), 2); assert.equal(f.count('start_speaker_identification'), 1);
-});
-
-test('duplicate capture events cannot launch two ASR jobs while earlier speakers run', async () => {
-  const f = fixture(); f.enableSpeakers(); await f.workflow.captureStarted(capture); await f.workflow.captureStopped(capture);
+test('duplicate capture events cannot launch two ASR jobs', async () => {
+  const f = fixture(); await f.workflow.captureStarted(capture); await f.workflow.captureStopped(capture);
   f.status(f.live(), { state: 'complete' }); await f.workflow.tick();
   let release; f.gateStarts(new Promise(resolve => { release = resolve; }));
   const started = f.workflow.captureStarted(second);
@@ -737,32 +671,16 @@ test('duplicate capture events cannot launch two ASR jobs while earlier speakers
   assert.equal(f.count('start_local_transcription'), 2);
   release(); await started; f.gateStarts(undefined); await f.workflow.tick();
   assert.ok(f.live(second).job); assert.equal(f.live(third).job, undefined);
-  assert.equal(f.count('start_speaker_identification'), 1);
 });
 
-test('failed speakers retry explicitly beside ASR and never occupy a second speaker slot', async () => {
-  const f = fixture(); f.enableSpeakers(); await f.workflow.captureStarted(capture); await f.workflow.captureStopped(capture);
-  f.status(f.live(), { state: 'complete' }); await f.workflow.tick();
-  const speakerId = f.live().speakerJob.job_id;
-  f.speakers.get(speakerId).state = 'failed'; await f.workflow.tick();
-  await f.workflow.captureStarted(second); await f.workflow.retrySpeakers(f.live());
-  assert.equal(f.count('retry_speaker_identification'), 1);
-  assert.equal(f.live().speakerJob.job_id, speakerId); assert.equal(f.live(second).job.state, 'running');
-  await f.workflow.captureStopped(second); f.status(f.live(second), { state: 'complete' }); await f.workflow.tick();
-  await f.workflow.retrySpeakers(f.live(second));
-  assert.equal(f.count('start_speaker_identification'), 1, 'manual and automatic starts share the occupied speaker slot');
-  f.speakers.get(speakerId).state = 'complete'; await f.workflow.tick();
-  assert.equal(f.count('start_speaker_identification'), 2);
-});
-
-test('rendered ASR retry and rerun controls ignore active speakers but respect another transcription', async () => {
+test('rendered ASR retry and rerun controls respect another transcription', async () => {
   const React = require('react');
   const { renderToStaticMarkup } = require('react-dom/server');
   const panelSource = fs.readFileSync(path.join(__dirname, '../../src/components/LocalTranscriptionPanel.tsx'), 'utf8');
   const panelCompiled = ts.transpileModule(panelSource, { compilerOptions: {
     target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX,
   } });
-  const f = fixture(); f.enableSpeakers(); await f.workflow.captureStarted(capture); await f.workflow.captureStopped(capture);
+  const f = fixture(); await f.workflow.captureStarted(capture); await f.workflow.captureStopped(capture);
   f.status(f.live(), { state: 'complete' }); await f.workflow.tick();
   await f.workflow.captureStarted(second); await f.workflow.captureStopped(second);
   f.status(f.live(second), { state: 'failed' }); await f.workflow.tick();

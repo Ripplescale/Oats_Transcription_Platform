@@ -6,6 +6,8 @@ pub(super) struct WorkerProcess {
     pub(super) generation: uuid::Uuid,
     #[cfg(windows)]
     job: Option<ProcessJob>,
+    #[cfg(windows)]
+    startup_directory: Option<tempfile::TempDir>,
 }
 impl WorkerProcess {
     pub(super) fn spawn(command: &mut Command) -> io::Result<Self> {
@@ -15,13 +17,25 @@ impl WorkerProcess {
             Ok(job) => Some(job),
             Err(error) => { let _ = child.kill(); let _ = child.wait(); return Err(error); }
         };
-        Ok(Self { child, generation: uuid::Uuid::new_v4(), #[cfg(windows)] job })
+        Ok(Self {
+            child,
+            generation: uuid::Uuid::new_v4(),
+            #[cfg(windows)] job,
+            #[cfg(windows)] startup_directory: None,
+        })
+    }
+    #[cfg(windows)]
+    pub(super) fn keep_startup_directory(&mut self, directory: tempfile::TempDir) {
+        self.startup_directory = Some(directory);
     }
     pub(super) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         let result = self.child.try_wait()?;
         // A CLI descendant must not keep running after the owned Python exits.
         #[cfg(windows)]
-        if result.is_some() { self.job.take(); }
+        if result.is_some() {
+            self.job.take();
+            self.startup_directory.take();
+        }
         Ok(result)
     }
     pub(super) fn kill(&mut self) -> io::Result<()> {

@@ -209,13 +209,16 @@ async fn start_recording<R: Runtime>(
 }
 
 #[tauri::command]
-async fn stop_recording<R: Runtime>(app: AppHandle<R>, args: RecordingArgs) -> Result<(), String> {
+async fn stop_recording<R: Runtime>(app: AppHandle<R>, args: RecordingArgs) -> Result<audio::recording_shutdown::StopOutcome, String> {
+    use audio::recording_shutdown::StopOutcome;
+
     log_info!("Attempting to stop recording...");
 
     // Check the actual audio recording system state instead of the flag
     if !audio::recording_commands::is_recording().await {
         log_info!("Recording is already stopped");
-        return Ok(());
+        return audio::recording_commands::last_stop_outcome()
+            .map_err(|error| format!("Failed to stop recording: {error}"));
     }
 
     // Call the actual audio recording system to stop
@@ -227,9 +230,12 @@ async fn stop_recording<R: Runtime>(app: AppHandle<R>, args: RecordingArgs) -> R
     )
     .await
     {
-        Ok(_) => {
+        Ok(outcome) => {
             RECORDING_FLAG.store(false, Ordering::SeqCst);
             tray::update_tray_menu(&app);
+            if outcome == StopOutcome::Finishing {
+                return Ok(outcome);
+            }
 
             // Create the save directory if it doesn't exist
             if let Some(parent) = std::path::Path::new(&args.save_path).parent() {
@@ -260,7 +266,7 @@ async fn stop_recording<R: Runtime>(app: AppHandle<R>, args: RecordingArgs) -> R
                 log_info!("Successfully showed recording stopped notification");
             }
 
-            Ok(())
+            Ok(outcome)
         }
         Err(e) => {
             log_error!("Failed to stop audio recording: {}", e);
@@ -505,6 +511,8 @@ pub fn run() {
             meeting_detection::start(_app.handle());
             dictation::start(_app.handle());
             updates::init(_app.handle());
+            #[cfg(windows)]
+            local_transcription::start_meeting_model_prewarm();
             if let Err(e) = tray::create_tray(_app.handle()) {
                 log::error!("Failed to create system tray: {}", e);
             }
@@ -626,10 +634,7 @@ pub fn run() {
             audio::recording_commands::restart_after_capture_failure,
             local_transcription::get_local_stt_profiles,
             local_transcription::ensure_capture_meeting,
-            local_transcription::get_speaker_setup_status,
-            local_transcription::start_speaker_identification,
             local_transcription::get_speaker_job_status,
-            local_transcription::retry_speaker_identification,
             audio::recording_commands::get_active_capture,
             local_transcription::start_local_transcription,
             local_transcription::get_local_transcription_status,
@@ -856,6 +861,8 @@ pub fn run() {
                     tray::focus_main_window(_app_handle);
                 }
                 tauri::RunEvent::Exit => {
+                    #[cfg(windows)]
+                    local_transcription::shutdown_meeting_model_prewarm();
                     dictation::shutdown(_app_handle);
                     log::info!("Application exiting, cleaning up resources...");
                     tauri::async_runtime::block_on(async {
