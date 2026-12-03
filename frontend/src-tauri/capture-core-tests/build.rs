@@ -56,10 +56,10 @@ fn main() {
     fs::write(PathBuf::from(env::var("OUT_DIR").unwrap()).join("transcription_checkpoints.rs"), quote!(#(#supervision_constants)* #(#checkpoint_helpers)* #(#checkpoint_tests)*).to_string()).unwrap();
     let helpers: Vec<_> = parsed.items.iter().filter(|item| matches!(item,
         syn::Item::Fn(function) if ["read", "capture_ready_for_final", "validate_workflow_role", "profile_parts", "validate_final_profile", "local_stt_profiles", "project_request_metadata",
-            "runtime_registry", "registry_supports_profile", "require_runtime_profile", "validate_trelis_timing"
+            "runtime_registry", "registry_supports_profile", "require_runtime_profile", "validate_trelis_timing", "trelis_live_gpu"
         ].contains(&function.sig.ident.to_string().as_str())
     )).collect();
-    assert_eq!(helpers.len(), 11, "Automatic-workflow helpers must be extracted from production source");
+    assert_eq!(helpers.len(), 12, "Automatic-workflow helpers must be extracted from production source");
     let tests: Vec<_> = parsed.items.iter().filter_map(|item| match item {
         syn::Item::Mod(module) if module.ident == "tests" => module.content.as_ref().map(|(_, items)| items),
         _ => None,
