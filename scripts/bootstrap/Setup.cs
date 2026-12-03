@@ -87,6 +87,27 @@ namespace OatsSetup {
             }
             return PackageCore.PublishConfigureHelper(target, bytes);
         }
+        static void Smoke(string python, string arguments, string target, bool gpu) {
+            if (!gpu) { Child(python, arguments, target); return; }
+            string worker = Path.Combine(target, "cache", ".setup-worker-" + Guid.NewGuid().ToString("N") + ".zip");
+            PackageCore.NoLinks(worker);
+            bool created = false;
+            try {
+                using (Stream resource = Assembly.GetExecutingAssembly().GetManifestResourceStream("setup-worker.zip")) {
+                    if (resource == null || resource.Length == 0 || resource.Length > 1024 * 1024)
+                        throw new IOException("Setup is missing its direct meeting speech worker.");
+                    // Keep the signed contents readable by isolated Python only for this check.
+                    using (var output = new FileStream(worker, FileMode.CreateNew, FileAccess.Write, FileShare.Read)) {
+                        created = true;
+                        resource.CopyTo(output);
+                        output.Flush();
+                        Child(python, arguments + " --setup-worker " + Quote(worker), target);
+                    }
+                }
+            } finally {
+                if (created) File.Delete(worker);
+            }
+        }
         async Task Run(bool doInstall) {
             if (busy) return; cancellation = new CancellationTokenSource(); busy = true;
             install.Enabled = save.Enabled = browse.Enabled = folder.Enabled = false; cancel.Text = "Cancel";
@@ -148,20 +169,31 @@ namespace OatsSetup {
                 Report("Checking the speech models and preparing local configuration…", 0, 1);
                 string configArgs = "-I -B " + Quote(configure) + " --root " + Quote(data) + " --prepare --device " + (gpu ? "GPU" : "CPU");
                 await Task.Run(() => Child(python, configArgs, target));
-                Report("Testing Trelis and Apex on this PC. The first model load can take a few minutes…", 0, 1);
+                Report(gpu ? "Testing Trelis and Apex and preparing the meeting GPU cache. This can take a few minutes…" :
+                             "Testing Trelis and Apex on this PC. The first model load can take a few minutes…", 0, 1);
+                string smokeArgs = "-I -B " + Quote(configure) + " --root " + Quote(data) + " --smoke";
                 bool retryCpu = false;
                 try {
-                    await Task.Run(() => Child(python, "-I -B " + Quote(configure) + " --root " + Quote(data) + " --smoke", target));
+                    await Task.Run(() => Smoke(python, smokeArgs, target, gpu));
                 } catch (Exception error) {
                     string failurePath = Path.Combine(target, "speech-check-failure.json");
                     PackageCore.NoLinks(failurePath);
                     var failed = File.Exists(failurePath) ? PackageCore.Json.Deserialize<System.Collections.Generic.Dictionary<string, object>>(File.ReadAllText(failurePath)) : null;
-                    if (!gpu || failed == null || !failed.ContainsKey("model") || !Object.Equals(failed["model"], "trelis") || MessageBox.Show(this, "Trelis could not run with this PC's GPU.\n\nTry CPU mode? It can be slower, especially for dictation.\n\n" + error.Message, "oats speech check", MessageBoxButtons.YesNo, MessageBoxIcon.Information) != DialogResult.Yes) throw;
+                    if (!gpu || failed == null || !failed.ContainsKey("model") || !Object.Equals(failed["model"], "trelis") ||
+                        (failed.ContainsKey("allow_cpu_retry") && Object.Equals(failed["allow_cpu_retry"], false)) ||
+                        MessageBox.Show(this, "Trelis could not run with this PC's GPU.\n\nTry CPU mode? It can be slower, especially for dictation.\n\n" + error.Message, "oats speech check", MessageBoxButtons.YesNo, MessageBoxIcon.Information) != DialogResult.Yes) throw;
                     retryCpu = true;
                 }
                 if (retryCpu) {
                     await Task.Run(() => Child(python, "-I -B " + Quote(configure) + " --root " + Quote(data) + " --prepare --device CPU", target));
-                    await Task.Run(() => Child(python, "-I -B " + Quote(configure) + " --root " + Quote(data) + " --smoke", target));
+                    await Task.Run(() => Smoke(python, smokeArgs, target, false));
+                }
+                bool compatibleGpu = false;
+                if (gpu && !retryCpu) {
+                    string reportPath = Path.Combine(target, "speech-check.json");
+                    PackageCore.NoLinks(reportPath);
+                    var passed = PackageCore.Json.Deserialize<System.Collections.Generic.Dictionary<string, object>>(File.ReadAllText(reportPath));
+                    compatibleGpu = Object.Equals(passed["direct_cache_prepared"], false);
                 }
                 if (!WebViewInstalled()) { Report("Installing the included Microsoft WebView2 runtime…", 0, 1); await Task.Run(() => Child(Path.Combine(target, @"setup\WebView2.exe"), "/silent /install", target)); }
                 Report("Installing oats " + bundle.app_version + "…", 0, 1);
@@ -171,7 +203,8 @@ namespace OatsSetup {
                     installer = PackageCore.PublishAppInstaller(bundle, resource, target);
                 await Task.Run(() => Child(installer, "/S", target));
                 await Task.Run(() => Child(python, "-I -B " + Quote(configure) + " --root " + Quote(data) + " --activate", target));
-                Report("oats is ready. Open oats from the Windows Start menu.", 1, 1);
+                Report(compatibleGpu ? "oats is ready. Trelis passed with the compatible GPU backend. Open oats from the Windows Start menu." :
+                                       "oats is ready. Open oats from the Windows Start menu.", 1, 1);
             } catch (OperationCanceledException) { Report("Cancelled. Downloaded parts are retained; choose the same folder to resume.", 0, 1); }
             catch (Exception error) { Report(error.Message, 0, 1); MessageBox.Show(this, error.Message, "oats setup", MessageBoxButtons.OK, MessageBoxIcon.Information); }
             finally { handoff = false; busy = false; install.Enabled = save.Enabled = browse.Enabled = folder.Enabled = cancel.Enabled = true; cancel.Text = "Close"; cancellation.Dispose(); }

@@ -25,8 +25,10 @@ import wave
 import zlib
 
 from .assets import local_path, verify_conversion_provenance, verify_model_assets, verify_openvino_assets
+from . import direct_openvino, direct_openvino_assets
 
-_CACHE: dict[tuple, tuple] = {}
+_CACHE: dict[tuple, object] = {}
+_DIRECT_FALLBACKS: dict[tuple, dict] = {}
 _LOCK = threading.RLock()
 _BACKENDS = {
     "transformers": ("torch", "transformers", "numpy"),
@@ -48,6 +50,8 @@ class RuntimeFailure(Exception):
 def reset_runtime_cache() -> None:
     with _LOCK:
         _CACHE.clear()
+        _DIRECT_FALLBACKS.clear()
+        direct_openvino_assets.reset_cache()
 
 
 def inspect_capabilities(runtime_config: dict | None = None) -> dict:
@@ -193,10 +197,11 @@ def _hf_whisper(spec, audio, raw, config, result):
 
 
 class _GenerationObserver:
-    """Read sequence length/EOS without changing logits or stopping generation."""
-    def __init__(self, maximum, eos_token_id):
+    """Observe sequence length and EOS, with an optional cancellation checkpoint."""
+    def __init__(self, maximum, eos_token_id, checkpoint=None):
         self.maximum = maximum
         self.eos_ids = set(eos_token_id if isinstance(eos_token_id, (list, tuple)) else [eos_token_id])
+        self.checkpoint = checkpoint
         self.prefix_length = None
         self.last_length = 0
         self.generated_token_count = None
@@ -205,16 +210,20 @@ class _GenerationObserver:
         self.generation_calls_observed = 0
 
     def __call__(self, input_ids, scores, **kwargs):
-        length = int(input_ids.shape[-1])
+        if self.checkpoint is not None:
+            self.checkpoint()
+        self.observe(int(input_ids.shape[-1]), int(input_ids[0, -1]))
+        return False
+
+    def observe(self, length, last_token):
         if self.prefix_length is None or length <= self.last_length:
             # Called after the first new token, including any actual decoder prompt.
             self.prefix_length = length - 1
             self.generation_calls_observed += 1
         self.last_length = length
         self.generated_token_count = length - self.prefix_length
-        self.ended_with_eos = int(input_ids[0, -1]) in self.eos_ids
+        self.ended_with_eos = last_token in self.eos_ids
         self.token_cap_reached |= self.generated_token_count >= self.maximum and not self.ended_with_eos
-        return False
 
     def diagnostics(self, text):
         raw = text.encode('utf-8')
@@ -230,7 +239,7 @@ class _GenerationObserver:
                 'observer_changes_generation': False}
 
 
-def _generate_whisper(spec, raw, config, result, processor, model, torch, np, device, dtype, decoding):
+def _generate_whisper(spec, raw, config, result, processor, model, torch, np, device, dtype, decoding, checkpoint=None):
     """One decoder implementation for HF and OpenVINO; keep prompts identical."""
     inference_start = time.perf_counter()
     samples = np.frombuffer(raw, dtype="<i2").astype("float32") / 32768.0
@@ -285,7 +294,7 @@ def _generate_whisper(spec, raw, config, result, processor, model, torch, np, de
         "num_beams": num_beams, "max_new_tokens": kwargs["max_new_tokens"],
         "return_timestamps": kwargs["return_timestamps"],
     }
-    observer = _GenerationObserver(kwargs['max_new_tokens'], getattr(generation, 'eos_token_id', None))
+    observer = _GenerationObserver(kwargs['max_new_tokens'], getattr(generation, 'eos_token_id', None), checkpoint)
     kwargs['stopping_criteria'] = [observer]
     with torch.inference_mode():
         output = model.generate(input_features=features, **kwargs)
@@ -317,6 +326,18 @@ def _generate_whisper(spec, raw, config, result, processor, model, torch, np, de
     result["timing"]["inference_seconds"] = time.perf_counter() - inference_start
 
 
+def _compiled_execution_devices(compiled, name, requested):
+    try:
+        devices = [str(device).upper() for device in compiled.get_property("EXECUTION_DEVICES")]
+    except (AttributeError, RuntimeError, TypeError) as exc:
+        raise RuntimeFailure("device_unverified", f"Cannot verify OpenVINO execution device for {name}.", "unavailable") from exc
+    if not devices or any(not re.fullmatch(r"GPU(?:\.\d+)?", device) for device in devices):
+        raise RuntimeFailure("device_mismatch", f"OpenVINO {name} compiled on {devices}; explicit GPU execution is required.", "unavailable")
+    if requested != "GPU" and any(device != requested for device in devices):
+        raise RuntimeFailure("device_mismatch", f"OpenVINO {name} did not compile on requested {requested}.", "unavailable")
+    return devices
+
+
 def _openvino_execution_devices(model, requested: str) -> dict:
     """Read the compiled graphs, rather than report only a device request."""
     found = {}
@@ -326,19 +347,11 @@ def _openvino_execution_devices(model, requested: str) -> dict:
     for name, component in components.items():
         request = getattr(component, "request", None)
         compiled = request.get_compiled_model() if hasattr(request, "get_compiled_model") else request
-        try:
-            devices = [str(device).upper() for device in compiled.get_property("EXECUTION_DEVICES")]
-        except (AttributeError, RuntimeError, TypeError) as exc:
-            raise RuntimeFailure("device_unverified", f"Cannot verify OpenVINO execution device for {name}.", "unavailable") from exc
-        if not devices or any(not re.fullmatch(r"GPU(?:\.\d+)?", device) for device in devices):
-            raise RuntimeFailure("device_mismatch", f"OpenVINO {name} compiled on {devices}; explicit GPU execution is required.", "unavailable")
-        if requested != "GPU" and any(device != requested for device in devices):
-            raise RuntimeFailure("device_mismatch", f"OpenVINO {name} did not compile on requested {requested}.", "unavailable")
-        found[name] = devices
+        found[name] = _compiled_execution_devices(compiled, name, requested)
     return found
 
 
-def _openvino_whisper(spec, audio, raw, config, result):
+def _openvino_settings(spec, config):
     decoding = _decoding(spec)
     if config.get("timestamps"):
         raise RuntimeFailure("timestamps_unsupported", "OpenVINO qualification is text-only; playback uses input-window boundaries, not aligned word timestamps.", "unavailable")
@@ -352,6 +365,12 @@ def _openvino_whisper(spec, audio, raw, config, result):
     cache_dir = local_path(config.get("cache_dir"))
     if not cache_dir.is_dir():
         raise RuntimeFailure("cache_dir_missing", "Create a local OpenVINO cache_dir during setup.", "unavailable")
+    ov_config = {"PERFORMANCE_HINT": "LATENCY", "INFERENCE_PRECISION_HINT": "f16", "CACHE_DIR": str(cache_dir)}
+    return decoding, device, ov_config
+
+
+def _openvino_whisper(spec, audio, raw, config, result, checkpoint=None):
+    decoding, device, ov_config = _openvino_settings(spec, config)
     conversion = result["provenance"]["conversion"]
     packages = conversion["metadata"]["converter"]["packages"]
     installed = {}
@@ -365,10 +384,9 @@ def _openvino_whisper(spec, audio, raw, config, result):
     torch, transformers, np, ov, optimum = (_load_dependency(name) for name in _BACKENDS["openvino"])
     if "threads" in config:
         torch.set_num_threads(_positive(config["threads"], "threads", integer=True))
-    ov_config = {"PERFORMANCE_HINT": "LATENCY", "INFERENCE_PRECISION_HINT": "f16", "CACHE_DIR": str(cache_dir)}
     target = conversion["export_path"]
     key = ("openvino", spec["artifact_path"], spec.get("source_revision"), target,
-           conversion["sidecar_sha256"], conversion["export_manifest_sha256"], device, str(cache_dir))
+           conversion["sidecar_sha256"], conversion["export_manifest_sha256"], device, ov_config["CACHE_DIR"])
     load_start = time.perf_counter()
     cached = _CACHE.get(key) if config.get("reuse_model", True) else None
     result["timing"]["compile_seconds"] = 0.0
@@ -406,7 +424,7 @@ def _openvino_whisper(spec, audio, raw, config, result):
     # float16 CPU inference is implied by OpenVINO's FP16 graph execution.
     if raw is not None:
         _generate_whisper(spec, raw, {**config, "num_beams": 1}, result, processor, model,
-                          torch, np, "cpu", torch.float32, decoding)
+                          torch, np, "cpu", torch.float32, decoding, checkpoint)
 
 
 def _whisper_cpp(spec, audio, raw, config, result):
@@ -478,17 +496,152 @@ def _whisper_cpp(spec, audio, raw, config, result):
         result["warnings"].append("CLI process timing includes model loading; selected GPU use is not independently verified.")
 
 
-def transcribe(model_spec: dict, audio_path: Path, runtime_config: dict | None = None) -> dict:
-    """Transcribe one local normalized WAV clip, returning explicit failure state."""
-    return _run(model_spec, audio_path, runtime_config)
+def _direct_recognition(candidate, model, raw, requested, decoding, checkpoint):
+    started = time.perf_counter()
+    labels, prefix = direct_openvino.decoder_prompt(model, decoding)
+    maximum = min(requested, model.max_target_positions - len(prefix))
+    if maximum <= 0:
+        raise RuntimeFailure("decoder_mismatch", "Decoder prefix exhausts the model's maximum token length.")
+    generated, candidate["text"] = direct_openvino.generate(model, raw, prefix, maximum, checkpoint)
+    eos = model.generation["eos_token_id"]
+    observer = _GenerationObserver(maximum, eos)
+    for length, token in enumerate(generated, len(prefix) + 1):
+        observer.observe(length, token)
+    candidate["decoding_diagnostics"] = observer.diagnostics(candidate["text"])
+    provenance = candidate["provenance"]
+    provenance.update(max_new_tokens=maximum, effective_generation={
+        "task": "transcribe", "language": decoding["language"], "do_sample": False,
+        "num_beams": 1, "max_new_tokens": maximum, "return_timestamps": False,
+    })
+    if decoding["mixed_code"]:
+        returned = generated[:-1] if generated and generated[-1] == eos else generated
+        provenance.update(decoder_prefix_tokens=labels, decoder_prefix_ids=prefix,
+                          supplied_prefix_removed_from_text=False, returned_prefix_ids=returned[:len(prefix)])
+    candidate["warnings"].append("This decoding mode returned text only; segment/word timestamps were not measured.")
+    candidate["timing"]["inference_seconds"] = time.perf_counter() - started
 
 
-def warmup(model_spec: dict, runtime_config: dict | None = None) -> dict:
-    """Validate and compile OpenVINO once; does not infer or emit a transcript."""
-    return _run(model_spec, None, runtime_config, warmup_only=True)
+def _try_direct_openvino(spec, audio_path, config, result, warmup_only, checkpoint):
+    if config.get("meeting_direct_openvino") is not True or not direct_openvino_assets.supports_model(spec):
+        return False, None
+    if not direct_openvino_assets.recognizes_export(spec, config):
+        return False, None
+    decoding = _decoding(spec)
+    supported_decoding = (decoding["language"], bool(decoding["mixed_code"])) in {("en", False), ("hi", True)}
+    if not supported_decoding or config.get("timestamps") or config.get("dtype", "float16") != "float16":
+        return False, None
+    if not re.fullmatch(r"GPU(?:\.\d+)?", str(config.get("device", "GPU")).upper()):
+        return False, None
+    decoding, device, ov_config = _openvino_settings(spec, config)
+    source = str(local_path(spec.get("artifact_path")))
+    export = str(local_path(config.get("export_path")))
+    key = ("direct_openvino", source, export, device, ov_config["CACHE_DIR"])
+    reuse = config.get("reuse_model", True)
+    with _LOCK, _offline_environment():
+        checkpoint()
+        if reuse and key in _DIRECT_FALLBACKS:
+            return False, _DIRECT_FALLBACKS[key]
+        try:
+            source_proof, conversion, source_seconds, conversion_seconds = direct_openvino_assets.verify(spec, config, checkpoint)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            # A package selected for direct execution is bound to the signed
+            # bytes. A hash mismatch cannot opt it into weaker validation.
+            raise RuntimeFailure("direct_assets_unverified", str(exc), "unavailable") from exc
+        candidate = copy.deepcopy(result)
+        timing = candidate["timing"]
+        timing.update(verification_seconds=source_seconds, conversion_verification_seconds=conversion_seconds)
+        candidate["provenance"].update(artifact_verification_scope="consumed_assets",
+                                       asset_verification=source_proof, artifact_path=source, conversion=conversion)
+        raw = None
+        if not warmup_only:
+            raw, candidate["audio_seconds"] = _read_pcm(local_path(audio_path))
+            requested = _positive(config.get("max_new_tokens", decoding.get("max_new_tokens", 440)),
+                                  "max_new_tokens", integer=True)
+        try:
+            model = _CACHE.get(key) if reuse else None
+            reused = model is not None
+            if model is None:
+                model = direct_openvino.load(source, conversion, device, ov_config, timing, checkpoint)
+            else:
+                timing.update(load_seconds=0.0, compile_seconds=0.0)
+            devices = {name: _compiled_execution_devices(compiled, name, device)
+                       for name, compiled in model.models.items()}
+            candidate["provenance"].update(
+                implementation="direct_openvino", device=device, device_requested=device, execution_devices=devices,
+                dtype="float16", tensor_device="cpu", tensor_dtype="float32", model_reused=reused, decoding=decoding,
+                packages=model.packages, ov_config=ov_config, export_path=export, timestamp_kind="input_window_only",
+                openvino_disk_cache_hits=model.disk_cache_hits,
+            )
+            if raw is not None:
+                _direct_recognition(candidate, model, raw, requested, decoding, checkpoint)
+            else:
+                direct_openvino.decoder_prompt(model, decoding)
+            checkpoint()
+            if reuse:
+                _CACHE[key] = model
+        except (RuntimeFailure, ImportError, OSError, TypeError, ValueError, RuntimeError, KeyError, AttributeError) as exc:
+            if isinstance(exc, RuntimeFailure) and exc.code == "cancelled":
+                raise
+            # Release the direct graphs before attempting the full stock model.
+            _CACHE.pop(key, None)
+            fallback = {"code": getattr(exc, "code", type(exc).__name__), "message": str(exc)}
+            if reuse:
+                _DIRECT_FALLBACKS[key] = fallback
+            return False, fallback
+        result.update(candidate)
+        return True, None
 
 
-def _run(model_spec, audio_path, runtime_config, *, warmup_only=False):
+def _run_stock(spec, audio_path, backend, config, result, warmup_only, checkpoint, fallback):
+    if fallback is not None:
+        result["provenance"].update(implementation="optimum_openvino", direct_openvino_fallback=fallback)
+    checkpoint()
+    verify_started = time.perf_counter()
+    verification = verify_model_assets(spec, backend)
+    result["timing"]["verification_seconds"] = time.perf_counter() - verify_started
+    result["provenance"]["asset_verification"] = verification
+    if not verification["ok"]:
+        raise RuntimeFailure("model_assets_invalid", "; ".join(verification["issues"]), "unavailable")
+    spec["artifact_path"] = verification["artifact_path"]
+    result["provenance"]["artifact_path"] = spec["artifact_path"]
+    checkpoint()
+    if backend == "openvino":
+        conversion_started = time.perf_counter()
+        conversion = verify_openvino_assets(spec, config.get("export_path"), verification)
+        result["timing"]["conversion_verification_seconds"] = time.perf_counter() - conversion_started
+        result["provenance"]["conversion"] = conversion
+        if not conversion["ok"]:
+            raise RuntimeFailure("conversion_unverified", "; ".join(conversion["issues"]), "unavailable")
+        if fallback is not None:
+            try:
+                direct_openvino_assets.verify_stock_provenance(verification, conversion)
+            except direct_openvino_assets.DirectAssetError as exc:
+                raise RuntimeFailure("direct_assets_unverified", str(exc), "unavailable") from exc
+    audio, raw = None, None
+    if not warmup_only:
+        audio = local_path(audio_path)
+        raw, result["audio_seconds"] = _read_pcm(audio)
+    # Environment variables and cached model objects are process-global.
+    with _LOCK, _offline_environment():
+        checkpoint()
+        if backend == "openvino":
+            _openvino_whisper(spec, audio, raw, config, result, checkpoint)
+        else:
+            {"transformers": _hf_whisper, "whisper_cpp": _whisper_cpp}[backend](spec, audio, raw, config, result)
+        checkpoint()
+
+
+def transcribe(model_spec: dict, audio_path: Path, runtime_config: dict | None = None, *, should_continue=None) -> dict:
+    """Transcribe one local normalized WAV, with optional cooperative cancellation."""
+    return _run(model_spec, audio_path, runtime_config, should_continue=should_continue)
+
+
+def warmup(model_spec: dict, runtime_config: dict | None = None, *, should_continue=None) -> dict:
+    """Validate and compile OpenVINO, with optional cooperative cancellation."""
+    return _run(model_spec, None, runtime_config, warmup_only=True, should_continue=should_continue)
+
+
+def _run(model_spec, audio_path, runtime_config, *, warmup_only=False, should_continue=None):
     started = time.perf_counter()
     config = dict(runtime_config or {})
     spec = dict(model_spec)
@@ -501,7 +654,13 @@ def _run(model_spec, audio_path, runtime_config, *, warmup_only=False):
     if warmup_only:
         result["operation"] = "warmup"
         result["provenance"]["mode"] = "load_compile_only"
+
+    def checkpoint():
+        if should_continue is not None and not should_continue():
+            raise RuntimeFailure("cancelled", "Local transcription was cancelled.", "cancelled")
+
     try:
+        checkpoint()
         if backend not in _BACKENDS:
             raise RuntimeFailure("backend_unknown", f"Unknown ASR backend: {backend}", "unavailable")
         if warmup_only and backend != "openvino":
@@ -510,30 +669,12 @@ def _run(model_spec, audio_path, runtime_config, *, warmup_only=False):
             spec["artifact_path"] = config["artifact_path"]
         if backend == "whisper_cpp" and "model_path" in config:
             spec["artifact_path"] = config["model_path"]
-        verify_started = time.perf_counter()
-        verification = verify_model_assets(spec, backend)
-        result["timing"]["verification_seconds"] = time.perf_counter() - verify_started
-        result["provenance"]["asset_verification"] = verification
-        if not verification["ok"]:
-            raise RuntimeFailure("model_assets_invalid", "; ".join(verification["issues"]), "unavailable")
-        spec["artifact_path"] = verification["artifact_path"]
-        result["provenance"]["artifact_path"] = spec["artifact_path"]
+        direct, fallback = False, None
         if backend == "openvino":
-            conversion_started = time.perf_counter()
-            conversion = verify_openvino_assets(spec, config.get("export_path"), verification)
-            result["timing"]["conversion_verification_seconds"] = time.perf_counter() - conversion_started
-            result["provenance"]["conversion"] = conversion
-            if not conversion["ok"]:
-                raise RuntimeFailure("conversion_unverified", "; ".join(conversion["issues"]), "unavailable")
-        audio, raw = None, None
-        if not warmup_only:
-            audio = local_path(audio_path)
-            raw, duration = _read_pcm(audio)
-            result["audio_seconds"] = duration
-        # Environment variables and cached model objects are process-global.
-        # Serialize calls; use separate worker processes for parallel benchmarks.
-        with _LOCK, _offline_environment():
-            {"transformers": _hf_whisper, "whisper_cpp": _whisper_cpp, "openvino": _openvino_whisper}[backend](spec, audio, raw, config, result)
+            direct, fallback = _try_direct_openvino(spec, audio_path, config, result, warmup_only, checkpoint)
+        if not direct:
+            _run_stock(spec, audio_path, backend, config, result, warmup_only, checkpoint, fallback)
+        duration = result.get("audio_seconds", 0)
         for segment in result["segments"]:
             if not (0 <= segment["start"] <= segment["end"] <= duration + 0.1):
                 result["diagnostics"] = {"rejected_text": result["text"], "rejected_segments": copy.deepcopy(result["segments"]),

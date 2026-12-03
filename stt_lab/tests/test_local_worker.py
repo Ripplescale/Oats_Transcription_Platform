@@ -30,6 +30,8 @@ class LocalWorkerTests(unittest.TestCase):
         calls=[]
         def infer(spec,audio,runtime):
             calls.append((runtime['backend'],runtime['device']))
+            with self.assertRaisesRegex(OSError, 'worker cannot connect to a network'):
+                socket.create_connection(('127.0.0.1', 1))
             return {'status':'ok','text':self.recovery_text}
         result=self.run_synthetic(config,request,infer)
         self.assertEqual(result['state'],'complete',result.get('error'))
@@ -748,6 +750,134 @@ class LocalWorkerTests(unittest.TestCase):
         self.assertEqual(context['recovery']['desired_context_end_seconds'],36.5)
         self.assertEqual(context['audio_provenance']['uncovered_seconds'],0)
 
+    def test_automatic_windows_stay_aligned_across_tracks_and_resume(self):
+        mic_first = self.chunk(0, np.full(5 * 16000 - 8, 1000))
+        system_first = self.chunk(0, np.full(5 * 16000, 1200), track='system')
+        initial = [mic_first, system_first]
+        config, request = self.transcription_job(initial, profile='trelis-auto')
+        next_rows = [
+            self.chunk(1, np.full(5 * 16000 + 8, 1000), start=mic_first['end_seconds']),
+            self.chunk(1, np.full(5 * 16000, 1200), start=5, track='system'),
+        ]
+        calls = []
+        stop = request.parent / 'stop.request'
+
+        def infer(spec, path, runtime):
+            calls.append(path.name)
+            if path.name == 'system-80000.wav':
+                stop.touch()
+            return {'status': 'ok', 'text': self.recovery_text}
+
+        def commit_next_audio(delay):
+            saved = read_json(request.parent / 'status.json')
+            self.assertEqual(saved['cursors'], {'system': 5})
+            self.journal([*initial, *next_rows])
+
+        stopped = self.run_synthetic(config, request, infer, commit_next_audio)
+        self.assertEqual(stopped['state'], 'stopped', stopped.get('error'))
+        self.assertEqual(stopped['cursors'], {'microphone': 5, 'system': 10})
+        stop.unlink()
+
+        final_time = 23.25
+        tail = [self.chunk(2, np.full(int((final_time - 10) * 16000), 1100), start=10, track=track)
+                for track in worker.TRACKS]
+        self.journal([*initial, *next_rows, *tail, {'kind': 'capture_stopped', 'at_seconds': final_time},
+                      {'kind': 'capture_finalized'}])
+        completed = self.run_synthetic(config, request, infer)
+        self.assertEqual(completed['state'], 'complete', completed.get('error'))
+        for track in worker.TRACKS:
+            windows = [(s['start_seconds'], s['end_seconds']) for s in completed['segments'] if s['source_track'] == track]
+            self.assertEqual(windows, [(0, 5), (5, 10), (10, 20), (20, 23.25)])
+        self.assertEqual(completed['cursors'], {track: final_time for track in worker.TRACKS})
+        self.assertEqual(len(calls), 8)
+        self.assertEqual(len(set(calls)), len(calls))
+        write_json(request, {**read_json(request), 'profile': 'trelis-10'})
+        with self.assertRaisesRegex(ValueError, 'Cannot resume changed'):
+            worker.run(config, request)
+        self.assertEqual(read_json(request.parent / 'status.json'), completed)
+
+    def test_automatic_windows_allow_a_final_tail_before_the_first_boundary(self):
+        self.assertIsNone(worker.window_end('trelis-auto', 10, 0, 2.25, False))
+        self.assertEqual(worker.window_end('trelis-auto', 10, 0, 2.25, True), 2.25)
+
+    def test_automatic_finalization_drains_exact_boundaries_and_short_tails_on_one_track(self):
+        config, template = self.transcription_job([], profile='trelis-auto')
+        cases = {
+            1.25: [1.25],
+            5: [5],
+            5.125: [5, 5.125],
+            10: [5, 10],
+            10.125: [5, 10, 10.125],
+            20: [5, 10, 20],
+            20.125: [5, 10, 20, 20.125],
+        }
+        for index, (duration, ends) in enumerate(cases.items()):
+            with self.subTest(duration=duration):
+                job = self.root / f'final-boundary-{index}'
+                job.mkdir()
+                session = job / 'capture'
+                session.mkdir()
+                write_json(session / 'session.json', {'id': job.name})
+                request = job / 'request.json'
+                write_json(request, {**read_json(template), 'job_id': job.name, 'session_dir': str(session)})
+                with patch.object(self, 'session', session):
+                    row = self.chunk(0, np.full(int(duration * 16000), 1000), start=0, track='system')
+                    self.journal([row, {'kind': 'capture_stopped', 'at_seconds': duration}, {'kind': 'capture_finalized'}])
+                decoded_frames = []
+
+                def infer(spec, path, runtime):
+                    with wave.open(str(path), 'rb') as audio:
+                        decoded_frames.append(audio.getnframes())
+                    return {'status': 'ok', 'text': self.recovery_text}
+
+                result = self.run_synthetic(config, request, infer)
+                self.assertEqual(result['state'], 'complete', result.get('error'))
+                self.assertEqual(result['cursors'], {'system': duration})
+                self.assertEqual([(s['source_track'], s['end_seconds']) for s in result['segments']],
+                                 [('system', end) for end in ends])
+                self.assertEqual(decoded_frames, [int((end - start) * 16000)
+                                                  for start, end in zip([0, *ends], ends)])
+
+    def test_automatic_windows_count_quiet_audio_and_a_late_track_without_inventing_text(self):
+        microphone = self.chunk(0, np.concatenate((np.zeros(5 * 16000), np.full(11 * 16000, 1000))))
+        system = self.chunk(0, np.full(11 * 16000, 1200), start=5, track='system')
+        config, request = self.transcription_job([microphone, system], profile='trelis-auto', final_time=16)
+        decoded = []
+
+        def infer(spec, path, runtime):
+            decoded.append(path.name)
+            return {'status': 'ok', 'text': self.recovery_text}
+
+        result = self.run_synthetic(config, request, infer)
+        self.assertEqual(result['state'], 'complete', result.get('error'))
+        self.assertEqual(len(decoded), 4)
+        self.assertNotIn('microphone-0.wav', decoded)
+        self.assertNotIn('system-0.wav', decoded)
+        for track in worker.TRACKS:
+            selected = [s for s in result['segments'] if s['source_track'] == track]
+            self.assertEqual([(s['start_seconds'], s['end_seconds']) for s in selected], [(0, 5), (5, 10), (10, 16)])
+            self.assertEqual(selected[0]['text'], '')
+            self.assertEqual(selected[1]['text'], self.recovery_text)
+
+    def test_automatic_window_recovery_preserves_the_next_scheduled_boundary(self):
+        row = self.chunk(0, np.full(35 * 16000, 1000))
+        config, request = self.transcription_job([row], profile='trelis-auto', final_time=35)
+        calls = []
+
+        def infer(spec, path, runtime):
+            calls.append(path.name)
+            return {'status': 'ok', 'text': 'वो जब था ' * 5 if path.name == 'microphone-80000.wav' else self.recovery_text}
+
+        result = self.run_synthetic(config, request, infer)
+        self.assertEqual(result['state'], 'complete', result.get('error'))
+        self.assertTrue(any('-context-' in name for name in calls))
+        self.assertEqual(calls[-2:], ['microphone-360000.wav', 'microphone-480000.wav'])
+        self.assertEqual([(segment['start_seconds'], segment['end_seconds']) for segment in result['segments']],
+                         [(0, 22.5), (22.5, 30), (30, 35)])
+        self.assertEqual(result['cursors']['microphone'], 35)
+        self.assertTrue(any(segment['start_seconds'] == 5 and segment['end_seconds'] == 10
+                            for segment in result['superseded_segments']))
+
     def test_primary_failure_keeps_failure_state_cursor_and_original_source(self):
         row=self.chunk(0,np.ones(20*16000)*1000)
         config,request=self.transcription_job([row],final_time=20)
@@ -980,6 +1110,43 @@ class LocalWorkerTests(unittest.TestCase):
         write_json(config, {**settings, 'speech_gate': {**gate_settings, 'threshold': .1}})
         with self.assertRaisesRegex(ValueError, 'Cannot resume changed'):
             worker.run(config, request)
+
+    def test_direct_cancellation_leaves_first_window_available_to_resume(self):
+        row = self.chunk(0, np.ones(5 * 16000) * 1000)
+        self.journal([row, {'kind': 'capture_stopped', 'at_seconds': 5}, {'kind': 'capture_finalized'}])
+        registry = self.root / 'models.json'
+        write_json(registry, {'models': [{'id': 'trelis', 'decoding': {}}]})
+        config = self.root / 'runtime.json'
+        write_json(config, {'registry_path': str(registry), 'models': {
+            'trelis': {'backend': 'openvino', 'device': 'GPU', 'meeting_direct_openvino': True}}})
+        job = self.root / 'direct-job'
+        job.mkdir()
+        request = job / 'request.json'
+        stop = job / 'stop.request'
+        write_json(request, {'job_id': 'direct', 'session_dir': str(self.session),
+                             'profile': 'trelis-auto', 'language_mode': 'hinglish'})
+
+        def cancel_during_inference(spec, path, runtime, *, should_continue):
+            self.assertTrue(should_continue())
+            stop.touch()
+            self.assertFalse(should_continue())
+            return {'status': 'cancelled', 'error': {'code': 'cancelled'}}
+
+        with (patch.object(worker, 'disable_network'), patch.object(worker, 'parent_alive', return_value=True),
+              patch.object(worker, 'warmup', return_value={'status': 'ok'}),
+              patch.object(worker, 'assess_window', side_effect=self.keep_gate),
+              patch.object(worker, 'transcribe', side_effect=cancel_during_inference) as infer):
+            stopped = worker.run(config, request)
+            self.assertEqual(stopped['state'], 'stopped')
+            self.assertEqual(stopped['segments'], [])
+            self.assertEqual(stopped['cursors'], {})
+            stop.unlink()
+            infer.side_effect = None
+            infer.return_value = {'status': 'ok', 'text': 'resumed words'}
+            resumed = worker.run(config, request)
+        self.assertEqual(resumed['state'], 'complete')
+        self.assertEqual(resumed['cursors']['microphone'], 5)
+        self.assertEqual([segment['text'] for segment in resumed['segments']], ['resumed words'])
 
     def test_checkpoint_resume_does_not_duplicate_and_identity_changes_fail(self):
         row = self.chunk(0,np.zeros(16000))

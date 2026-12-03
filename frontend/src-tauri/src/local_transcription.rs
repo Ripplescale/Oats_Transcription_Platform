@@ -90,9 +90,9 @@ pub fn profile_parts(profile: &str) -> Result<(&'static str, u32), String> {
     match profile {
         "apex-20" => Ok(("apex",20)),
         "trelis-5" => Ok(("trelis",5)),
-        "trelis-10" => Ok(("trelis",10)),
+        "trelis-10" | "trelis-auto" => Ok(("trelis",10)),
         "trelis-20" => Ok(("trelis",20)),
-        _ => Err("Choose Trelis 5s, 10s or 20s, or Apex 20s".into()),
+        _ => Err("Choose automatic live Trelis, fixed Trelis 5s, 10s or 20s, or Apex 20s".into()),
     }
 }
 
@@ -129,11 +129,11 @@ pub fn get_local_stt_profiles() -> Result<Vec<Value>, String> {
 }
 
 fn local_stt_profiles(config: Option<&Value>) -> Vec<Value> {
-    // The declared UI choices stay fixed; an older installed worker can offer
-    // only the subset admitted by its own immutable registry.
+    // An older installed runtime can offer only the durations admitted by its registry.
     let registry = config.and_then(runtime_registry);
-    ["trelis-5","trelis-10","trelis-20","apex-20"].iter().map(|id| {
+    ["trelis-auto","trelis-5","trelis-10","trelis-20","apex-20"].iter().map(|id| {
         let (model,seconds) = profile_parts(id).unwrap();
+        let automatic = *id == "trelis-auto";
         let accelerated = config.map(|c| c["models"][model]["backend"] == "openvino"
             && c["models"][model]["device"] == "GPU"
             && c["models"][model]["export_path"].as_str().map(|p|Path::new(p).join("conversion-provenance.json").is_file()).unwrap_or(false)).unwrap_or(false);
@@ -141,11 +141,14 @@ fn local_stt_profiles(config: Option<&Value>) -> Vec<Value> {
             .all(|key| c[key].as_str().map(|p| Path::new(p).is_file()).unwrap_or(false))
             && c["models"][model]["artifact_path"].as_str().map(|p| Path::new(p).exists()).unwrap_or(false)).unwrap_or(false);
         let supported = registry_supports_profile(registry.as_ref(), id);
-        let available = configured && supported;
+        let available = configured && supported && (!automatic || accelerated);
         let model_name = if model=="trelis" {"Trelis"} else {"Apex"};
         let reason = if !configured {"Local runtime needs setup (STTApp/runtime.json)".to_owned()}
+            else if automatic && !supported {"Automatic live Trelis requires a local runtime with both 5-second and 10-second windows.".to_owned()}
             else if !supported {format!("Local worker needs setup or an update for {model_name} {seconds}s. Update the local STT runtime.")}
             else if model=="apex" {"Available as a separate fallback transcript".to_owned()}
+            else if automatic && accelerated {"Live Trelis uses two 5-second windows, then 10-second windows.".to_owned()}
+            else if automatic {"Automatic live Trelis requires a configured OpenVINO GPU runtime.".to_owned()}
             else if accelerated {format!("Local GPU runtime configured; {seconds}-second audio windows plus processing time")}
             else {"Local Trelis transcription runs after recording finishes on this runtime; Apex fallback is available".to_owned()};
         json!({"id":id,"model":model,"chunk_seconds":seconds,"available":available,
@@ -163,12 +166,24 @@ fn runtime_registry(config: &Value) -> Option<Value> {
 fn registry_supports_profile(registry: Option<&Value>, profile: &str) -> bool {
     let (model, seconds) = match profile_parts(profile) { Ok(parts) => parts, Err(_) => return false };
     registry.and_then(|registry| registry["application_profiles"][model].as_array())
-        .map(|durations| durations.iter().any(|duration| duration.as_u64() == Some(seconds.into())))
+        .map(|durations| {
+            let supports = |length| durations.iter().any(|duration| duration.as_u64() == Some(length));
+            supports(seconds.into()) && (profile != "trelis-auto" || supports(5))
+        })
         .unwrap_or(false)
 }
 
 fn require_runtime_profile(config: &Value, profile: &str) -> Result<(), String> {
     let (model, seconds) = profile_parts(profile)?;
+    if profile == "trelis-auto" {
+        if !trelis_live_gpu(config) {
+            return Err("Automatic live Trelis requires a configured OpenVINO GPU runtime.".into());
+        }
+        if !registry_supports_profile(runtime_registry(config).as_ref(), profile) {
+            return Err("Automatic live Trelis requires a runtime with both 5-second and 10-second windows. Update the local STT runtime; saved recordings are preserved.".into());
+        }
+        return Ok(());
+    }
     if registry_supports_profile(runtime_registry(config).as_ref(), profile) { return Ok(()); }
     let model_name = if model=="trelis" {"Trelis"} else {"Apex"};
     Err(format!("The local worker needs setup or an update for {model_name} {seconds}s. Update the local STT runtime before starting this chunk size; saved recordings and existing jobs are preserved."))
@@ -594,14 +609,20 @@ fn capture_ready_for_final(session: &Path) -> Result<bool, String> {
         && recovered["source_journal_sha256"] == format!("{:x}", Sha256::digest(&bytes)))
 }
 
+fn trelis_live_gpu(config: &Value) -> bool {
+    config["models"]["trelis"]["backend"] == "openvino" && config["models"]["trelis"]["device"] == "GPU"
+}
+
 fn validate_trelis_timing(config: &Value, session: &Path) -> Result<(),String> {
-    let live_gpu=config["models"]["trelis"]["backend"] == "openvino" && config["models"]["trelis"]["device"] == "GPU";
-    if live_gpu || capture_ready_for_final(session)? { return Ok(()); }
+    if trelis_live_gpu(config) || capture_ready_for_final(session)? { return Ok(()); }
     Err("This Trelis runtime transcribes after recording. Finish or recover the saved recording first; Apex fallback is available while recording.".into())
 }
 
 fn validate_workflow_role(role: Option<&str>, profile: &str) -> Result<(), String> {
     let (model, _) = profile_parts(profile)?;
+    if profile == "trelis-auto" && role != Some("live-final") {
+        return Err("Choose a fixed Trelis window length for a separate transcript version.".into());
+    }
     match role {
         None => Ok(()),
         Some("live-draft") if profile == "apex-20" => Ok(()),
@@ -1596,6 +1617,9 @@ mod tests {
         assert!(validate_workflow_role(Some("live-final"), "apex-20").is_err());
         assert!(validate_workflow_role(Some("final"), "apex-20").is_err());
         assert!(validate_workflow_role(None, "apex-20").is_ok());
+        assert!(validate_workflow_role(Some("live-final"), "trelis-auto").is_ok());
+        assert!(validate_workflow_role(Some("final"), "trelis-auto").is_err());
+        assert!(validate_workflow_role(None, "trelis-auto").is_err());
         for profile in ["trelis-5", "trelis-10", "trelis-20"] {
             assert!(validate_workflow_role(Some("final"), profile).is_ok());
             assert!(validate_workflow_role(Some("live-final"), profile).is_ok());
@@ -1637,10 +1661,12 @@ mod tests {
         }
         // Stored pre-choice transcripts keep the original profile identity.
         assert_eq!(profile_parts("trelis-20").unwrap(),("trelis",20));
+        assert_eq!(profile_parts("trelis-auto").unwrap(),("trelis",10));
         assert_eq!(profile_parts("apex-20").unwrap(),("apex",20));
     }
     #[test] fn final_profile_metadata_admits_only_declared_trelis_profiles() {
         assert!(validate_final_profile(None).is_ok());
+        assert!(validate_final_profile(Some("trelis-auto")).is_ok());
         for profile in ["trelis-5", "trelis-10", "trelis-20"] {
             assert!(validate_final_profile(Some(profile)).is_ok());
         }
@@ -1667,7 +1693,7 @@ mod tests {
     }
     #[test] fn profile_list_shares_runtime_availability_and_reports_each_duration() {
         let missing = local_stt_profiles(None);
-        assert_eq!(missing.len(), 4);
+        assert_eq!(missing.len(), 5);
         assert!(missing.iter().all(|profile| profile["available"] == false));
         let root = tempfile::tempdir().unwrap();
         let mut config = synthetic_asr_runtime(root.path(), "warm");
@@ -1679,7 +1705,7 @@ mod tests {
             "apex":{"backend":"whisper.cpp", "artifact_path":apex}});
         let profiles = local_stt_profiles(Some(&config));
         assert_eq!(profiles.iter().map(|profile| profile["id"].as_str().unwrap()).collect::<Vec<_>>(),
-            ["trelis-5", "trelis-10", "trelis-20", "apex-20"]);
+            ["trelis-auto", "trelis-5", "trelis-10", "trelis-20", "apex-20"]);
         for profile in &profiles {
             let (model, seconds) = profile_parts(profile["id"].as_str().unwrap()).unwrap();
             assert_eq!(profile["model"], model);
@@ -1696,7 +1722,7 @@ mod tests {
         }
         config["models"]["trelis"]["device"] = json!("CPU");
         for profile in local_stt_profiles(Some(&config)).iter().filter(|profile| profile["model"] == "trelis") {
-            assert_eq!(profile["available"], true);
+            assert_eq!(profile["available"], profile["id"] != "trelis-auto");
             assert_eq!(profile["live_replay_supported"], false);
             assert_eq!(profile["recommended_timing"], "after-recording");
         }
@@ -1711,13 +1737,15 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut config = synthetic_asr_runtime(root.path(), "installed");
         let artifact = root.path().join("model"); fs::create_dir(&artifact).unwrap();
-        config["models"] = json!({"trelis":{"backend":"openvino", "device":"GPU", "artifact_path":artifact},
+        let export = root.path().join("export"); fs::create_dir(&export).unwrap();
+        fs::write(export.join("conversion-provenance.json"), b"{}").unwrap();
+        config["models"] = json!({"trelis":{"backend":"openvino", "device":"GPU", "artifact_path":artifact, "export_path":export},
             "apex":{"backend":"whisper.cpp", "artifact_path":artifact}});
         let registry = Path::new(config["registry_path"].as_str().unwrap());
         let legacy = json!({"application_profiles":{"apex":[15,20,30],"trelis":[15,20]}});
         fs::write(registry, serde_json::to_vec(&legacy).unwrap()).unwrap();
         let legacy_choices = local_stt_profiles(Some(&config));
-        assert_eq!(legacy_choices.len(), 4);
+        assert_eq!(legacy_choices.len(), 5);
         assert!(legacy_choices.iter().all(|profile| !profile["id"].as_str().unwrap().ends_with("-15")));
         for profile in ["apex-20", "trelis-20"] {
             assert!(require_runtime_profile(&config, profile).is_ok());
@@ -1731,10 +1759,15 @@ mod tests {
         }
         assert!(!registry_supports_profile(Some(&legacy), "trelis-15"));
         assert!(require_runtime_profile(&config, "trelis-15").is_err());
+        assert!(require_runtime_profile(&config, "trelis-auto").is_err());
+        for length in [5, 10] {
+            let partial = json!({"application_profiles":{"trelis":[length]}});
+            assert!(!registry_supports_profile(Some(&partial), "trelis-auto"));
+        }
         let modern = json!({"application_profiles":{"apex":[20],"trelis":[5,10,20]}});
         fs::write(registry, serde_json::to_vec(&modern).unwrap()).unwrap();
         assert!(local_stt_profiles(Some(&config)).iter().all(|profile| profile["available"] == true));
-        for profile in ["apex-20", "trelis-5", "trelis-10", "trelis-20"] {
+        for profile in ["apex-20", "trelis-auto", "trelis-5", "trelis-10", "trelis-20"] {
             assert!(require_runtime_profile(&config, profile).is_ok());
         }
         let malformed = json!({"application_profiles":{"apex":[20],"trelis":["5",10.0,-20]}});

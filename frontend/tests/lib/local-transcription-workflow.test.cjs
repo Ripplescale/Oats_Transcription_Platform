@@ -230,6 +230,7 @@ test('CPU runtime records first and starts its same Trelis transcript only after
   assert.equal(f.live().job,undefined); assert.equal(f.count('start_local_transcription'),0);
   await f.workflow.captureStopped(capture);
   assert.equal(f.live().job.state,'running'); assert.equal(f.live().role,'live-final');
+  assert.equal(f.live().job.profile,'trelis-10');
   assert.equal(f.count('start_local_transcription'),1); assert.equal(f.workflow.state.runs.length,1);
 });
 
@@ -242,6 +243,42 @@ test('an early capture start waits for runtime timing inspection before creating
   assert.equal(f.live().preferences.timing,'after-recording'); assert.equal(f.live().job,undefined);
   await f.workflow.captureStopped(capture);
   assert.equal(f.live().job.state,'running'); assert.equal(f.count('get_local_stt_profiles'),1);
+});
+
+test('Finish during startup inspection creates one automatic job for the saved capture', async () => {
+  const f = fixture({ preferences: { profile: 'trelis-20' } });
+  let release;
+  f.gateProfiles(new Promise(resolve => { release = resolve; }), 'during-recording');
+  const handles = [f.workflow.captureStarted(capture), f.workflow.captureStopped(capture)];
+  await Promise.resolve();
+  assert.equal(f.count('get_local_stt_profiles'), 1);
+  assert.equal(f.count('start_local_transcription'), 0);
+  release();
+  await Promise.all(handles);
+  assert.equal(f.live().job.profile, 'trelis-auto');
+  assert.equal(f.live().recording, false);
+  assert.equal(f.live().captureEnded, true);
+  assert.equal(f.count('start_local_transcription'), 1);
+  assert.equal(f.count('stop_local_transcription'), 0);
+});
+
+test('a failed startup profile probe keeps its capture deferred while a later setup check enables automatic live transcription', async () => {
+  const f = fixture({ preferences: { profile: 'trelis-5' } });
+  f.gateProfiles(Promise.reject(new Error('synthetic local probe failure')));
+  await f.workflow.captureStarted(capture);
+  assert.equal(f.live().preferences.timing, 'after-recording');
+  assert.equal(f.live().preferences.profile, 'trelis-5');
+  assert.equal(f.live().job, undefined);
+  f.workflow.configureProfiles([
+    { id: 'trelis-auto', available: true, recommended_timing: 'during-recording' },
+    { id: 'trelis-5', available: true, recommended_timing: 'during-recording' },
+  ]);
+  await f.workflow.captureStopped(capture);
+  assert.equal(f.live().job.profile, 'trelis-5');
+  f.status(f.live(), { state: 'complete' }); await f.workflow.tick();
+  await f.workflow.captureStarted(second);
+  assert.equal(f.live(second).job.profile, 'trelis-auto');
+  assert.equal(f.workflow.state.preferences.profile, 'trelis-5');
 });
 
 test('runtime timing changes affect future captures without rewriting active job preferences', async () => {
@@ -487,7 +524,7 @@ test('manual versions cannot hijack a paired capture when a duplicate stop arriv
 test('new calls start a single primary Trelis live job and drain that same job after stop', async () => {
   const f = fixture(); await Promise.all([f.workflow.captureStarted(capture), f.workflow.captureStarted(capture)]);
   assert.equal(f.runs().length, 1); const live = f.live(), id = live.job.job_id;
-  assert.equal(live.primary, true); assert.equal(live.preferences.profile, 'trelis-10');
+  assert.equal(live.primary, true); assert.equal(live.preferences.profile, 'trelis-auto');
   assert.equal(live.preferences.timing, 'during-recording'); assert.equal(f.count('start_local_transcription'), 1);
   f.status(live, { segments: [segment()] }); await f.workflow.tick();
   assert.equal(live.transcriptMeetingId, live.meetingId);
@@ -673,7 +710,7 @@ test('duplicate capture events cannot launch two ASR jobs', async () => {
   assert.ok(f.live(second).job); assert.equal(f.live(third).job, undefined);
 });
 
-test('rendered ASR retry and rerun controls respect another transcription', async () => {
+test('rendered transcription controls respect running jobs and live profile availability', async () => {
   const React = require('react');
   const { renderToStaticMarkup } = require('react-dom/server');
   const panelSource = fs.readFileSync(path.join(__dirname, '../../src/components/LocalTranscriptionPanel.tsx'), 'utf8');
@@ -685,11 +722,11 @@ test('rendered ASR retry and rerun controls respect another transcription', asyn
   await f.workflow.captureStarted(second); await f.workflow.captureStopped(second);
   f.status(f.live(second), { state: 'failed' }); await f.workflow.tick();
   const props = { sessionDir: second.session_dir, meetingId: f.live(second).meetingId };
-  const render = () => {
+  const render = (panelProps = props, profiles = [{ id: 'trelis-10', available: true }]) => {
     let hook = 0;
     const panel = { exports: {}, require: id => {
       if (id === 'react') return { ...React, useEffect: () => {}, useState: initial => [
-        hook++ === 0 ? [{ id: 'trelis-10', available: true }] : initial, () => {},
+        hook++ === 0 ? profiles : initial, () => {},
       ] };
       if (id === '@tauri-apps/api/core') return { invoke: () => { throw new Error('render must not invoke native commands'); } };
       if (id === 'next/navigation') return { useRouter: () => ({ push: () => {} }) };
@@ -700,7 +737,7 @@ test('rendered ASR retry and rerun controls respect another transcription', asyn
       return require(id);
     } };
     vm.runInNewContext(panelCompiled.outputText, panel);
-    return renderToStaticMarkup(React.createElement(panel.exports.LocalTranscriptionPanel, props));
+    return renderToStaticMarkup(React.createElement(panel.exports.LocalTranscriptionPanel, panelProps));
   };
   const enabled = (html, label) => {
     const match = html.match(new RegExp(`<button\\b[^>]*>${label}</button>`));
@@ -719,6 +756,15 @@ test('rendered ASR retry and rerun controls respect another transcription', asyn
   delete f.live(second).job;
   assert.match(render(), /Waiting for another transcription to finish/);
   f.live(second).job = pending;
+  f.workflow.setPreferences({ profile: 'trelis-20', languageMode: 'hinglish', timing: 'during-recording' });
+  const fixed = { id: 'trelis-20', available: true, recommended_timing: 'during-recording' };
+  const auto = { id: 'trelis-auto', available: true, recommended_timing: 'during-recording' };
+  html = render({}, [fixed, { ...auto, available: false }]);
+  assert.match(html, /aria-label="Trelis chunk length"/);
+  assert.match(html, /Trelis uses 20-second windows/);
+  html = render({}, [fixed, auto]);
+  assert.doesNotMatch(html, /aria-label="Trelis chunk length"/);
+  assert.match(html, /Trelis uses two 5-second windows, then 10-second windows/);
 });
 
 test('adopting a durable fallback cannot bind it as the primary transcript', async () => {
@@ -752,18 +798,69 @@ test('chunk preferences default to 10 and persist each valid Trelis duration', (
   }
 });
 
-test('chosen chunk size stays with the live job after preferences change, fallback and resume', async () => {
+test('new live calls use automatic windows despite fixed saved replay preferences', async () => {
   for (const profile of ['trelis-5', 'trelis-10', 'trelis-20']) {
     const f = fixture({ preferences: { profile } }); await f.workflow.captureStarted(capture);
-    const id = f.live().job.job_id; assert.equal(f.live().job.profile, profile);
+    const id = f.live().job.job_id; assert.equal(f.live().job.profile, 'trelis-auto');
+    assert.equal(f.workflow.state.preferences.profile, profile);
     f.workflow.setPreferences({ profile: 'trelis-20', languageMode: 'hinglish', timing: 'during-recording' });
     await f.workflow.useApexFallback(f.live()); f.status(f.live(), { state: 'stopped' }); await f.workflow.tick();
-    assert.equal(f.fallback().job.profile, 'apex-20'); assert.equal(f.fallback().job.final_profile, profile);
-    assert.equal(f.calls.find(call => call.args.workflowRole === 'fallback').args.finalProfile, profile);
+    assert.equal(f.fallback().job.profile, 'apex-20'); assert.equal(f.fallback().job.final_profile, 'trelis-auto');
+    assert.equal(f.calls.find(call => call.args.workflowRole === 'fallback').args.finalProfile, 'trelis-auto');
     f.status(f.fallback(), { state: 'complete' }); await f.workflow.tick();
     await f.workflow.retry(f.live()); await f.workflow.captureStopped(capture);
-    assert.equal(f.live().job.job_id, id); assert.equal(f.live().job.profile, profile);
+    assert.equal(f.live().job.job_id, id); assert.equal(f.live().job.profile, 'trelis-auto');
   }
+});
+
+test('a new client attaching to a durable fixed-window live job preserves the native profile', async () => {
+  const f = fixture({ preferences: { profile: 'trelis-5' } });
+  const job = { job_id: 'old-primary', session_dir: capture.session_dir, workflow_role: 'live-final',
+    profile: 'trelis-20', state: 'stopped', segments: [] };
+  f.jobs.set(job.job_id, job);
+  await f.workflow.captureStarted(capture);
+  assert.equal(f.calls.find(call => call.command === 'start_local_transcription').args.profile, 'trelis-auto');
+  assert.equal(f.live().job.job_id, job.job_id);
+  assert.equal(f.live().preferences.profile, 'trelis-20');
+  f.reload();
+  await f.workflow.refreshAfterReload(capture);
+  await f.workflow.retry(f.live());
+  assert.equal(f.live().job.profile, 'trelis-20');
+  assert.equal(f.count('resume_local_transcription'), 1);
+  assert.equal(f.workflow.state.preferences.profile, 'trelis-5');
+});
+
+test('an older GPU registry can still run its supported fixed live profile', async () => {
+  const f = fixture({ preferences: { profile: 'trelis-20' } });
+  f.workflow.configureProfiles([
+    { id: 'trelis-auto', available: false, recommended_timing: 'during-recording' },
+    { id: 'trelis-20', available: true, recommended_timing: 'during-recording' },
+  ]);
+  await f.workflow.captureStarted(capture);
+  assert.equal(f.live().preferences.timing, 'during-recording');
+  assert.equal(f.live().job.profile, 'trelis-20');
+  assert.equal(f.workflow.state.preferences.profile, 'trelis-20');
+});
+
+test('native rediscovery keeps a stopped automatic job on its original profile after a CPU setup change', async () => {
+  const f = fixture({ preferences: { profile: 'trelis-20' } });
+  f.workflow.configureProfiles([
+    { id: 'trelis-auto', available: false, recommended_timing: 'after-recording' },
+    { id: 'trelis-20', available: true, recommended_timing: 'after-recording' },
+  ]);
+  const job = { job_id: 'automatic-prior', session_dir: capture.session_dir, capture_session_id: capture.session_id,
+    profile: 'trelis-auto', workflow_role: 'live-final', state: 'stopped', segments: [segment()] };
+  f.jobs.set(job.job_id, job);
+  await f.workflow.refreshAfterReload(capture);
+  assert.equal(f.live().job.job_id, job.job_id);
+  assert.equal(f.live().preferences.profile, 'trelis-auto');
+  assert.equal(f.count('start_local_transcription'), 0);
+  assert.equal(f.count('resume_local_transcription'), 0);
+  await f.workflow.captureStopped(capture);
+  await f.workflow.retry(f.live());
+  assert.equal(f.count('resume_local_transcription'), 1);
+  assert.equal(f.live().job.profile, 'trelis-auto');
+  assert.equal(f.workflow.state.preferences.profile, 'trelis-20');
 });
 
 test('manual versions preserve all chosen Trelis durations without rewriting historical20', async () => {
@@ -776,7 +873,7 @@ test('manual versions preserve all chosen Trelis durations without rewriting his
 });
 
 test('fallback-only native recovery restores selected final duration while old fallback remains20', async () => {
-  for (const finalProfile of ['trelis-5', 'trelis-10', 'trelis-20', undefined]) {
+  for (const finalProfile of ['trelis-auto', 'trelis-5', 'trelis-10', 'trelis-20', undefined]) {
     const f = fixture({ preferences: { profile: 'trelis-10' } });
     const job = { job_id: 'fallback-only', session_dir: capture.session_dir, capture_session_id: capture.session_id,
       profile: 'apex-20', final_profile: finalProfile, workflow_role: 'fallback', state: 'complete', segments: [] };

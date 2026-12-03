@@ -76,17 +76,73 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.OATS_UPDATER_PRIVATE_KEY_PASSWORD }}
         run: |
           ./scripts/package-windows-release.ps1 -Version $env:OATS_RELEASE_VERSION -PublicKeyPath $env:OATS_RELEASE_KEY_PATH -ReleaseNotesPath $env:OATS_RELEASE_NOTES -BuildToolsPath $env:OATS_RELEASE_BUILD_TOOLS -LibClangPath $env:OATS_RELEASE_CLANG -StageRoot C:\OatsBuild -OutputDirectory C:\OatsRelease
+      - name: Test and build the 0.9.0 complete setup
+        if: github.ref_name == 'v0.9.0'
+        run: |
+          ./scripts/package-windows-setup.ps1 -Version $env:OATS_RELEASE_VERSION -SetupId d1acc751d82e46e9b8e0 -PublicKeyPath $env:OATS_RELEASE_KEY_PATH -BuildToolsPath $env:OATS_RELEASE_BUILD_TOOLS -AppReleaseDirectory C:\OatsRelease -OutputRoot C:\OatsSetup
+      - name: Sign and verify the complete setup
+        if: github.ref_name == 'v0.9.0'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.OATS_UPDATER_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.OATS_UPDATER_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setupRoot = 'C:\OatsSetup\d1acc751d82e46e9b8e0'
+          $cli = 'C:\OatsBuild\source\frontend\node_modules\@tauri-apps\cli\tauri.js'
+          $files = @('Oats-Setup.exe', 'Oats-Repair.exe')
+          $verify = 'const fs=require("fs"),v=require(process.argv[1]);v.verifySignedInstaller(fs.readFileSync(process.argv[2]),fs.readFileSync(process.argv[2]+".sig","utf8"),fs.readFileSync(process.argv[3],"utf8"),process.argv[4]);'
+          foreach ($name in $files) {
+            $exe = Join-Path $setupRoot $name
+            & node $cli signer sign --app-version $env:OATS_RELEASE_VERSION $exe *> $null
+            if ($LASTEXITCODE -ne 0) { throw "Complete setup signing failed for $name." }
+            & node -e $verify (Join-Path $env:GITHUB_WORKSPACE 'scripts/windows-update-feed.cjs') $exe $env:OATS_RELEASE_KEY_PATH $env:OATS_RELEASE_VERSION
+            if ($LASTEXITCODE -ne 0) { throw "Complete setup signature verification failed for $name." }
+          }
+          [IO.File]::WriteAllText((Join-Path $setupRoot 'SOURCE-COMMIT.txt'), "$env:GITHUB_SHA`n")
+          $verifiedNames = @('bundle.json', 'SOURCE-COMMIT.txt') + $files + @($files | ForEach-Object { "$_.sig" })
+          $checksums = foreach ($name in $verifiedNames) {
+            "$((Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $setupRoot $name)).Hash.ToLowerInvariant())  $name"
+          }
+          $checksums | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $setupRoot 'SHA256SUMS.txt')
       - name: Publish the complete verified release
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           $ErrorActionPreference = 'Stop'
+          function Confirm-UploadedRelease([string]$tag, [string[]]$paths) {
+            $id = & gh release view $tag --repo $env:GITHUB_REPOSITORY --json databaseId --jq '.databaseId'
+            if ($LASTEXITCODE -ne 0 -or $id -notmatch '^\d+$') { throw "Could not identify draft release $tag." }
+            $uploaded = & gh api "repos/$env:GITHUB_REPOSITORY/releases/$id/assets"
+            if ($LASTEXITCODE -ne 0) { throw "Could not verify uploaded assets for $tag." }
+            $assets = @($uploaded | ConvertFrom-Json)
+            if ($assets.Count -ne $paths.Count) { throw "Unexpected uploaded asset list for $tag." }
+            foreach ($path in $paths) {
+              $file = Get-Item -LiteralPath $path
+              $asset = @($assets | Where-Object { $_.name -ceq $file.Name })
+              $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant()
+              if ($asset.Count -ne 1 -or $asset[0].size -ne $file.Length -or $asset[0].digest -cne "sha256:$hash") {
+                throw "Upload verification failed for $($file.Name)."
+              }
+            }
+          }
           $existing = & gh release view $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --json tagName 2>$null
           if ($LASTEXITCODE -eq 0) { throw 'This release already exists. Never overwrite published or partial release files automatically.' }
           $asset = "oats_$($env:OATS_RELEASE_VERSION)_x64-setup.exe"
           $files = @("C:\OatsRelease\$asset", "C:\OatsRelease\$asset.sig", 'C:\OatsRelease\latest.json', 'C:\OatsRelease\SHA256SUMS.txt', 'C:\OatsRelease\SOURCE-COMMIT.txt')
           & gh release create $env:RELEASE_TAG @files --repo $env:GITHUB_REPOSITORY --verify-tag --draft --title "oats $($env:OATS_RELEASE_VERSION)" --notes-file $env:OATS_RELEASE_NOTES
           if ($LASTEXITCODE -ne 0) { throw 'Release upload failed. Any draft remains unpublished for review.' }
+          Confirm-UploadedRelease $env:RELEASE_TAG $files
+          if ($env:RELEASE_TAG -eq 'v0.9.0') {
+            $setupTag = 'setup-d1acc751d82e46e9b8e0'
+            $setupRoot = 'C:\OatsSetup\d1acc751d82e46e9b8e0'
+            $setupAssets = @('Oats-Setup.exe', 'Oats-Setup.exe.sig', 'Oats-Repair.exe', 'Oats-Repair.exe.sig', 'bundle.json', 'SHA256SUMS.txt', 'SOURCE-COMMIT.txt')
+            $paths = @($setupAssets | ForEach-Object { Join-Path $setupRoot $_ })
+            & gh release create $setupTag @paths --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --draft --latest=false --title 'oats 0.9.0 complete Windows setup' --notes-file $env:OATS_RELEASE_NOTES
+            if ($LASTEXITCODE -ne 0) { throw 'Complete Windows setup upload failed; the update is still a draft.' }
+            Confirm-UploadedRelease $setupTag $paths
+            & gh release edit $setupTag --repo $env:GITHUB_REPOSITORY --draft=false --latest=false
+            if ($LASTEXITCODE -ne 0) { throw 'Complete setup is still a draft.' }
+          }
           & gh release edit $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --draft=false --latest
           if ($LASTEXITCODE -ne 0) { throw 'The complete release remains a draft; publication failed.' }

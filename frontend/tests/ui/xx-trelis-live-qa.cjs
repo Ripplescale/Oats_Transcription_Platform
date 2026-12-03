@@ -118,26 +118,28 @@ async function main() {
     await page.getByRole('tab', { name: 'Transcription', exact: true }).click();
     await page.getByText('Trelis live transcript', { exact: false }).first().waitFor();
     assert.equal(await page.getByLabel('Local transcription profile').count(), 0);
-    assert.equal(await page.getByLabel('Trelis chunk length').inputValue(), 'trelis-10');
-    assert.equal(await page.getByLabel('Trelis chunk length').locator('option').count(), 3);
-    for (const profile of ['trelis-5', 'trelis-20', 'trelis-10']) {
-      await page.getByLabel('Trelis chunk length').selectOption(profile);
-      assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('sttapp.local-workflow.v1')).preferences.profile), profile);
-    }
+    assert.equal(await page.getByLabel('Trelis chunk length').count(), 0);
+    await page.getByText(/two 5-second windows, then 10-second windows/).first().waitFor();
+    await page.evaluate(() => {
+      const key = 'sttapp.local-workflow.v1';
+      const saved = JSON.parse(localStorage.getItem(key)) ?? {};
+      localStorage.setItem(key, JSON.stringify({ ...saved, preferences: { ...saved.preferences, profile: 'trelis-20' } }));
+    });
     await page.reload();
     await page.waitForFunction(() => window.qaCalls.some(call => call.command === 'get_active_capture'));
     await page.getByRole('tab', { name: 'Transcription', exact: true }).click();
-    assert.equal(await page.getByLabel('Trelis chunk length').inputValue(), 'trelis-10');
-    await screenshot('chunk-selector-1440x900.png');
-    report.checks.push('5,10,20-second chunk choices persist; new settings default to10 and survive reload');
+    await page.getByText(/two 5-second windows, then 10-second windows/).first().waitFor();
+    assert.equal(await page.getByLabel('Trelis chunk length').count(), 0);
+    await screenshot('automatic-windows-1440x900.png');
+    report.checks.push('Live settings explain automatic windows even with a fixed saved replay preference');
     await page.goto('http://127.0.0.1:3126/');
     await page.waitForFunction(() => window.qaCalls.some(call => call.command === 'get_active_capture'));
     await page.evaluate(() => window.qaStart());
     await page.waitForFunction(() => window.qaLiveState().jobs.length === 1);
     assert.equal((await page.evaluate(() => window.qaLiveState().jobs[0])).workflow_role, 'live-final');
-    assert.equal((await page.evaluate(() => window.qaLiveState().jobs[0])).profile, 'trelis-10');
+    assert.equal((await page.evaluate(() => window.qaLiveState().jobs[0])).profile, 'trelis-auto');
     await page.getByLabel('Recording options', { exact: true }).click();
-    assert.equal(await page.getByLabel('Trelis chunk length').isDisabled(), true);
+    assert.equal(await page.getByLabel('Trelis chunk length').count(), 0);
     if (checkWarmup) {
       await page.getByText('Loading Trelis. Your audio is being saved while the model gets ready; the first transcript can take about a minute.', { exact: true }).waitFor();
       await screenshot('model-loading-1440x900.png');
@@ -145,18 +147,17 @@ async function main() {
     }
     await page.evaluate(() => window.qaSetJob('live-final', 'running', 2));
     await page.getByRole('button', { name: 'Show transcript', exact: true }).click();
-    await page.getByText('Trelis · 10-second windows plus processing · original Hindi + English script', { exact: true }).waitFor();
+    await page.getByText('Trelis · two 5-second windows, then 10-second windows plus processing · original Hindi + English script', { exact: true }).waitFor();
     await page.getByRole('button', { name: 'Use Apex fallback', exact: true }).waitFor();
     await screenshot('live-trelis-1440x900.png');
-    await page.getByText('Trelis · 10-second windows plus processing · original Hindi + English script', { exact: true }).waitFor();
-    report.checks.push('One primary Trelis10 live job starts from a synthetic recording event and displays its chosen duration and mixed-script text');
+    report.checks.push('One automatic Trelis job starts from a synthetic recording event and displays its cadence and mixed-script text');
     await page.getByRole('button', { name: 'Use Apex fallback', exact: true }).click();
     await page.waitForFunction(() => window.qaCalls.some(call => call.command === 'stop_local_transcription'));
     await page.waitForTimeout(3200);
     assert.equal((await page.evaluate(() => window.qaLiveState().jobs)).length, 1);
     await page.evaluate(() => window.qaSetJob('live-final', 'stopped', 3));
     await page.waitForFunction(() => window.qaLiveState().jobs.length === 2);
-    assert.equal((await page.evaluate(() => window.qaLiveState().jobs.find(job => job.workflow_role === 'fallback'))).final_profile, 'trelis-10');
+    assert.equal((await page.evaluate(() => window.qaLiveState().jobs.find(job => job.workflow_role === 'fallback'))).final_profile, 'trelis-auto');
     assert.equal((await page.evaluate(() => window.qaLiveState().imported.primary)).length, 3);
     await page.evaluate(() => window.qaSetJob('fallback', 'running', 2));
     await page.getByText('Welcome back. Aaj Project Willow ki workshop plan karte hain.', { exact: true }).waitFor();
@@ -169,13 +170,14 @@ async function main() {
     await page.getByRole('navigation', { name: 'Transcript versions' }).getByRole('button', { name: 'Apex fallback', exact: true }).waitFor();
     await page.getByRole('button', { name: 'Tools', exact: true }).click();
     await page.getByText('Transcription & versions', { exact: true }).click();
-    assert.equal(await page.getByLabel('Trelis chunk length').inputValue(), 'trelis-10');
+    assert.equal(await page.getByLabel('Trelis chunk length').inputValue(), 'trelis-20');
+    assert.equal(await page.getByLabel('Trelis chunk length').locator('option').count(), 3);
     await page.getByLabel('Trelis chunk length').selectOption('trelis-5');
     await page.getByLabel('Local transcription profile').selectOption('apex-20');
     assert.equal(await page.getByLabel('Trelis chunk length').count(), 0);
     await page.getByLabel('Local transcription profile').selectOption('trelis-5');
     assert.equal(await page.getByLabel('Trelis chunk length').inputValue(), 'trelis-5');
-    assert.equal((await page.evaluate(() => window.qaLiveState().jobs.find(job => job.workflow_role === 'live-final'))).profile, 'trelis-10');
+    assert.equal((await page.evaluate(() => window.qaLiveState().jobs.find(job => job.workflow_role === 'live-final'))).profile, 'trelis-auto');
     report.checks.push('Library reprocessing model and chunk choices stay independent of existing transcript and rememberTrelis5 after Apex selection');
     await page.getByRole('button', { name: 'Retry Trelis', exact: true }).click();
     await page.waitForFunction(() => window.qaCalls.some(call => call.command === 'resume_local_transcription'));

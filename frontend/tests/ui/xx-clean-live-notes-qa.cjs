@@ -28,7 +28,7 @@ async function installCleanLiveFixture(page) {
     ];
     let live = { version: 1, meeting_id: 'qa-live', revision: 0, notes: '', project_id: null,
       corrections: [], speaker_names: {}, segment_metadata: {}, speaker_metadata: null,
-      source_meeting_id: 'qa-live', source_job_id: 'qa-live-job', profile: 'trelis-10', workflow_role: 'live-final' };
+      source_meeting_id: 'qa-live', source_job_id: 'qa-live-job', profile: 'trelis-auto', workflow_role: 'live-final' };
     let title = 'Untitled note';
     const raw = [
       { id: 'clean-first', text: 'आज Project Willow की workshop plan करते हैं. We need 24 sketchbooks.', source_track: 'system', start_seconds: 0, end_seconds: 20 },
@@ -94,7 +94,7 @@ async function installCleanLiveFixture(page) {
       if (command === 'ensure_capture_meeting') { hasMeeting = true; return { meeting_id: 'qa-live' }; }
       if (command === 'start_local_transcription') {
         if (job) throw Error('Duplicate synthetic transcription job');
-        if (args.profile !== 'trelis-10' || args.workflowRole !== 'live-final') throw Error('Unexpected profile or workflow role');
+        if (args.profile !== 'trelis-auto' || args.workflowRole !== 'live-final') throw Error('Unexpected profile or workflow role');
         job = { job_id: 'qa-live-job', session_dir: capture.session_dir, capture_session_id: capture.session_id,
           profile: args.profile, workflow_role: args.workflowRole, state: 'running', phase: 'loading_model', segments: [] };
         return clone(job);
@@ -110,7 +110,7 @@ async function installCleanLiveFixture(page) {
         return { meeting_id: 'qa-live' };
       }
       if (command === 'get_local_transcript_groups') return [{ meeting_id: 'qa-draft', source_meeting_id: 'qa-meeting', workflow_role: 'live-draft' }];
-      if (command === 'get_local_transcript_layers' && args.meetingId === 'qa-live') return { source_meeting_id: 'qa-live', layers: [{ meeting_id: 'qa-live', title, profile: 'trelis-10', workflow_role: 'live-final', state: job?.state ?? 'running', job_id: job?.job_id, primary: true }] };
+      if (command === 'get_local_transcript_layers' && args.meetingId === 'qa-live') return { source_meeting_id: 'qa-live', layers: [{ meeting_id: 'qa-live', title, profile: 'trelis-auto', workflow_role: 'live-final', state: job?.state ?? 'running', job_id: job?.job_id, primary: true }] };
       if (command === 'api_get_meetings') { const rows = await original(command, args); return [...rows, ...(hasMeeting ? [{ id: 'qa-live', title, created_at: '2026-10-03T09:30:00Z', updated_at: '2026-10-03T09:30:00Z', folder_path: capture.session_dir }] : [])]; }
       if (command === 'api_get_meeting_metadata' && args.meetingId === 'qa-live') return { id: 'qa-live', title, created_at: '2026-10-03T09:30:00Z', updated_at: '2026-10-03T09:30:00Z', folder_path: capture.session_dir };
       if (command === 'api_get_meeting_transcripts' && args.meetingId === 'qa-live') return { transcripts: clone(imported.slice(args.offset, args.offset + args.limit)), total_count: imported.length, has_more: false };

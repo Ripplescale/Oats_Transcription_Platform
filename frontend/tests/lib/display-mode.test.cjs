@@ -67,7 +67,7 @@ test('User hides live diagnostics while keeping transcript, timestamps, and actu
     '@/contexts/LocalWorkflowContext': { useLocalWorkflow: () => ({ state }) },
     '@/contexts/RecordingStateContext': { useRecordingState: () => ({ isRecording: true, isPaused: false }) },
     '@/lib/transcript-workspace': { recordingTime: () => '00:12', omitQuietMicrophoneText: () => false, romanizeTranscriptFillers: text => text },
-    '@/lib/local-transcription-workflow': { profileChunkSeconds: () => 20, trelisProfile: profile => profile, isTerminalJob: state => ['complete', 'failed', 'stopped'].includes(state) },
+    '@/lib/local-transcription-workflow': { trelisWindowDescription: () => '20-second windows', trelisRunProfile: profile => profile, isTerminalJob: state => ['complete', 'failed', 'stopped'].includes(state) },
     '@/hooks/usePermissionCheck': { usePermissionCheck: () => ({ isChecking: true }) },
     '@/components/PermissionWarning': { PermissionWarning: () => null },
     '@/components/TranscriptProcessingChecks': { TranscriptProcessingChecks: () => React.createElement('div', null, 'Processing checks') },

@@ -29,6 +29,8 @@ const FILES: &[(&str, &[u8])] = &[
     ("sttbench/runtime/__init__.py", include_bytes!("../../../stt_lab/sttbench/runtime/__init__.py")),
     ("sttbench/runtime/api.py", include_bytes!("../../../stt_lab/sttbench/runtime/api.py")),
     ("sttbench/runtime/assets.py", include_bytes!("../../../stt_lab/sttbench/runtime/assets.py")),
+    ("sttbench/runtime/direct_openvino.py", include_bytes!("../../../stt_lab/sttbench/runtime/direct_openvino.py")),
+    ("sttbench/runtime/direct_openvino_assets.py", include_bytes!("../../../stt_lab/sttbench/runtime/direct_openvino_assets.py")),
 ];
 
 fn identity() -> String {
@@ -99,6 +101,11 @@ pub(crate) fn candidate_config(job: &Path, current: &Path) -> Result<PathBuf, St
     config["worker_script"] = Value::String(directory.join("worker.py").to_string_lossy().into_owned());
     config["registry_path"] = Value::String(directory.join("models.json").to_string_lossy().into_owned());
     config["worker_source_id"] = Value::String(id);
+    if let Some(trelis) = config["models"].get_mut("trelis").and_then(Value::as_object_mut) {
+        // This config belongs to the recording worker. Dictation and old
+        // job snapshots continue to use their own runtime configurations.
+        trelis.entry("meeting_direct_openvino".to_owned()).or_insert(Value::Bool(true));
+    }
     if let Some(model) = CALLHOME_MODEL.get() {
         config["callhome_model"] = Value::String(model.to_string_lossy().into_owned());
     }
@@ -122,12 +129,13 @@ mod tests {
     }
 
     #[test]
-    fn new_job_gets_complete_worker_without_changing_models_or_global_config() {
+    fn new_job_gets_complete_worker_and_a_local_loader_setting() {
         let root = tempfile::tempdir().unwrap();
-        let (job, current, original) = setup(root.path());
+        let (job, current, mut original) = setup(root.path());
         let before = fs::read(&current).unwrap();
         let candidate = candidate_config(&job, &current).unwrap();
         let configured: Value = serde_json::from_slice(&fs::read(&candidate).unwrap()).unwrap();
+        original["models"]["trelis"]["meeting_direct_openvino"] = Value::Bool(true);
         for key in ["models", "python_executable", "speech_gate", "custom_setting"] {
             assert_eq!(configured[key], original[key]);
         }

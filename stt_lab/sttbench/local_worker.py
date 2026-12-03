@@ -27,8 +27,26 @@ from sttbench.speech_gate import assess_window
 
 PROFILES = {'apex-15': ('apex', 15), 'apex-20': ('apex', 20), 'apex-30': ('apex', 30),
             'trelis-5': ('trelis', 5), 'trelis-10': ('trelis', 10),
-            'trelis-15': ('trelis', 15), 'trelis-20': ('trelis', 20)}
+            'trelis-15': ('trelis', 15), 'trelis-20': ('trelis', 20),
+            'trelis-auto': ('trelis', 10)}
 TRACKS = ('microphone', 'system')
+
+
+def window_end(profile: str, seconds: int, cursor: float, limit: float, finalized: bool) -> float | None:
+    if limit <= cursor + 1 / 16000:
+        return None
+    if profile == 'trelis-auto':
+        # Both tracks use the same capture clock. An almost-complete live
+        # window must wait so journal timing cannot shift the next boundary.
+        step = 5 if cursor < 10 else seconds
+        boundary = (math.floor(cursor / step) + 1) * step
+        if not finalized and limit < boundary:
+            return None
+    else:
+        boundary = cursor + seconds
+        if not finalized and limit - cursor < seconds - .001:
+            return None
+    return min(boundary, limit)
 
 
 def write_json(path: Path, value):
@@ -229,6 +247,8 @@ def _recognize_window(spec, config, session, rows, start, end, target, infer, sp
                      'provenance': {'speech_gate': assessment}, 'timing': {}}, audio)
     try:
         result = infer(spec, target, config)
+    except _RecoveryInterrupted:
+        raise
     except Exception as exc:
         result = {'status': 'failed', 'text': '', 'error': str(exc)}
     if audio.get('speech_gate', {}).get('status') == 'unavailable':
@@ -613,7 +633,9 @@ def prewarm_then_run(config_path: Path, handoff_path: Path):
         config = read_json(config_path)
         registry = read_json(Path(config['registry_path']))
         spec = next(model for model in registry['models'] if model['id'] == 'trelis')
-        loaded = warmup(spec, config['models']['trelis'])
+        runtime = config['models']['trelis']
+        loaded = (warmup(spec, runtime, should_continue=parent_alive)
+                  if runtime.get('meeting_direct_openvino') is True else warmup(spec, runtime))
         if loaded['status'] != 'ok':
             print(f"Meeting model preload: {loaded.get('error')}", file=sys.stderr, flush=True)
     except (OSError, ValueError, KeyError, StopIteration) as exc:
@@ -667,6 +689,17 @@ def run_locked(config_path: Path, request_path: Path):
     status.setdefault('superseded_segments', [])
     disable_network()
     stop = job/'stop.request'
+    def keep_running():
+        return not stop.exists() and parent_alive()
+
+    def infer_window(spec, path, options):
+        if options.get('meeting_direct_openvino') is not True:
+            return transcribe(spec, path, options)
+        result = transcribe(spec, path, options, should_continue=keep_running)
+        if result.get('status') == 'cancelled':
+            raise _RecoveryInterrupted()
+        return result
+
     status.pop('error', None)
     last_idle_publication = None
     speakers = None
@@ -685,8 +718,11 @@ def run_locked(config_path: Path, request_path: Path):
             # No dummy inference or fabricated transcript enters the checkpoint.
             status.update(state='running', phase='loading_model')
             write_json(status_path, status)
-            loaded = warmup(spec, runtime)
+            loaded = (warmup(spec, runtime, should_continue=keep_running)
+                      if runtime.get('meeting_direct_openvino') is True else warmup(spec, runtime))
             status['model_startup'] = loaded
+            if loaded.get('status') == 'cancelled':
+                raise _RecoveryInterrupted()
             if loaded['status'] != 'ok':
                 raise RuntimeError('Local model could not load: ' + str(loaded.get('error')))
             status['phase'] = 'transcribing'
@@ -710,23 +746,21 @@ def run_locked(config_path: Path, request_path: Path):
                 window_runtime = {**runtime, 'speech_gate': config.get('speech_gate')} if model == 'trelis' else runtime
                 if _pending_recovery(status, track) is not None:
                     if not recover_pending_segment(status, status_path, job, spec, window_runtime,
-                            session, rows[track], track, finalized, infer=transcribe, gate=assess_window,
-                            keep_running=lambda: not stop.exists() and parent_alive()):
+                            session, rows[track], track, finalized, infer=infer_window, gate=assess_window,
+                            keep_running=keep_running):
                         continue
                 else:
                     cursor = status['cursors'].get(track, 0)
                     limit = available[track]
-                    if limit - cursor < seconds - .001 and not finalized:
+                    end = window_end(request['profile'], seconds, cursor, limit, finalized)
+                    if end is None:
                         continue
-                    if limit <= cursor + 1/16000:
-                        continue
-                    end = min(cursor + seconds, limit)
                     segment_id = f"{request['job_id']}-{track}-{round(cursor*16000)}"
                     target = job/'windows'/f'{track}-{round(cursor*16000)}.wav'
                     status.update(state='running', phase='transcribing')
                     write_json(status_path, status)
                     evaluated = evaluate_window(spec, window_runtime, session, rows[track], cursor,
-                                                 end, target, infer=transcribe, gate=assess_window,
+                                                 end, target, infer=infer_window, gate=assess_window,
                                                  defer_recovery=model == 'trelis')
                     segment = _segment_record(segment_id, track, request['profile'], model, cursor, end, evaluated)
                     if model == 'trelis' and needs_context_recovery(evaluated['result'], evaluated['quality_flags']):

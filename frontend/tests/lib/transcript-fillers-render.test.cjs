@@ -39,7 +39,7 @@ test('live bubbles render Roman fillers without changing the job or other Hindi'
     '@/contexts/LocalWorkflowContext': { useLocalWorkflow: () => ({ state }) },
     '@/contexts/RecordingStateContext': { useRecordingState: () => ({ isRecording: false, isPaused: false }) },
     '@/lib/transcript-workspace': workspace,
-    '@/lib/local-transcription-workflow': { profileChunkSeconds: () => 10, trelisProfile: x => x },
+    '@/lib/local-transcription-workflow': { trelisWindowDescription: () => '10-second windows', trelisRunProfile: x => x },
     '@/hooks/usePermissionCheck': { usePermissionCheck: () => ({ isChecking: true }) },
     '@/components/PermissionWarning': { PermissionWarning: () => null },
     '@/components/TranscriptProcessingChecks': { TranscriptProcessingChecks: () => null },
