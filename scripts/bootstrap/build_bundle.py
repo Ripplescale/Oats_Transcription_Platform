@@ -25,6 +25,16 @@ import zipfile
 REPO = Path(__file__).resolve().parents[2]
 MAX_PART = 1500 * 1024 * 1024
 MAX_INSTALLER = 512 * 1024 * 1024
+MAX_SETUP_WORKER = 1024 * 1024
+SETUP_WORKER_FILES = (
+    "models.json",
+    "sttbench/__init__.py",
+    "sttbench/runtime/__init__.py",
+    "sttbench/runtime/api.py",
+    "sttbench/runtime/assets.py",
+    "sttbench/runtime/direct_openvino.py",
+    "sttbench/runtime/direct_openvino_assets.py",
+)
 CPU_SHA = "f9ec6c52a2e949b62ab51fa21d0d497958f9e41c3010c157c4e42932d5316f3c"
 APP_SHA = "15de3ba739bafe69a370f7d4a7e98458ca23716a07c7b5540915bf224bed4644"
 
@@ -387,6 +397,21 @@ def add_installer_arguments(parser):
     parser.add_argument("--node", type=Path, help="Maintainer Node executable; recipients never need Node")
 
 
+def embed_setup_worker(folder):
+    # Rewraps can keep old immutable model parts. Use this release's exact
+    # current direct meeting API for the GPU check without replacing that worker.
+    worker = folder / ".build/setup-worker.zip"
+    worker.parent.mkdir(exist_ok=True)
+    with zipfile.ZipFile(worker, "x") as archive:
+        for name in SETUP_WORKER_FILES:
+            source = REPO / "stt_lab" / name
+            no_links(source)
+            archive.writestr(zipfile.ZipInfo(name), source.read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
+    if not 0 < worker.stat().st_size <= MAX_SETUP_WORKER:
+        raise ValueError("The bundled setup speech worker exceeds the 1 MiB limit")
+    return worker
+
+
 def compile_setup(manifest, folder, *, app_installer=None, update_feed=None, public_key=None, node=None, allow_fixture=False):
     folder = Path(folder)
     overlay = folder / ".build/app-installer.exe"
@@ -413,6 +438,7 @@ def compile_setup(manifest, folder, *, app_installer=None, update_feed=None, pub
     args.append("/win32manifest:" + str(Path(__file__).with_name("setup.manifest")))
     args.append("/resource:" + str(folder / "msvc-runtime.zip") + ",msvc-runtime.zip")
     args.append("/resource:" + str(Path(__file__).with_name("configure.py")) + ",configure.py")
+    args.append("/resource:" + str(embed_setup_worker(folder)) + ",setup-worker.zip")
     if not allow_fixture:
         args.append("/resource:" + str(overlay) + ",app-installer.exe")
     for assembly in ("System.Net.Http", "System.Web.Extensions", "System.IO.Compression", "System.IO.Compression.FileSystem", "System.Windows.Forms", "System.Drawing"):

@@ -8840,7 +8840,7 @@ dependencies = [
 
 [[package]]
 name = "xx"
-version = "0.8.17"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "async-trait",

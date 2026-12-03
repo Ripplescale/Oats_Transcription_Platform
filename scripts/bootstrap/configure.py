@@ -5,10 +5,12 @@ import argparse
 import hashlib
 import importlib.metadata
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
 import stat
+import struct
 import sys
 import tempfile
 import venv
@@ -139,7 +141,51 @@ def prepare(bundle, device):
     return config
 
 
-def smoke(bundle):
+def gpu_trelis(config):
+    trelis = config["models"]["trelis"]
+    device = str(trelis.get("device", "")).upper()
+    return trelis.get("backend") == "openvino" and (device == "GPU" or (device.startswith("GPU.") and device[4:].isdigit()))
+
+
+def meeting_gpu_implementation(result):
+    if result.get("status") != "ok":
+        return None
+    devices = result.get("execution_devices")
+    if not isinstance(devices, dict):
+        return None
+    for graph in ("encoder", "decoder"):
+        execution = devices.get(graph)
+        if not isinstance(execution, list) or not execution or any(
+                not isinstance(device, str) or (device != "GPU" and not device.startswith("GPU."))
+                for device in execution):
+            return None
+    implementation = result.get("implementation")
+    if implementation == "direct_openvino":
+        return implementation
+    fallback = result.get("direct_openvino_fallback")
+    if (implementation == "optimum_openvino" and isinstance(fallback, dict) and fallback.get("code")
+            and result.get("stock_source_and_export_verified") is True):
+        return implementation
+    return None
+
+
+def write_check_audio(path):
+    # A short, nonzero PCM signal exercises preprocessing as well as decoding.
+    # Fade the three pulses at their boundaries and keep headroom below clipping.
+    samples = bytearray()
+    for index in range(32000):
+        t = index / 16000
+        envelope = math.sin(math.pi * (t * 1.5 % 1)) ** 2
+        sample = 2400 * envelope * (math.sin(2 * math.pi * 170 * t) + 0.3 * math.sin(2 * math.pi * 510 * t))
+        samples.extend(struct.pack("<h", round(sample)))
+    with wave.open(str(path), "wb") as output:
+        output.setnchannels(1)
+        output.setsampwidth(2)
+        output.setframerate(16000)
+        output.writeframes(samples)
+
+
+def smoke(bundle, setup_worker=None):
     """Actually run both packaged engines on disposable synthetic audio offline."""
     candidate = bundle / "candidate-runtime.json"
     config = read(candidate)
@@ -153,34 +199,55 @@ def smoke(bundle):
     results = {}
     with tempfile.TemporaryDirectory(prefix=".oats-speech-check-", dir=cache) as temporary:
         audio = Path(temporary) / "check.wav"
-        with wave.open(str(audio), "wb") as output:
-            output.setnchannels(1)
-            output.setsampwidth(2)
-            output.setframerate(16000)
-            output.writeframes(b"\0\0" * 32000)
-        for model in ("apex", "trelis"):
+        write_check_audio(audio)
+        checks = ["apex", "trelis"]
+        if gpu_trelis(config):
+            checks.append("trelis_meeting")
+        for check in checks:
+            direct = check == "trelis_meeting"
+            model = "trelis" if direct else check
+            worker = setup_worker if direct else bundle / "worker"
+            registry = ("r=json.loads(ZipFile(sys.path[0]).read('models.json'));" if direct else
+                        "r=json.load(open(c['registry_path'],encoding='utf-8'));")
+            direct_option = "options['meeting_direct_openvino']=True;" if direct else ""
             code = (
-                "import sys,json;from pathlib import Path;sys.path.insert(0," + repr(str(bundle / "worker")) + ");"
+                "import sys,json;from pathlib import Path;from zipfile import ZipFile;"
+                "sys.path.insert(0," + repr(str(worker)) + ");"
                 "from sttbench.runtime.api import transcribe;"
                 "c=json.load(open(" + repr(str(candidate)) + ",encoding='utf-8'));"
-                "r=json.load(open(c['registry_path'],encoding='utf-8'));"
+                + registry +
                 "name=" + repr(model) + ";m=next(m for m in r['models'] if m['id']==name);"
                 "options={**c['models'][name],'max_new_tokens':8,'num_beams':1,'timeout_seconds':90,'timestamps':False};"
+                + direct_option +
                 "result=transcribe({**m,**c['models'][name]},Path(" + repr(str(audio)) + "),options);"
-                "print(json.dumps({'status':result['status'],'error':result.get('error'),'device':options.get('device'),'timing':result.get('timing')}))"
+                "p=result.get('provenance') or {};"
+                "conversion=p.get('conversion') or {};"
+                "print(json.dumps({'status':result['status'],'error':result.get('error'),'device':options.get('device'),'timing':result.get('timing'),"
+                "'implementation':p.get('implementation'),'execution_devices':p.get('execution_devices'),"
+                "'stock_source_and_export_verified':conversion.get('ok') is True and conversion.get('source_hashes_independently_verified') is True,"
+                "'openvino_disk_cache_hits':p.get('openvino_disk_cache_hits'),'direct_openvino_fallback':p.get('direct_openvino_fallback')}))"
             )
+            failure = {"model": model, "check": check, "device": config["models"]["trelis"]["device"]}
             try:
+                if direct and (worker is None or not Path(worker).is_file()):
+                    raise ValueError("Setup is missing its direct meeting speech worker")
                 result = json.loads(isolated(bundle / "env/Scripts/python.exe", ["-c", code], bundle, timeout=300).strip().splitlines()[-1])
             except (subprocess.TimeoutExpired, RuntimeError, ValueError, IndexError) as error:
-                write_new(failure_path, {"model": model, "device": config["models"]["trelis"]["device"], "error": str(error)})
+                write_new(failure_path, {**failure, "error": str(error)})
                 raise RuntimeError(f"{model.title()} could not complete its speech test on this PC: {error}") from error
-            results[model] = result
-            if result.get("status") != "ok":
-                detail = result.get("error") or "No successful inference result"
-                write_new(failure_path, {"model": model, "device": config["models"]["trelis"]["device"], "error": detail})
+            results[check] = result
+            if result.get("status") != "ok" or (direct and not meeting_gpu_implementation(result)):
+                detail = result.get("error") or result.get("direct_openvino_fallback") or (
+                    "The meeting inference did not verify the encoder and decoder both ran on the GPU"
+                    if direct else "No successful inference result")
+                # Integrity failures require the verified package to be restored.
+                integrity_failure = isinstance(detail, dict) and detail.get("code") in {
+                    "direct_assets_unverified", "model_assets_invalid", "conversion_unverified"}
+                write_new(failure_path, {**failure, "error": detail, "allow_cpu_retry": not integrity_failure})
                 raise RuntimeError(f"{model.title()} speech test failed: {detail}")
     report = {"passed": True, "candidate_sha256": hashlib.sha256(candidate.read_bytes()).hexdigest(),
               "device": config["models"]["trelis"]["device"], "models": results,
+              "direct_cache_prepared": meeting_gpu_implementation(results.get("trelis_meeting", {})) == "direct_openvino",
               "scope": "synthetic audio inference; microphone and speech accuracy not tested"}
     write_new(report_path, report)
     return report
@@ -224,6 +291,8 @@ def activate(bundle, root):
     digest = hashlib.sha256((bundle / "candidate-runtime.json").read_bytes()).hexdigest()
     if report.get("passed") is not True or report.get("candidate_sha256") != digest:
         raise ValueError("Run the speech check for this configuration before finishing setup")
+    if gpu_trelis(candidate) and not meeting_gpu_implementation(report.get("models", {}).get("trelis_meeting", {})):
+        raise ValueError("Run the GPU meeting speech check before finishing setup")
     for key in ("python_executable", "worker_script", "registry_path"):
         path = Path(candidate[key]).resolve(strict=True)
         if not path.is_file() or not path.is_relative_to(bundle):
@@ -242,6 +311,7 @@ def main():
     action.add_argument("--activate", action="store_true")
     action.add_argument("--smoke", action="store_true")
     parser.add_argument("--device", choices=("GPU", "CPU"))
+    parser.add_argument("--setup-worker", type=Path, help="Signed bootstrap's isolated meeting speech worker")
     args = parser.parse_args()
     bundle = Path(__file__).resolve().parent.parent
     root = args.root.resolve()
@@ -249,7 +319,7 @@ def main():
         raise ValueError("Install this package inside the selected data root")
     if root.is_symlink() or bundle.is_symlink():
         raise ValueError("Linked setup locations are not supported")
-    result = probe(bundle) if args.probe else prepare(bundle, args.device) if args.prepare else smoke(bundle) if args.smoke else activate(bundle, root)
+    result = probe(bundle) if args.probe else prepare(bundle, args.device) if args.prepare else smoke(bundle, args.setup_worker) if args.smoke else activate(bundle, root)
     print(json.dumps(result, ensure_ascii=False))
 
 

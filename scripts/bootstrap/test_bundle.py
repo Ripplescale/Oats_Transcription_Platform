@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 import tempfile
 import unittest
@@ -90,17 +91,82 @@ class BundleTests(unittest.TestCase):
             self.assertEqual(emitted['parts'],immutable)
             self.assertEqual(builder.digest(folder / '.build/app-installer.exe'),emitted['app_installer_sha256'])
             self.assertTrue(any(arg.endswith(',app-installer.exe') for arg in compiler[0]))
+            self.assertTrue(any(arg.endswith(',setup-worker.zip') for arg in compiler[0]))
             self.assertFalse(any(arg.endswith(',app-installer.exe') for arg in compiler[1]),'Repair remains a small folder-only utility')
-    def smoke_fixture(self, bundle):
+            self.assertFalse(any(arg.endswith(',setup-worker.zip') for arg in compiler[1]))
+
+    def test_setup_worker_contains_current_sources_and_is_importable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            worker = builder.embed_setup_worker(root)
+            with zipfile.ZipFile(worker) as archive:
+                self.assertEqual(archive.namelist(), list(builder.SETUP_WORKER_FILES))
+                for name in archive.namelist():
+                    self.assertEqual(archive.read(name), (builder.REPO / "stt_lab" / name).read_bytes())
+            subprocess.run([sys.executable, "-I", "-B", "-c", (
+                "import sys;sys.path.insert(0,sys.argv[1]);"
+                "from sttbench.runtime import api;assert callable(api.transcribe);"
+                "assert api.direct_openvino.__file__.startswith(sys.argv[1]);"
+            ), str(worker)], cwd=root, check=True)
+
+    def smoke_fixture(self, bundle, device="GPU"):
         (bundle / "cache").mkdir()
-        candidate = {"models": {"trelis": {"device": "GPU"}}}
+        candidate = {"models": {"trelis": {"device": device, "backend": "openvino" if device == "GPU" else "transformers"}}}
         (bundle / "candidate-runtime.json").write_bytes(builder.encoded(candidate))
         return candidate
 
-    def test_smoke_runs_both_engines_and_removes_generated_audio(self):
+    def test_gpu_smoke_checks_direct_meeting_on_generated_audio_and_preserves_stock_worker(self):
         with tempfile.TemporaryDirectory() as folder:
             bundle = Path(folder)
-            self.smoke_fixture(bundle)
+            candidate = self.smoke_fixture(bundle)
+            worker = bundle / "worker"
+            runtime = worker / "sttbench/runtime"
+            runtime.mkdir(parents=True)
+            registry = '{"models":[{"id":"apex"},{"id":"trelis"}]}'
+            (worker / "models.json").write_text(registry, encoding="utf-8")
+            candidate["registry_path"] = str(worker / "models.json")
+            candidate["models"]["apex"] = {}
+            (bundle / "candidate-runtime.json").write_bytes(builder.encoded(candidate))
+            stock = "def transcribe(spec, audio, options):\n    assert 'meeting_direct_openvino' not in options\n    return {'status': 'ok'}\n"
+            (runtime / "api.py").write_text(stock, encoding="utf-8")
+            signed_worker = bundle / "setup-worker.zip"
+            direct = (
+                "import wave\n"
+                "def transcribe(spec, audio, options):\n"
+                "    assert options['meeting_direct_openvino'] is True\n"
+                "    assert spec['id'] == 'trelis' and spec['device'] == 'GPU'\n"
+                "    with wave.open(str(audio), 'rb') as clip:\n"
+                "        assert (clip.getnchannels(), clip.getsampwidth(), clip.getframerate()) == (1, 2, 16000)\n"
+                "        assert any(clip.readframes(32000))\n"
+                "    return {'status': 'ok', 'provenance': {'implementation': 'direct_openvino',\n"
+                "        'execution_devices': {'encoder': ['GPU.0'], 'decoder': ['GPU.0']},\n"
+                "        'openvino_disk_cache_hits': {'encoder': False, 'decoder': False}}}\n"
+            )
+            with zipfile.ZipFile(signed_worker, "w") as archive:
+                archive.writestr("models.json", registry)
+                archive.writestr("sttbench/__init__.py", "")
+                archive.writestr("sttbench/runtime/__init__.py", "")
+                archive.writestr("sttbench/runtime/api.py", direct)
+
+            def run(python, args, cwd, timeout):
+                self.assertEqual(timeout, 300)
+                return subprocess.run([sys.executable, "-I", "-B", *args], cwd=cwd,
+                                      capture_output=True, text=True, check=True, timeout=timeout).stdout
+
+            with patch.object(configure, "isolated", side_effect=run) as runner:
+                result = configure.smoke(bundle, signed_worker)
+            self.assertTrue(result["passed"])
+            self.assertTrue(result["direct_cache_prepared"])
+            self.assertEqual(set(result["models"]), {"apex", "trelis", "trelis_meeting"})
+            self.assertEqual(result["models"]["trelis_meeting"]["openvino_disk_cache_hits"], {"encoder": False, "decoder": False})
+            self.assertEqual(runner.call_count, 3)
+            self.assertEqual((runtime / "api.py").read_text(encoding="utf-8"), stock)
+            self.assertEqual(list((bundle / "cache").iterdir()), [])
+
+    def test_cpu_smoke_runs_both_engines_and_removes_generated_audio(self):
+        with tempfile.TemporaryDirectory() as folder:
+            bundle = Path(folder)
+            self.smoke_fixture(bundle, device="cpu")
             with patch.object(configure, "isolated", return_value='{"status":"ok","timing":{}}') as runner:
                 result = configure.smoke(bundle)
             self.assertTrue(result["passed"])
@@ -133,16 +199,87 @@ class BundleTests(unittest.TestCase):
             self.assertFalse((bundle / "speech-check.json").exists())
             self.assertEqual(configure.read(bundle / "speech-check-failure.json")["model"], "trelis")
 
+    def test_unverified_fallback_or_cpu_graph_cannot_pass_gpu_setup(self):
+        cases = [
+            {"implementation": "optimum_openvino", "direct_openvino_fallback": {"code": "load_failed"},
+             "execution_devices": {"encoder": ["GPU.0"], "decoder": ["GPU.0"]}},
+            {"implementation": "direct_openvino", "execution_devices": {"encoder": ["GPU.0"], "decoder": ["CPU"]}},
+        ]
+        for direct in cases:
+            with self.subTest(direct=direct), tempfile.TemporaryDirectory() as folder:
+                bundle = Path(folder)
+                self.smoke_fixture(bundle)
+                worker = bundle / "setup-worker.zip"
+                worker.touch()
+                with patch.object(configure, "isolated", side_effect=['{"status":"ok"}', '{"status":"ok"}',
+                                                                        json.dumps({"status": "ok", **direct})]):
+                    with self.assertRaisesRegex(RuntimeError, "Trelis"):
+                        configure.smoke(bundle, worker)
+                failure = configure.read(bundle / "speech-check-failure.json")
+                self.assertEqual((failure["model"], failure["check"]), ("trelis", "trelis_meeting"))
+                self.assertFalse((bundle / "speech-check.json").exists())
+                self.assertEqual(list((bundle / "cache").iterdir()), [])
+
+    def test_verified_stock_fallback_preserves_gpu_and_reports_unprepared_direct_cache(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            bundle = root / "packages" / ("e" * 20)
+            bundle.mkdir(parents=True)
+            candidate = self.smoke_fixture(bundle)
+            for name in ("python_executable", "worker_script", "registry_path"):
+                path = bundle / name
+                path.touch()
+                candidate[name] = str(path)
+            (bundle / "candidate-runtime.json").write_bytes(builder.encoded(candidate))
+            worker = bundle / "setup-worker.zip"
+            worker.touch()
+            fallback = {"status": "ok", "implementation": "optimum_openvino", "stock_source_and_export_verified": True,
+                        "execution_devices": {"encoder": ["GPU.0"], "decoder": ["GPU.0"]},
+                        "direct_openvino_fallback": {"code": "load_failed"}}
+            with patch.object(configure, "isolated", side_effect=['{"status":"ok"}', '{"status":"ok"}', json.dumps(fallback)]):
+                result = configure.smoke(bundle, worker)
+            self.assertTrue(result["passed"])
+            self.assertFalse(result["direct_cache_prepared"])
+            self.assertEqual(result["models"]["trelis_meeting"], fallback)
+            self.assertEqual(configure.activate(bundle, root), {"activated": True, "device": "GPU"})
+            self.assertEqual(configure.read(root / "runtime.json"), candidate)
+
+    def test_integrity_failure_aborts_instead_of_offering_cpu_retry(self):
+        with tempfile.TemporaryDirectory() as folder:
+            bundle = Path(folder)
+            self.smoke_fixture(bundle)
+            worker = bundle / "setup-worker.zip"
+            worker.touch()
+            error = {"status": "unavailable", "error": {"code": "direct_assets_unverified"}}
+            with patch.object(configure, "isolated", side_effect=['{"status":"ok"}', '{"status":"ok"}', json.dumps(error)]):
+                with self.assertRaisesRegex(RuntimeError, "direct_assets_unverified"):
+                    configure.smoke(bundle, worker)
+            failure = configure.read(bundle / "speech-check-failure.json")
+            self.assertFalse(failure["allow_cpu_retry"])
+            self.assertFalse((bundle / "speech-check.json").exists())
+
     def test_smoke_receipt_cannot_activate_a_different_device_configuration(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             bundle = root / "packages" / ("e" * 20)
             bundle.mkdir(parents=True)
-            self.smoke_fixture(bundle)
+            self.smoke_fixture(bundle, device="cpu")
             with patch.object(configure, "isolated", return_value='{"status":"ok"}'):
                 configure.smoke(bundle)
-            (bundle / "candidate-runtime.json").write_bytes(builder.encoded({"models": {"trelis": {"device": "CPU"}}}))
+            (bundle / "candidate-runtime.json").write_bytes(builder.encoded({"models": {"trelis": {"device": "GPU", "backend": "openvino"}}}))
             with self.assertRaisesRegex(ValueError, "speech check"):
+                configure.activate(bundle, root)
+            self.assertFalse((root / "runtime.json").exists())
+
+    def test_old_gpu_receipt_cannot_activate_without_direct_evidence(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            bundle = root / "packages" / ("e" * 20)
+            bundle.mkdir(parents=True)
+            self.smoke_fixture(bundle)
+            configure.write_new(bundle / "speech-check.json", {"passed": True,
+                                "candidate_sha256": builder.digest(bundle / "candidate-runtime.json")})
+            with self.assertRaisesRegex(ValueError, "GPU meeting speech check"):
                 configure.activate(bundle, root)
             self.assertFalse((root / "runtime.json").exists())
 

@@ -2,10 +2,11 @@
 import type { TranscriptSegmentMetadata, TranscriptArchivedSegment } from './transcript-workspace';
 export type WorkflowRole = 'live-draft' | 'final' | 'live-final' | 'fallback';
 export type TrelisProfileId = 'trelis-5' | 'trelis-10' | 'trelis-20';
-export type LocalProfileId = TrelisProfileId | 'apex-20';
+export type TrelisRunProfileId = TrelisProfileId | 'trelis-auto';
+export type LocalProfileId = TrelisRunProfileId | 'apex-20';
 export interface LocalProfile { id: string; model: string; chunk_seconds: number; available: boolean; reason?: string; live_qualified: boolean; recommended_timing?: LocalPreferences['timing'] }
 export interface LocalSegment extends TranscriptSegmentMetadata { id: string; text: string; source_track: string; start_seconds?: number; end_seconds?: number; recognition_original?: { text?: string } }
-export interface LocalJob { job_id: string; session_dir: string; profile: string; final_profile?: TrelisProfileId; state: string; phase?: string; workflow_role?: WorkflowRole; capture_session_id?: string; language_mode?: 'hinglish' | 'english'; processed_audio_seconds?: number; available_audio_seconds?: number; backlog_seconds?: number; segments?: LocalSegment[]; segments_revision?: number; superseded_segments?: TranscriptArchivedSegment[]; error?: string }
+export interface LocalJob { job_id: string; session_dir: string; profile: string; final_profile?: TrelisRunProfileId; state: string; phase?: string; workflow_role?: WorkflowRole; capture_session_id?: string; language_mode?: 'hinglish' | 'english'; processed_audio_seconds?: number; available_audio_seconds?: number; backlog_seconds?: number; segments?: LocalSegment[]; segments_revision?: number; superseded_segments?: TranscriptArchivedSegment[]; error?: string }
 export interface LocalPreferences { profile: LocalProfileId; languageMode: 'hinglish' | 'english'; timing: 'after-recording' | 'during-recording' }
 export interface SpeakerJob { job_id: string; state: string; error?: string; result?: unknown }
 export interface CaptureSession { session_id: string; session_dir: string }
@@ -16,14 +17,20 @@ export interface WorkflowRun {
   draftSkipped?: boolean; stopRequested?: boolean; stopAttempted?: boolean; stopError?: string;
   pausedByUser?: boolean; resumeRequested?: boolean; captureEnded?: boolean; stopNotified?: boolean;
   fallbackRequested?: boolean;
-  finalProfile?: TrelisProfileId;
+  finalProfile?: TrelisRunProfileId;
 }
 export interface WorkflowState { preferences: LocalPreferences; runs: WorkflowRun[]; currentSession?: string }
 export const DEFAULT_LOCAL_PREFERENCES: LocalPreferences = { profile: 'trelis-10', languageMode: 'hinglish', timing: 'during-recording' };
 export const isTrelisProfile = (profile: unknown): profile is TrelisProfileId => ['trelis-5', 'trelis-10', 'trelis-20'].includes(String(profile));
 export const trelisProfile = (profile: unknown): TrelisProfileId => isTrelisProfile(profile) ? profile : 'trelis-10';
-export const profileChunkSeconds = (profile: LocalProfileId): number => Number(profile.split('-')[1]);
-export const profileLabel = (profile: unknown): string | null => profile === 'apex-20' ? 'Apex · 20s' : isTrelisProfile(profile) ? `Trelis · ${profileChunkSeconds(profile)}s` : null;
+export const trelisRunProfile = (profile: unknown): TrelisRunProfileId => profile === 'trelis-auto' ? profile : trelisProfile(profile);
+export const preferredTrelisRunProfile = (fixed: unknown, timing: LocalPreferences['timing'], automaticAvailable?: boolean): TrelisRunProfileId =>
+  timing === 'during-recording' && automaticAvailable !== false ? 'trelis-auto' : trelisProfile(fixed);
+export const profileChunkSeconds = (profile: TrelisProfileId | 'apex-20'): number => Number(profile.split('-')[1]);
+export const trelisWindowDescription = (profile: TrelisRunProfileId): string =>
+  profile === 'trelis-auto' ? 'two 5-second windows, then 10-second windows' : `${profileChunkSeconds(profile)}-second windows`;
+export const profileLabel = (profile: unknown): string | null => profile === 'apex-20' ? 'Apex · 20s'
+  : profile === 'trelis-auto' ? 'Trelis · 5s × 2, then 10s' : isTrelisProfile(profile) ? `Trelis · ${profileChunkSeconds(profile)}s` : null;
 export const isTerminalJob = (state: string) => ['complete', 'failed', 'stopped'].includes(state);
 export const pathKey = (value: string) => value.replace(/^\\\\\?\\/, '').replace(/\\/g, '/').replace(/\/$/, '').toLowerCase();
 /** Global settings describe new recordings. Existing run settings are never migrated. */
@@ -32,7 +39,7 @@ export function readPreferences(value: unknown): LocalPreferences {
   return { ...DEFAULT_LOCAL_PREFERENCES, profile: trelisProfile(source.profile), languageMode: source.languageMode === 'english' ? 'english' : 'hinglish' };
 }
 function jobPreferences(job: LocalJob, languageMode: LocalPreferences['languageMode']): LocalPreferences {
-  return { profile: isTrelisProfile(job.profile) ? job.profile : 'apex-20', languageMode: job.language_mode ?? languageMode,
+  return { profile: job.profile === 'trelis-auto' || isTrelisProfile(job.profile) ? job.profile : 'apex-20', languageMode: job.language_mode ?? languageMode,
     timing: ['live-draft', 'live-final', 'fallback'].includes(job.workflow_role ?? '') ? 'during-recording' : 'after-recording' };
 }
 type Invoke = <T>(command: string, args?: Record<string, unknown>) => Promise<T>;
@@ -50,6 +57,7 @@ export class LocalWorkflow {
   private tickCompletion = Promise.resolve();
   private finishTick?: () => void;
   private profileTiming = new Map<string, LocalPreferences['timing']>();
+  private automaticLiveAvailable?: boolean;
   private profilesConfigured = false;
   private profileProbe?: Promise<void>;
   constructor(private dependencies: Dependencies, previous?: Partial<WorkflowState>) {
@@ -58,6 +66,7 @@ export class LocalWorkflow {
   private changed() { this.state = { ...this.state, runs: [...this.state.runs] }; this.dependencies.changed(this.state); }
   setPreferences(preferences: LocalPreferences) { this.state.preferences = readPreferences(preferences); this.changed(); }
   configureProfiles(profiles: LocalProfile[]) {
+    this.automaticLiveAvailable = profiles.find(profile => profile.id === 'trelis-auto')?.available;
     this.profileTiming = new Map(profiles.filter(profile => ['during-recording','after-recording'].includes(profile.recommended_timing ?? ''))
       .map(profile => [profile.id, profile.recommended_timing!] as const));
     this.profilesConfigured = true;
@@ -94,9 +103,13 @@ export class LocalWorkflow {
     let run = this.state.runs.find(item => item.role === 'live-final' && this.sameCapture(item, capture));
     if (!run) {
       const fallback = this.state.runs.find(item => item.role === 'fallback' && this.sameCapture(item, capture));
+      const fixedProfile = trelisProfile(this.state.preferences.profile);
+      const timing = fallback?.preferences.timing ?? this.profileTiming.get(fixedProfile) ?? 'during-recording';
+      // Old fallback jobs predate selectable chunk lengths and used Trelis20.
+      const profile = fallback ? trelisRunProfile(fallback.finalProfile ?? fallback.job?.final_profile ?? 'trelis-20')
+        : preferredTrelisRunProfile(fixedProfile, timing, this.automaticLiveAvailable);
       run = { capture, role: 'live-final', primary: true, recording, captureEnded: !recording,
-        // Old fallback jobs predate selectable chunk lengths and used Trelis20.
-        preferences: { profile: trelisProfile(fallback ? fallback.finalProfile ?? fallback.job?.final_profile ?? 'trelis-20' : this.state.preferences.profile), timing: fallback ? fallback.preferences.timing : this.profileTiming.get(this.state.preferences.profile) ?? 'during-recording', languageMode: fallback?.preferences.languageMode ?? this.state.preferences.languageMode },
+        preferences: { profile, timing, languageMode: fallback?.preferences.languageMode ?? this.state.preferences.languageMode },
         meetingId: fallback?.meetingId, pausedByUser: !!fallback, fallbackRequested: !!fallback };
       this.state.runs.push(run);
     }
@@ -264,7 +277,11 @@ export class LocalWorkflow {
       if (run.role) args.workflowRole = run.role;
       if (run.finalProfile) args.finalProfile = run.finalProfile;
       const job = await this.dependencies.invoke<LocalJob>('start_local_transcription', args);
-      run.job = { ...job, session_dir: run.capture.session_dir, profile: run.preferences.profile, ...(run.role ? { workflow_role: run.role } : {}) };
+      // A duplicated start can attach to an existing fixed-window job.
+      if (job.profile === 'trelis-auto' || job.profile === 'apex-20' || isTrelisProfile(job.profile)) {
+        run.preferences = { ...run.preferences, profile: job.profile };
+      }
+      run.job = { ...job, session_dir: run.capture.session_dir, ...(run.role ? { workflow_role: run.role } : {}) };
       run.error = undefined;
     } catch (error) {
       run.error = `Transcription did not start. Audio remains saved. ${String(error)}`;
@@ -331,7 +348,7 @@ export class LocalWorkflow {
       if (!fallback) {
         fallback = { capture: run.capture, meetingId: run.meetingId, role: 'fallback', primary: false,
           recording: run.recording, captureEnded: run.captureEnded,
-          preferences: { profile: 'apex-20', timing: 'during-recording', languageMode: run.preferences.languageMode }, finalProfile: trelisProfile(run.preferences.profile) };
+          preferences: { profile: 'apex-20', timing: 'during-recording', languageMode: run.preferences.languageMode }, finalProfile: trelisRunProfile(run.preferences.profile) };
         this.state.runs.push(fallback);
       } else {
         fallback.pausedByUser = false; fallback.error = undefined;
