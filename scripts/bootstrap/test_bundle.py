@@ -222,7 +222,9 @@ class BundleTests(unittest.TestCase):
 
     def test_verified_stock_fallback_preserves_gpu_and_reports_unprepared_direct_cache(self):
         with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
+            # The setup CLI resolves its root before preparing or activating
+            # a package. Runner TEMP can be the short Windows alias of that path.
+            root = Path(folder).resolve(strict=True)
             bundle = root / "packages" / ("e" * 20)
             bundle.mkdir(parents=True)
             candidate = self.smoke_fixture(bundle)
