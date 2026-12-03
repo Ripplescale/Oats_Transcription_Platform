@@ -89,7 +89,7 @@ def journal_snapshot(session: Path):
     return chunks, finalized, final_time, rows
 
 
-def materialize(session: Path, rows: list[dict], start: float, end: float, target: Path) -> dict:
+def window_pcm(session: Path, rows: list[dict], start: float, end: float):
     import numpy as np
     from scipy.signal import resample_poly
     n = round((end - start) * 16000)
@@ -133,6 +133,13 @@ def materialize(session: Path, rows: list[dict], start: float, end: float, targe
         view = values[left:right]
         view[~occupied] = segment[~occupied]
         covered[left:right] = True
+    return values, covered, bindings, overlaps
+
+
+def materialize(session: Path, rows: list[dict], start: float, end: float, target: Path) -> dict:
+    import numpy as np
+    values, covered, bindings, overlaps = window_pcm(session, rows, start, end)
+    n = len(values)
     pcm = np.clip(np.rint(values * 32768), -32768, 32767).astype('<i2')
     target.parent.mkdir(parents=True, exist_ok=True)
     with wave.open(str(target), 'wb') as wav:
@@ -624,7 +631,17 @@ def run_locked(config_path: Path, request_path: Path):
     stop = job/'stop.request'
     status.pop('error', None)
     last_idle_publication = None
+    speakers = None
+    from sttbench.call_names import CallNames
+    call_names = CallNames(session) if model == 'trelis' else None
     try:
+        if model == 'trelis' and config.get('callhome_model') and not stop.exists():
+            status.pop('live_speaker_error', None)
+            try:
+                from sttbench.live_speakers import MeetingSpeakers
+                speakers = MeetingSpeakers(config['callhome_model'], session, window_pcm)
+            except (ImportError, OSError, RuntimeError) as exc:
+                status['live_speaker_error'] = str(exc)
         if runtime.get('backend') == 'openvino' and not stop.exists() and parent_alive():
             # Compile while the independent recorder accumulates its first window.
             # No dummy inference or fabricated transcript enters the checkpoint.
@@ -642,6 +659,11 @@ def run_locked(config_path: Path, request_path: Path):
             rows, finalized, final_time, events = journal_snapshot(session)
             progressed = False
             available = {track: (final_time if finalized and rows[track] else max((r['end_seconds'] for r in rows[track]), default=0)) for track in TRACKS}
+            if speakers is not None:
+                speakers.offer(rows['system'], available['system'], finalized)
+                speakers.annotate(status)
+            if call_names is not None:
+                call_names.annotate(status)
             status['available_audio_seconds'] = max(available.values())
             status['capture_finalized'] = finalized
             status['capture_event_count'] = len(events)
@@ -680,6 +702,10 @@ def run_locked(config_path: Path, request_path: Path):
                     status['cursors'][track] = end
                     _selection_changed(status)
                 # Publish the complete canonical change before further work.
+                if call_names is not None:
+                    call_names.annotate(status)
+                if speakers is not None:
+                    speakers.annotate(status)
                 write_json(status_path, status)
                 # Inference can be slower than capture; refresh the backlog clock.
                 fresh_rows, fresh_finalized, fresh_end, _ = journal_snapshot(session)
@@ -710,6 +736,10 @@ def run_locked(config_path: Path, request_path: Path):
     except Exception as exc:
         status.update(state='failed', error=str(exc))
     finally:
+        if speakers is not None:
+            speakers.close(status)
+        if call_names is not None:
+            call_names.annotate(status)
         status['updated_at'] = datetime.now(timezone.utc).isoformat()
         write_json(status_path, status)
     return status

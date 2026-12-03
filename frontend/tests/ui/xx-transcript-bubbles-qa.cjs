@@ -70,7 +70,7 @@ async function main() {
     await short.scrollIntoViewIfNeeded();
     await page.screenshot({ path: path.join(output, 'user-short-bubble.png') }); report.screenshots.push('user-short-bubble.png');
     await setMode('Dev');
-    await transcript.getByText('Left: computer audio · Right: microphone. Labels identify audio sources, not people.', { exact: true }).waitFor();
+    await transcript.getByText('Computer audio appears on the left and microphone audio on the right. Speaker numbers are estimates for this meeting.', { exact: true }).waitFor();
     assert.ok((await short.boundingBox()).width < (await long.boundingBox()).width, 'Dev metadata uses natural width without a forced column-wide bubble');
     report.checks.push('User defaults to text and timestamps; Dev restores diagnostics and source labels without changing chronology');
 
@@ -145,7 +145,7 @@ async function main() {
     assert.ok(!evidence.calls.some(call => /start_.*(recording|transcription|identification)|open_claude|plugin:dialog/.test(call.command)));
     await page.reload({ waitUntil: 'domcontentloaded' });
     await page.getByRole('button', { name: 'Show transcript', exact: true }).click();
-    await transcript.getByText('Left: computer audio · Right: microphone. Labels identify audio sources, not people.', { exact: true }).waitFor();
+    await transcript.getByText('Computer audio appears on the left and microphone audio on the right. Speaker numbers are estimates for this meeting.', { exact: true }).waitFor();
     await setMode('User'); await page.reload({ waitUntil: 'domcontentloaded' });
     await page.getByRole('button', { name: 'Show transcript', exact: true }).click();
     await transcript.locator('article[data-segment-id="first"]').waitFor({ state: 'attached' });

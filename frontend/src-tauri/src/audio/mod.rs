@@ -22,6 +22,8 @@ pub mod source_archive;
 pub mod pipeline;
 pub mod stream;
 pub mod recording_manager;
+#[cfg(windows)]
+mod call_window;
 pub mod recording_commands;
 pub mod recording_shutdown;
 pub mod capture_removal;

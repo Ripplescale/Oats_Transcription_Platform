@@ -117,6 +117,7 @@ __pycache__/
 *.mkv
 *.mov
 *.onnx
+!/frontend/src-tauri/resources/callhome/ls_eend_callhome_step.onnx
 *.pt
 *.pth
 *.ckpt

@@ -7,6 +7,7 @@ import { isTerminalJob, profileChunkSeconds, trelisProfile } from '@/lib/local-t
 import { usePermissionCheck } from '@/hooks/usePermissionCheck';
 import { PermissionWarning } from '@/components/PermissionWarning';
 import { TranscriptProcessingChecks } from '@/components/TranscriptProcessingChecks';
+import { WindowSpeakers } from '@/components/WindowSpeakers';
 import { useDisplayMode, useDisplayModeScroll } from '@/contexts/DisplayModeContext';
 
 export function LiveTranscriptPanel() {
@@ -41,7 +42,7 @@ export function LiveTranscriptPanel() {
       {!isRecording && <div className="mt-7 flex flex-wrap gap-x-5 gap-y-2 text-xs text-[var(--xx-muted)]"><span className="flex items-center gap-1.5"><Mic size={13} />Record on your laptop</span><span className="flex items-center gap-1.5"><Check size={13} />Review at your pace</span></div>}
       {!isRecording && !permissions.isChecking && <div className="mt-5"><PermissionWarning hasMicrophone={permissions.hasMicrophone} hasSystemAudio={permissions.hasSystemAudio} onRecheck={permissions.checkPermissions} isRechecking={permissions.isChecking} /></div>}
     </div> : <div className="mx-auto max-w-3xl">
-      <header className="mb-5"><p className="xx-eyebrow">{isPaused ? 'Paused' : isFallback && isDev ? 'Apex fallback' : run?.job?.state === 'complete' ? 'Final transcript' : isRecording ? 'Live transcript' : 'Finishing transcript'}</p><h2 className="xx-heading text-3xl mt-2">The conversation so far</h2>{isDev && <><p className="mt-2 text-xs text-[var(--xx-muted)]">{caption}</p><p className="xx-transcript-source-help mt-2">Left: computer audio · Right: microphone. Labels identify audio sources, not people.</p></>}</header>
+      <header className="mb-5"><p className="xx-eyebrow">{isPaused ? 'Paused' : isFallback && isDev ? 'Apex fallback' : run?.job?.state === 'complete' ? 'Final transcript' : isRecording ? 'Live transcript' : 'Finishing transcript'}</p><h2 className="xx-heading text-3xl mt-2">The conversation so far</h2>{isDev && <><p className="mt-2 text-xs text-[var(--xx-muted)]">{caption}</p><p className="xx-transcript-source-help mt-2">Computer audio appears on the left and microphone audio on the right. Speaker numbers are estimates for this meeting.</p></>}</header>
       {(run?.error || run?.job?.error) && <p role="alert" className="mb-4 text-xs leading-5 text-amber-800">{failureMessage}</p>}
       {segments.map(segment => {
         const channel = segment.source_track === 'system' || segment.source_track === 'microphone' ? segment.source_track : 'unknown';
@@ -49,6 +50,8 @@ export function LiveTranscriptPanel() {
         return <article key={segment.id} data-segment-id={segment.id} data-source-channel={channel} aria-label={`${sourceLabel} at ${recordingTime(segment.start_seconds)}`} className={`xx-transcript-message xx-transcript-message-${channel} space-y-2`}>
           <div className="xx-transcript-message-meta flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--xx-muted)]">
             <span className="font-mono">{recordingTime(segment.start_seconds)}</span>
+            {channel === 'system' && <WindowSpeakers estimate={segment.live_speakers} observed={segment.call_speakers}
+              duration={(segment.end_seconds ?? 0) - (segment.start_seconds ?? 0)} />}
             {isDev && segment.recovery?.method === 'context_window_retry' && segment.end_seconds != null && <span className="font-mono -ml-2">–{recordingTime(segment.end_seconds)}</span>}
             {isDev && <span className="xx-transcript-source-label" title="Recording source; this label does not identify a person.">{sourceLabel}</span>}
             {isDev && (!!segment.quality_flags?.length || segment.recovery?.requires_review) && <span className="text-amber-800">Review suggested</span>}
@@ -57,7 +60,7 @@ export function LiveTranscriptPanel() {
           {isDev && <TranscriptProcessingChecks metadata={{ ...segment, original_recognition_text: segment.original_recognition_text ?? segment.recognition_original?.text }} startSeconds={segment.start_seconds} endSeconds={segment.end_seconds} />}
         </article>;
       })}
-      {isDev && <p className="mt-5 text-xs leading-5 text-[var(--xx-muted)]">Times mark audio windows. Microphone and system labels identify tracks; individual speaker suggestions are prepared after the call.</p>}
+      {isDev && <p className="mt-5 text-xs leading-5 text-[var(--xx-muted)]">Times mark audio windows. Numbered speakers are estimates for computer audio.</p>}
     </div>}
     {isDev && !!omitted.length && <details className="mt-4 text-xs text-[var(--xx-muted)]"><summary>{omitted.length} quiet microphone chunks omitted</summary><p>Original recognition retained for inspection; excluded from transcript exports.</p>{omitted.map(segment => <p key={segment.id} className="mt-2 whitespace-pre-wrap">{recordingTime(segment.start_seconds)} · {segment.text}</p>)}</details>}
   </section>;
