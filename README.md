@@ -6,7 +6,7 @@ Record a call and take notes, or speak into the app where you are already writin
 
 *I listen and I don't judge.*
 
-**[Download for Windows](https://github.com/Ripplescale/Oats_Transcription_Platform/releases/download/setup-78df6e4376ea5af87bd6/Oats-Setup.exe)** · [Installation guide](docs/COMPLETE_SETUP.md) · [Releases](https://github.com/Ripplescale/Oats_Transcription_Platform/releases) · [How it works](docs/HOW_IT_WORKS.md)
+**[Download for Windows](https://github.com/Ripplescale/Oats_Transcription_Platform/releases/download/setup-d1acc751d82e46e9b8e0/Oats-Setup.exe)** · [Installation guide](docs/COMPLETE_SETUP.md) · [Releases](https://github.com/Ripplescale/Oats_Transcription_Platform/releases) · [How it works](docs/HOW_IT_WORKS.md)
 
 ![oats workspace with notes, recording playback and an expandable transcript](docs/assets/xx-workspace.png)
 
@@ -108,7 +108,7 @@ Dictation uses the default microphone and is limited to two minutes per session.
 
 ### First installation
 
-Download **[Oats-Setup.exe](https://github.com/Ripplescale/Oats_Transcription_Platform/releases/download/setup-78df6e4376ea5af87bd6/Oats-Setup.exe)**, open it and click **Install oats**. It downloads the app and speech dependencies from GitHub. No Python installation, terminal commands or account setup are needed for the core workflow.
+Download **[Oats-Setup.exe](https://github.com/Ripplescale/Oats_Transcription_Platform/releases/download/setup-d1acc751d82e46e9b8e0/Oats-Setup.exe)**, open it and click **Install oats**. It downloads the app and speech dependencies from GitHub. No Python installation, terminal commands or account setup are needed for the core workflow.
 
 | Requirement | Guidance |
 | --- | --- |
