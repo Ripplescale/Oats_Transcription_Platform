@@ -70,6 +70,12 @@ jobs:
           if (-not $buildTools) { throw 'Microsoft C++ Build Tools were not found.' }
           "OATS_RELEASE_CLANG=$libclang" >> $env:GITHUB_ENV
           "OATS_RELEASE_BUILD_TOOLS=$buildTools" >> $env:GITHUB_ENV
+      - name: Check complete setup before building the app
+        if: github.ref_name == 'v0.9.0'
+        run: |
+          $env:OATS_BOOTSTRAP_TEST_NODE = (Get-Command node.exe).Source
+          python -B -m unittest discover -s scripts/bootstrap -p test_bundle.py
+          if ($LASTEXITCODE -ne 0) { throw 'Complete setup Python checks failed.' }
       - name: Build and verify signed installer and feed
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.OATS_UPDATER_PRIVATE_KEY }}
