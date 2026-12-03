@@ -28,6 +28,7 @@ use super::transcription::{
 
 // Re-export TranscriptUpdate for backward compatibility
 pub use super::transcription::TranscriptUpdate;
+pub use super::recording_shutdown::StopOutcome;
 
 // ============================================================================
 // GLOBAL STATE
@@ -659,8 +660,18 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     Ok(())
 }
 
+/// Return the terminal result when no recording is active, including a failure
+/// that completed between a state snapshot and a Check finish request.
+pub(crate) fn last_stop_outcome() -> Result<StopOutcome, String> {
+    if LAST_STOP_FAILED.load(Ordering::SeqCst) {
+        Err(LAST_RECORDING_ERROR.lock().unwrap().clone().unwrap_or_else(|| "Source audio needs recovery.".into()))
+    } else {
+        Ok(StopOutcome::Finished)
+    }
+}
+
 /// Stop recording with optimized graceful shutdown ensuring NO transcript chunks are lost
-pub async fn stop_recording<R: Runtime>(app: AppHandle<R>, _args: RecordingArgs) -> Result<(), String> {
+pub async fn stop_recording<R: Runtime>(app: AppHandle<R>, _args: RecordingArgs) -> Result<StopOutcome, String> {
     let capture_guard = CAPTURE_START_LOCK.lock().await;
     let pending = STOP_TASK.lock().unwrap().as_ref().map(|sender|sender.subscribe());
     let receiver = if let Some(receiver) = pending {
@@ -672,9 +683,7 @@ pub async fn stop_recording<R: Runtime>(app: AppHandle<R>, _args: RecordingArgs)
             IS_RECORDING_STOPPING.store(false, Ordering::SeqCst);
             drop(capture_guard);
             emit_recording_state(&app).await;
-            return if LAST_STOP_FAILED.load(Ordering::SeqCst) {
-                Err(LAST_RECORDING_ERROR.lock().unwrap().clone().unwrap_or_else(||"Source audio needs recovery.".into()))
-            } else { Ok(()) };
+            return last_stop_outcome();
         };
         IS_RECORDING_STOPPING.store(true, Ordering::SeqCst);
         // Freeze duration and reject new callbacks before teardown is scheduled.
@@ -724,7 +733,7 @@ pub async fn stop_recording<R: Runtime>(app: AppHandle<R>, _args: RecordingArgs)
     drop(capture_guard);
     emit_recording_state(&app).await;
     let result = super::recording_shutdown::wait(receiver, super::recording_shutdown::STOP_WAIT).await;
-    if result.as_ref().err().map(String::as_str) == Some(super::recording_shutdown::STOP_PENDING)
+    if matches!(&result, Ok(StopOutcome::Finishing))
         && IS_RECORDING_STOPPING.load(Ordering::SeqCst) {
         let guard = CAPTURE_START_LOCK.lock().await;
         if IS_RECORDING_STOPPING.load(Ordering::SeqCst)

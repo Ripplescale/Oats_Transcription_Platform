@@ -209,13 +209,16 @@ async fn start_recording<R: Runtime>(
 }
 
 #[tauri::command]
-async fn stop_recording<R: Runtime>(app: AppHandle<R>, args: RecordingArgs) -> Result<(), String> {
+async fn stop_recording<R: Runtime>(app: AppHandle<R>, args: RecordingArgs) -> Result<audio::recording_shutdown::StopOutcome, String> {
+    use audio::recording_shutdown::StopOutcome;
+
     log_info!("Attempting to stop recording...");
 
     // Check the actual audio recording system state instead of the flag
     if !audio::recording_commands::is_recording().await {
         log_info!("Recording is already stopped");
-        return Ok(());
+        return audio::recording_commands::last_stop_outcome()
+            .map_err(|error| format!("Failed to stop recording: {error}"));
     }
 
     // Call the actual audio recording system to stop
@@ -227,9 +230,12 @@ async fn stop_recording<R: Runtime>(app: AppHandle<R>, args: RecordingArgs) -> R
     )
     .await
     {
-        Ok(_) => {
+        Ok(outcome) => {
             RECORDING_FLAG.store(false, Ordering::SeqCst);
             tray::update_tray_menu(&app);
+            if outcome == StopOutcome::Finishing {
+                return Ok(outcome);
+            }
 
             // Create the save directory if it doesn't exist
             if let Some(parent) = std::path::Path::new(&args.save_path).parent() {
@@ -260,7 +266,7 @@ async fn stop_recording<R: Runtime>(app: AppHandle<R>, args: RecordingArgs) -> R
                 log_info!("Successfully showed recording stopped notification");
             }
 
-            Ok(())
+            Ok(outcome)
         }
         Err(e) => {
             log_error!("Failed to stop audio recording: {}", e);

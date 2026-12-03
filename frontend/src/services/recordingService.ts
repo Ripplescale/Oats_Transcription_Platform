@@ -2,7 +2,7 @@
  * Recording Service
  *
  * Handles all recording lifecycle Tauri backend calls and events.
- * Pure 1-to-1 wrapper - no error handling changes, exact same behavior as direct invoke/listen calls.
+ * Start and stop bound how long the interface waits for the native commands.
  */
 
 import { invoke } from '@tauri-apps/api/core';
@@ -25,15 +25,18 @@ export interface RecordingStoppedPayload {
   meeting_name?: string;
 }
 
+export type StopRecordingOutcome = 'finished' | 'finishing';
+
 // Bound the start invoke: > ~40s Bluetooth mic cold-start and ~90s worst-case
 // Windows device enumeration, but still finite so a hung native start settles
 // the UI into ERROR instead of an eternal STARTING spinner.
 const START_TIMEOUT_MS = 120000;
 const STOP_TIMEOUT_MS = 25000;
 
-export function withStopTimeout<T>(promise: Promise<T>): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('Audio is still finishing. You can retry Finish; a new recording will be available when the audio device is released.')), STOP_TIMEOUT_MS);
+function withStopTimeout(promise: Promise<StopRecordingOutcome>): Promise<StopRecordingOutcome> {
+  return new Promise((resolve, reject) => {
+    // The native stop keeps ownership if the WebView runs out of time to wait.
+    const timer = setTimeout(() => resolve('finishing'), STOP_TIMEOUT_MS);
     promise.then(value => { clearTimeout(timer); resolve(value); }, error => { clearTimeout(timer); reject(error); });
   });
 }
@@ -115,8 +118,8 @@ export class RecordingService {
    * @param savePath - Path to save audio file
    * @returns Promise<void>
    */
-  async stopRecording(savePath: string): Promise<void> {
-    return withStopTimeout(invoke('stop_recording', {
+  async stopRecording(savePath: string): Promise<StopRecordingOutcome> {
+    return withStopTimeout(invoke<StopRecordingOutcome>('stop_recording', {
       args: { save_path: savePath }
     }));
   }

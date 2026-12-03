@@ -149,6 +149,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
 
   const stopRecordingAction = useCallback(async () => {
     console.log('Executing stop recording...');
+    let stopped = false;
     try {
       setIsProcessing(true);
       const dataDir = LOCAL_TRANSCRIPT_ONLY ? '' : await appDataDir();
@@ -157,22 +158,23 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
       console.log('Saving recording to:', savePath);
       console.log('About to call stop_recording command');
       const result = await recordingService.stopRecording(savePath);
-      console.log('stop_recording command completed successfully:', result);
-      setRecordingPath(savePath);
-      // setShowPlayback(true);
-      setIsProcessing(false);
-      // Track successful transcription
-      Analytics.trackTranscriptionSuccess();
-      await onRecordingStop(true);
+      if (result !== 'finishing') {
+        stopped = true;
+        setRecordingPath(savePath);
+        setIsProcessing(false);
+        Analytics.trackTranscriptionSuccess();
+      }
     } catch (error) {
       console.error('Failed to stop recording:', error);
       const message = error instanceof Error ? error.message : String(error);
       if (!message.includes('No recording in progress')) {
         setDeviceError({ title: 'Recording needs attention', message });
       }
-      try { await onRecordingStop(false); } catch (syncError) {
-        setDeviceError({ title: 'Could not check recording state', message: String(syncError) });
-      }
+    }
+    try {
+      await onRecordingStop(stopped);
+    } catch (syncError) {
+      setDeviceError({ title: 'Could not check recording state', message: String(syncError) });
     } finally {
       setIsProcessing(false);
       setIsStopping(false);
@@ -355,7 +357,9 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
           </>}
       </div>
       {isValidatingModel && <p role="status" className="text-xs text-[var(--xx-muted)]">Checking recording readiness…</p>}
-      {(recordingState.recordingError || recordingState.nativeStopping) && <p role="alert" className="text-xs text-amber-800">{recordingState.recordingError || 'Finishing audio. A new recording will be available when the audio device is released.'}</p>}
+      {recordingState.recordingError
+        ? <p role="alert" className="text-xs text-amber-800">{recordingState.recordingError}</p>
+        : recordingState.nativeStopping && <p role="status" className="text-xs text-[var(--xx-muted)]">Finishing audio. A new recording will be available when this finishes.</p>}
       {recordingState.canRestartAfterCaptureFailure && <button className="xx-button-secondary self-start" onClick={() => setRestartOpen(true)}>Restart oats to recover</button>}
       <Dialog open={restartOpen} onOpenChange={open => { if (!restarting) setRestartOpen(open); }}><DialogContent className="max-w-sm"><DialogTitle>Restart to release the audio device?</DialogTitle><DialogDescription>Your notes will be saved first. Completed audio chunks stay available in Saved audio recovery. Audio that has not yet been written may be lost.</DialogDescription><DialogFooter><button className="xx-button-secondary" disabled={restarting} onClick={() => setRestartOpen(false)}>Keep waiting</button><button className="xx-button-primary" disabled={restarting} onClick={() => void restartAfterFailure()}>{restarting ? 'Saving and restarting…' : 'Save notes and restart'}</button></DialogFooter></DialogContent></Dialog>
       {deviceError && <Alert variant="destructive" className="mt-2 max-w-lg border-red-200 bg-red-50"><AlertCircle className="h-4 w-4" /><button onClick={() => setDeviceError(null)} className="absolute right-3 top-3" aria-label="Dismiss device error"><X size={14} /></button><AlertTitle>{deviceError.title}</AlertTitle><AlertDescription className="whitespace-pre-line text-xs">{deviceError.message}</AlertDescription></Alert>}

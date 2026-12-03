@@ -4,6 +4,7 @@ use tauri::{
     tray::TrayIconBuilder,
     AppHandle, Manager, Runtime,
 };
+use crate::audio::recording_shutdown::StopOutcome;
 
 #[derive(Debug, Clone)]
 pub enum RecordingState {
@@ -61,10 +62,11 @@ pub(crate) fn request_quit<R: Runtime>(app: &AppHandle<R>) {
     tauri::async_runtime::spawn(async move {
         let result = if crate::audio::recording_commands::capture_in_progress() {
             crate::audio::recording_commands::stop_recording(app.clone(), crate::audio::recording_commands::RecordingArgs { save_path:String::new() }).await
-        } else { Ok(()) };
+        } else { Ok(StopOutcome::Finished) };
         QUIT_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
         match result {
-            Ok(()) => app.exit(0),
+            Ok(StopOutcome::Finished) => app.exit(0),
+            Ok(StopOutcome::Finishing) => focus_main_window(&app),
             Err(error) => {
                 let _ = app.emit("recording-error", format!("oats stayed open to protect the recording. {error}"));
                 focus_main_window(&app);
@@ -106,7 +108,7 @@ fn toggle_recording_handler<R: Runtime>(app: &AppHandle<R>) {
 
             // Handle result
             match stop_result {
-                Ok(_) => {
+                Ok(StopOutcome::Finished) => {
                     log::info!("Tray toggle: Recording stopped successfully");
 
                     // Trigger frontend post-processing via event (works from any page)
@@ -115,6 +117,7 @@ fn toggle_recording_handler<R: Runtime>(app: &AppHandle<R>) {
                         log::error!("Tray toggle: Failed to emit recording-stop-complete event: {}", e);
                     }
                 }
+                Ok(StopOutcome::Finishing) => update_tray_menu_async(&app_clone).await,
                 Err(e) => {
                     log::error!("Tray toggle: Failed to stop recording: {}", e);
                     // Revert tray state on error
@@ -202,7 +205,7 @@ fn stop_recording_handler<R: Runtime>(app: &AppHandle<R>) {
 
         // Handle result
         match stop_result {
-            Ok(_) => {
+            Ok(StopOutcome::Finished) => {
                 log::info!("Tray: Recording stopped successfully");
 
                 // Trigger frontend post-processing via event (works from any page)
@@ -211,6 +214,7 @@ fn stop_recording_handler<R: Runtime>(app: &AppHandle<R>) {
                     log::error!("Tray: Failed to emit recording-stop-complete event: {}", e);
                 }
             }
+            Ok(StopOutcome::Finishing) => update_tray_menu_async(&app_clone).await,
             Err(e) => {
                 log::error!("Tray: Failed to stop recording: {}", e);
                 // Revert tray state on error

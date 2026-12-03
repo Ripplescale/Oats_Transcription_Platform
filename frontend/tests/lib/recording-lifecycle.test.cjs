@@ -22,7 +22,13 @@ async function fixture(mode) {
     f.calls.push(command);
     if (command === 'get_recording_state') return f.readState ? f.readState() : { ...f.backend };
     if (command !== 'stop_recording') return true;
-    if (mode === 'pending') { Object.assign(f.backend, { is_recording: false, is_active: false, is_stopping: true }); return new Promise(() => {}); }
+    if (mode === 'pending' || mode === 'native-pending') {
+      Object.assign(f.backend, { is_recording: false, is_active: false, is_stopping: true });
+      f.listeners['recording-state-changed']({ payload: { ...f.backend } });
+      return new Promise(resolve => {
+        if (mode === 'native-pending') f.timers.push({ callback: () => resolve('finishing'), ms: 15000 });
+      });
+    }
     Object.assign(f.backend, { is_recording: false, is_active: false, last_error: mode === 'disk-error' ? 'Source audio needs recovery: disk full' : null });
     throw Error(mode === 'missing' ? 'No recording in progress' : f.backend.last_error);
   };
@@ -55,6 +61,7 @@ async function fixture(mode) {
   }
   await act(async () => { f.view = create(React.createElement(context.RecordingStateProvider, null, React.createElement(Harness))); await flush(); });
   f.stop = async () => { await act(async () => { f.view.root.findByProps({ 'aria-label': 'Stop recording' }).props.onClick(); await flush(); }); };
+  f.advanceStopDeadline = async ms => { await act(async () => { f.timers.filter(timer => timer.ms === ms).at(-1).callback(); await flush(); }); };
   f.poll = async () => { await act(async () => { for (const callback of f.intervals) await callback(); await flush(); }); };
   f.close = async () => { await act(async () => { f.view.unmount(); await flush(); }); };
   f.text = () => JSON.stringify(f.view.toJSON());
@@ -103,19 +110,55 @@ for (const mode of ['disk-error', 'missing']) test(`Finish ${mode} reconciles an
     assert.equal(f.state.isRecording, false); assert.equal(f.state.isStopping, false);
     assert.equal(f.state.status, mode === 'disk-error' ? 'error' : 'idle');
     assert.doesNotMatch(f.text(), /Saving your recording/);
-    if (mode === 'disk-error') assert.match(f.text(), /disk full/);
+    if (mode === 'disk-error') {
+      assert.match(f.text(), /Recording needs attention/);
+      assert.match(f.text(), /disk full/);
+    }
   } finally { await f.close(); }
 });
-test('a pending native stop times out visibly but remains quarantined until ownership is released', async () => {
+test('the WebView stop deadline keeps the recording in its neutral finishing state', async () => {
   const f = await fixture('pending');
   try {
     await f.stop();
-    await act(async () => { f.timers.find(timer => timer.ms === 25000).callback(); await flush(); });
+    await f.advanceStopDeadline(25000);
     await f.poll();
     assert.equal(f.state.isStopping, true); assert.equal(f.state.nativeStopping, true);
     assert.doesNotMatch(f.text(), /Saving your recording/); assert.match(f.text(), /Check finish/);
+    assert.doesNotMatch(f.text(), /Recording needs attention/);
     Object.assign(f.backend, { is_stopping: false }); await f.poll();
     assert.equal(f.state.isStopping, false); assert.equal(f.state.status, 'idle');
+  } finally { await f.close(); }
+});
+for (const outcome of ['finished', 'failed']) test(`a slow native stop can be checked again and eventually ${outcome}`, async () => {
+  const f = await fixture('native-pending');
+  try {
+    await f.stop();
+    await f.advanceStopDeadline(15000);
+    assert.equal(f.state.isStopping, true);
+    assert.equal(f.state.nativeStopping, true);
+    assert.match(f.text(), /Check finish/);
+    assert.match(f.text(), /Finishing audio/);
+    assert.doesNotMatch(f.text(), /Recording needs attention|Start recording/);
+    assert.ok(!f.toasts.some(item => item.name === 'error'));
+
+    await f.stop();
+    await f.advanceStopDeadline(15000);
+    assert.equal(f.calls.filter(command => command === 'stop_recording').length, 2);
+    assert.equal(f.state.isStopping, true);
+
+    const failure = outcome === 'failed' ? 'Source audio needs recovery: disk full' : null;
+    Object.assign(f.backend, { is_stopping: false, last_error: failure });
+    await act(async () => {
+      if (failure) f.listeners['recording-error']({ payload: failure });
+      else f.listeners['recording-stopped']({ payload: { message: 'Source audio saved' } });
+      f.listeners['recording-state-changed']({ payload: { ...f.backend } });
+      await flush();
+    });
+    assert.equal(f.state.isStopping, false);
+    assert.equal(f.state.status, failure ? 'error' : 'idle');
+    assert.equal(f.state.recordingError, failure);
+    assert.equal(f.toasts.some(item => item.name === 'error'), !!failure);
+    assert.doesNotMatch(f.text(), /Check finish/);
   } finally { await f.close(); }
 });
 test('recording health errors remain visible after capture stops and listeners are cleaned up', async () => {
