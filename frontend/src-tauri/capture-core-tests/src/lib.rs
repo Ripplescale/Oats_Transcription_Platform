@@ -190,7 +190,9 @@ mod runtime_snapshots {
         let snapshot = ensure_job_runtime_snapshot(&job, &candidate).unwrap();
         let committed = fs::read(&snapshot).unwrap();
         let configured = read(&snapshot).unwrap();
-        assert_eq!(configured["models"], original["models"]);
+        let mut expected_models = original["models"].clone();
+        expected_models["trelis"]["meeting_direct_openvino"] = json!(true);
+        assert_eq!(configured["models"], expected_models);
         assert_ne!(configured["worker_script"], original["worker_script"]);
         assert_eq!(fs::read(&current).unwrap(), global_bytes);
         fs::write(job.join("status.json"), br#"{"state":"stopped"}"#).unwrap();
