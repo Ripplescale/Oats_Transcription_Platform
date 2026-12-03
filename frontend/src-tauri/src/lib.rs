@@ -505,6 +505,8 @@ pub fn run() {
             meeting_detection::start(_app.handle());
             dictation::start(_app.handle());
             updates::init(_app.handle());
+            #[cfg(windows)]
+            local_transcription::start_meeting_model_prewarm();
             if let Err(e) = tray::create_tray(_app.handle()) {
                 log::error!("Failed to create system tray: {}", e);
             }
@@ -626,10 +628,7 @@ pub fn run() {
             audio::recording_commands::restart_after_capture_failure,
             local_transcription::get_local_stt_profiles,
             local_transcription::ensure_capture_meeting,
-            local_transcription::get_speaker_setup_status,
-            local_transcription::start_speaker_identification,
             local_transcription::get_speaker_job_status,
-            local_transcription::retry_speaker_identification,
             audio::recording_commands::get_active_capture,
             local_transcription::start_local_transcription,
             local_transcription::get_local_transcription_status,
@@ -856,6 +855,8 @@ pub fn run() {
                     tray::focus_main_window(_app_handle);
                 }
                 tauri::RunEvent::Exit => {
+                    #[cfg(windows)]
+                    local_transcription::shutdown_meeting_model_prewarm();
                     dictation::shutdown(_app_handle);
                     log::info!("Application exiting, cleaning up resources...");
                     tauri::async_runtime::block_on(async {

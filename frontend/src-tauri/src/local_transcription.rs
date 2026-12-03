@@ -12,6 +12,9 @@ use worker_policy::{WorkerActivity, WorkerKind};
 #[path = "local_worker_process.rs"]
 mod worker_process;
 use worker_process::WorkerProcess;
+#[cfg(windows)]
+#[path = "meeting_model_prewarm.rs"]
+mod meeting_model_prewarm;
 type WorkerChildren = HashMap<(WorkerKind, String), WorkerProcess>;
 static CHILDREN: Lazy<Mutex<WorkerChildren>> = Lazy::new(|| Mutex::new(HashMap::new()));
 static DELETING_SESSIONS: Lazy<Mutex<HashSet<String>>> = Lazy::new(|| Mutex::new(HashSet::new()));
@@ -289,6 +292,46 @@ fn worker_activity(children: &mut WorkerChildren) -> Result<WorkerActivity, std:
     Ok(activity)
 }
 
+#[cfg(windows)]
+pub(crate) fn start_meeting_model_prewarm() {
+    tauri::async_runtime::spawn_blocking(|| {
+        let result = (|| -> Result<(), String> {
+            let Some(startup) = meeting_model_prewarm::Startup::prepare(&config_path()?)? else { return Ok(()); };
+            let _update_start = crate::updates::start_lease()?;
+            let Ok(mut children) = CHILDREN.try_lock() else { return Ok(()); };
+            if crate::audio::recording_commands::recovery_restart_requested() || crate::dictation::is_busy()
+                || worker_activity(&mut children).map_err(|error| error.to_string())?.any_live() {
+                return Ok(());
+            }
+            prepare_model_working_directory(&startup.config, "trelis")?;
+            crate::dictation::release_idle_model();
+            startup.spawn()
+        })();
+        if let Err(error) = result { log::debug!("Meeting model preload: {error}"); }
+    });
+}
+
+#[cfg(windows)]
+pub(crate) fn shutdown_meeting_model_prewarm() {
+    meeting_model_prewarm::shutdown();
+}
+
+fn worker_command(kind: WorkerKind, config: &Value, config_file: &Path) -> Result<Command, String> {
+    let python = config["python_executable"].as_str().ok_or("Missing local Python")?;
+    let script = config["worker_script"].as_str().ok_or("Missing local worker")?;
+    let mut command = Command::new(python);
+    command.args(["-B", script, "--config"]).arg(config_file)
+        .stdin(Stdio::null())
+        .env("HF_HUB_OFFLINE", "1").env("TRANSFORMERS_OFFLINE", "1")
+        .env("HF_HUB_DISABLE_TELEMETRY", "1").env("DO_NOT_TRACK", "1")
+        .env("STTAPP_PARENT_PID", std::process::id().to_string());
+    #[cfg(windows)]
+    { use std::os::windows::process::CommandExt; command.creation_flags(worker_policy::windows_creation_flags(kind)); }
+    #[cfg(not(windows))]
+    let _ = kind;
+    Ok(command)
+}
+
 fn launch_process(kind: WorkerKind, id: &str, config_file: &Path, dir: &Path) -> Result<(),String> {
     let _update_start = crate::updates::start_lease()?;
     let mut children = CHILDREN.lock().map_err(|e| e.to_string())?;
@@ -304,7 +347,8 @@ fn launch_process(kind: WorkerKind, id: &str, config_file: &Path, dir: &Path) ->
     crate::dictation::release_idle_model();
     // Jobs keep their immutable original Python worker. Restore the exact
     // committed WAV bytes so even workers predating archive support can resume.
-    let request = read(&dir.join("request.json"))?;
+    let request_file = dir.join("request.json");
+    let request = read(&request_file)?;
     if request["session_dir"].as_str().map(|session| DELETING_SESSIONS.lock().map(|set| set.contains(&path_key(session))).unwrap_or(true)).unwrap_or(false) {
         return Err("This conversation is being removed. Saved audio is preserved.".into());
     }
@@ -317,24 +361,28 @@ fn launch_process(kind: WorkerKind, id: &str, config_file: &Path, dir: &Path) ->
         crate::audio::source_archive::restore(&session).map_err(|e|e.to_string())?;
     }
     let config = read(config_file)?;
-    if kind == WorkerKind::Transcription {
+    let model = if kind == WorkerKind::Transcription {
         let profile = request["profile"].as_str().ok_or("Missing transcription profile")?;
         let (model, _) = profile_parts(profile)?;
         prepare_model_working_directory(&config, model)?;
-    }
-    let python = config["python_executable"].as_str().ok_or("Missing local Python")?;
-    let script = config["worker_script"].as_str().ok_or("Missing local worker")?;
+        Some(model)
+    } else { None };
     let log = fs::OpenOptions::new().create(true).append(true).open(dir.join("worker.log")).map_err(|e| e.to_string())?;
-    let mut command = Command::new(python);
-    command.args(["-B",script,"--config"]).arg(config_file).arg("--request").arg(dir.join("request.json"))
-        .stdin(Stdio::null()).stdout(Stdio::from(log.try_clone().map_err(|e| e.to_string())?)).stderr(Stdio::from(log))
-        .env("HF_HUB_OFFLINE","1").env("TRANSFORMERS_OFFLINE","1").env("HF_HUB_DISABLE_TELEMETRY","1").env("DO_NOT_TRACK","1")
-        .env("STTAPP_PARENT_PID",std::process::id().to_string());
-    #[cfg(target_os="windows")]
-    { use std::os::windows::process::CommandExt; command.creation_flags(worker_policy::windows_creation_flags(kind)); }
     let interruption = dir.join("worker-interruption.json");
     if interruption.exists() { fs::remove_file(&interruption).map_err(|e| e.to_string())?; }
-    let mut child = WorkerProcess::spawn(&mut command).map_err(|e| format!("Local worker could not start safely: {e}"))?;
+    #[cfg(windows)]
+    let prewarmed = meeting_model_prewarm::take_for_job(model, &config, config_file, &request_file);
+    #[cfg(not(windows))]
+    let prewarmed = { let _ = model; None };
+    let mut child = match prewarmed {
+        Some(child) => child,
+        None => {
+            let mut command = worker_command(kind, &config, config_file)?;
+            command.arg("--request").arg(request_file)
+                .stdout(Stdio::from(log.try_clone().map_err(|e| e.to_string())?)).stderr(Stdio::from(log));
+            WorkerProcess::spawn(&mut command).map_err(|e| format!("Local worker could not start safely: {e}"))?
+        }
+    };
     let generation = child.generation;
     if kind == WorkerKind::Transcription {
         let id = id.to_owned(); let dir = dir.to_owned();
@@ -421,7 +469,10 @@ pub(crate) fn reserve_for_dictation() -> Result<(), String> {
     if worker_activity(&mut children).map_err(|e|e.to_string())?.any_live() {
         return Err("Wait for transcription and speaker labeling to finish before starting dictation.".into());
     }
-    crate::dictation::try_claim()
+    crate::dictation::try_claim()?;
+    #[cfg(windows)]
+    meeting_model_prewarm::release();
+    Ok(())
 }
 
 /// Called under the updater handoff reservation, which excludes all new job
@@ -443,61 +494,16 @@ pub(crate) fn prepare_idle_dictation(prepare: impl FnOnce() -> Result<(), String
     if worker_activity(&mut children).map_err(|e|e.to_string())?.any_live() {
         return Err("Local transcription or speaker labeling is already active.".into());
     }
+    #[cfg(windows)]
+    if meeting_model_prewarm::pending() {
+        return Err("The meeting transcription model is preloading.".into());
+    }
     prepare()
 }
 
 fn speaker_dir(id: &str) -> Result<PathBuf,String> { valid_id(id)?; Ok(data_root()?.join("speaker-jobs").join(id)) }
 
-#[tauri::command]
-pub fn get_speaker_setup_status() -> Result<Value,String> {
-    let configured=data_root()?.join("speaker-runtime.json");
-    let config=read(&configured).ok();
-    let available=config.as_ref().map(|c|["python_executable","worker_script"].iter()
-        .all(|key|c[key].as_str().map(|p|Path::new(p).is_file()).unwrap_or(false))
-        && c["model_path"].as_str().map(|p|Path::new(p).join("config.yaml").is_file()).unwrap_or(false)
-        && c["model_revision"].as_str().map(|s|!s.is_empty()).unwrap_or(false)).unwrap_or(false);
-    Ok(json!({"available":available,"model_id":"pyannote/speaker-diarization-community-1",
-        "enabled":config.as_ref().map(|c|c["enabled"]!=false).unwrap_or(false),
-        "reason":if available {"Local post-call speaker model configured"} else {"Enable Hugging Face model access and install the isolated local speaker runtime"},
-        "access_url":"https://huggingface.co/pyannote/speaker-diarization-community-1","live_available":false}))
-}
-
-#[tauri::command]
-pub async fn start_speaker_identification(state: tauri::State<'_,AppState>, transcription_job_id: String, meeting_id: String) -> Result<Value,String> {
-    let _update_start = crate::updates::start_lease()?;
-    prioritize_user_work();
-    while RETENTION_BUSY.load(std::sync::atomic::Ordering::SeqCst) {
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    if get_speaker_setup_status()?["available"]!=true { return Err("The local speaker model needs setup".into()); }
-    valid_id(&meeting_id)?;
-    let transcript=get_local_transcription_status(transcription_job_id.clone())?;
-    if transcript["state"]!="complete" { return Err("Speaker identification starts after final transcription".into()); }
-    let folder: Option<String>=sqlx::query_scalar("SELECT folder_path FROM meetings WHERE id=?").bind(&meeting_id)
-        .fetch_one(state.db_manager.pool()).await.map_err(|e|e.to_string())?;
-    if !folder.as_deref().zip(transcript["session_dir"].as_str()).map(|(a,b)|path_key(a)==path_key(b)).unwrap_or(false) {
-        return Err("Speaker job and meeting refer to different recordings".into());
-    }
-    let id=format!("speakers-{transcription_job_id}");
-    let dir=speaker_dir(&id)?;
-    if dir.join("request.json").is_file() { return get_speaker_job_status(id); }
-    fs::create_dir_all(&dir).map_err(|e|e.to_string())?;
-    let mut request=json!({"version":1,"job_id":id,"meeting_id":meeting_id,"session_dir":transcript["session_dir"],
-        "transcription_job_id":transcription_job_id,"transcription_status_path":job_dir(&transcription_job_id)?.join("status.json"),
-        "created_at":chrono::Utc::now().to_rfc3339()});
-    if let Some(previous)=crate::local_workspace::previous_speaker_snapshot(&meeting_id)? {
-        let snapshot=dir.join("previous-speakers.json");
-        fs::write(&snapshot,serde_json::to_vec_pretty(&previous).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
-        request["previous_speakers_path"]=json!(snapshot);
-    }
-    fs::write(dir.join("request.json"),serde_json::to_vec_pretty(&request).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
-    if let Err(error)=launch_process(WorkerKind::Speaker,&id,&data_root()?.join("speaker-runtime.json"),&dir) {
-        // Keep the request for an explicit retry, with an actionable result.
-        fs::write(dir.join("status.json"),serde_json::to_vec_pretty(&json!({"job_id":id,"state":"failed","error":error})).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
-    }
-    get_speaker_job_status(id)
-}
-
+/// Import any completed result referenced by a saved workflow from an older installation.
 #[tauri::command]
 pub fn get_speaker_job_status(job_id: String) -> Result<Value,String> {
     let dir=speaker_dir(&job_id)?;
@@ -508,30 +514,14 @@ pub fn get_speaker_job_status(job_id: String) -> Result<Value,String> {
         match children.get_mut(&(WorkerKind::Speaker,job_id.clone())) { Some(child)=>child.try_wait().map_err(|e|e.to_string())?.is_some(),None=>true }
     };
     if exited && !["complete","failed","stopped"].contains(&status["state"].as_str().unwrap_or("")) {
-        status["state"]="failed".into(); status["error"]="Speaker worker stopped. The recording and transcript are preserved; retry when ready.".into();
+        status["state"]="failed".into(); status["error"]="The earlier speaker job did not finish.".into();
     }
     project_worker_lifecycle(&mut status, exited);
     if status["state"]=="complete" {
         let meeting=request["meeting_id"].as_str().ok_or("Speaker meeting ID missing")?;
         crate::local_workspace::set_speaker_metadata(meeting,&job_id,&status["result"])?;
-        if let Some(session) = request["session_dir"].as_str() {
-            schedule_completed_retention(job_id, session.to_owned(), true);
-        }
     }
     Ok(status)
-}
-
-#[tauri::command]
-pub async fn retry_speaker_identification(job_id: String) -> Result<Value,String> {
-    let _update_start = crate::updates::start_lease()?;
-    prioritize_user_work();
-    while RETENTION_BUSY.load(std::sync::atomic::Ordering::SeqCst) {
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    let status=get_speaker_job_status(job_id.clone())?;
-    if !["failed","stopped"].contains(&status["state"].as_str().unwrap_or("")) { return Err("Only interrupted speaker jobs can retry".into()); }
-    launch_process(WorkerKind::Speaker,&job_id,&data_root()?.join("speaker-runtime.json"),&speaker_dir(&job_id)?)?;
-    Ok(json!({"job_id":job_id,"state":"running"}))
 }
 
 #[tauri::command]

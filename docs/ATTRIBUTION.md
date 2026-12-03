@@ -10,7 +10,7 @@ Model licenses are separate from the application license. Weights are downloaded
 | --- | --- | --- |
 | Oriserve Whisper Hindi2Hinglish Apex | [Model card](https://huggingface.co/Oriserve/Whisper-Hindi2Hinglish-Apex), `f3214eed20b4e4d4144e739982d911f87b9cb223` | Apache-2.0 |
 | Trelis Whisper Hinglish Preview | [Model card](https://huggingface.co/Trelis/whisper-hinglish-preview), `eab1188fd2d0e91f2584229b32b3bfe1901c896c` | Apache-2.0 |
-| pyannote Community-1, optional speakers | [Model card and access conditions](https://huggingface.co/pyannote/speaker-diarization-community-1); the accessed commit is resolved and saved during activation | CC-BY-4.0; gated download requires accepting the publisher's conditions |
+| pyannote Community-1, historical post-call speaker processing | [Model card and access conditions](https://huggingface.co/pyannote/speaker-diarization-community-1) | CC-BY-4.0 |
 
 Installed artifact manifests retain source identity, revision, hashes, and available license files. Conversion records preserve Apex's source identity and converter provenance. These checks establish which files were used; they do not grant rights beyond the publisher's license or establish accuracy.
 

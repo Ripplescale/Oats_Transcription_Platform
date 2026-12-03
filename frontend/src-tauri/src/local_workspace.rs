@@ -137,21 +137,6 @@ mod data_location_tests {
     }
 }
 
-pub fn previous_speaker_snapshot(id: &str) -> Result<Option<serde_json::Value>,String> {
-    let _guard=STORE_LOCK.lock().map_err(|e|e.to_string())?;
-    let dir=object_dir(&data_root()?,"workspaces",id)?;
-    let value=with_job_metadata(&dir,latest_revision(&dir)?.unwrap_or_else(||empty_workspace(id)))?;
-    let mut result=value["speaker_metadata"].clone();
-    if let Some(speakers)=result["speakers"].as_array_mut() {
-        for speaker in speakers {
-            if let Some(name)=speaker["id"].as_str().and_then(|id|value["speaker_names"][id].as_str()) {
-                speaker["display_name"]=name.into();
-            }
-        }
-        Ok(Some(result))
-    } else { Ok(None) }
-}
-
 pub fn valid_id(id: &str) -> Result<(), String> {
     if id.is_empty() || id.len() > 100 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
         return Err("Invalid local object ID".into());

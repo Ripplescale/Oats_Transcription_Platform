@@ -31,9 +31,8 @@ license/NOTICE metadata are retained alongside each Python distribution.
 - Microsoft Visual C++ runtime DLLs: unmodified app-local redistributable files,
   subject to Microsoft Visual Studio distributable-code terms.
 
-The setup does not include optional gated Community-1 speaker identification
-weights or Hugging Face credentials. Microphone access is granted separately by
-Windows. Compatible GPU drivers remain the PC owner's responsibility.
+Windows grants microphone access separately. Compatible GPU drivers remain the
+PC owner's responsibility.
 
 Apache-2.0 text is included at setup/Apache-2.0.txt. This package's model
 conversions do not change the declared model license. No model accuracy or

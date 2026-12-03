@@ -8,18 +8,17 @@ export interface LocalSegment extends TranscriptSegmentMetadata { id: string; te
 export interface LocalJob { job_id: string; session_dir: string; profile: string; final_profile?: TrelisProfileId; state: string; phase?: string; workflow_role?: WorkflowRole; capture_session_id?: string; language_mode?: 'hinglish' | 'english'; processed_audio_seconds?: number; available_audio_seconds?: number; backlog_seconds?: number; segments?: LocalSegment[]; segments_revision?: number; superseded_segments?: TranscriptArchivedSegment[]; error?: string }
 export interface LocalPreferences { profile: LocalProfileId; languageMode: 'hinglish' | 'english'; timing: 'after-recording' | 'during-recording' }
 export interface SpeakerJob { job_id: string; state: string; error?: string; result?: unknown }
-export interface SpeakerSetup { available: boolean; enabled?: boolean; reason?: string }
 export interface CaptureSession { session_id: string; session_dir: string }
 export interface WorkflowRun {
   capture: CaptureSession; meetingId?: string; transcriptMeetingId?: string; preferences: LocalPreferences;
   recording: boolean; job?: LocalJob; error?: string; importedCount?: number; importedState?: string; importedRevision?: number;
-  primary: boolean; role?: WorkflowRole; speakerJob?: SpeakerJob; speakerError?: string; needsRecovery?: boolean;
+  primary: boolean; role?: WorkflowRole; speakerJob?: SpeakerJob; needsRecovery?: boolean;
   draftSkipped?: boolean; stopRequested?: boolean; stopAttempted?: boolean; stopError?: string;
   pausedByUser?: boolean; resumeRequested?: boolean; captureEnded?: boolean; stopNotified?: boolean;
   fallbackRequested?: boolean;
   finalProfile?: TrelisProfileId;
 }
-export interface WorkflowState { preferences: LocalPreferences; runs: WorkflowRun[]; currentSession?: string; speakerSetup?: SpeakerSetup }
+export interface WorkflowState { preferences: LocalPreferences; runs: WorkflowRun[]; currentSession?: string }
 export const DEFAULT_LOCAL_PREFERENCES: LocalPreferences = { profile: 'trelis-10', languageMode: 'hinglish', timing: 'during-recording' };
 export const isTrelisProfile = (profile: unknown): profile is TrelisProfileId => ['trelis-5', 'trelis-10', 'trelis-20'].includes(String(profile));
 export const trelisProfile = (profile: unknown): TrelisProfileId => isTrelisProfile(profile) ? profile : 'trelis-10';
@@ -43,7 +42,7 @@ export class LocalWorkflow {
   state: WorkflowState;
   private locks = new Map<string, Promise<void>>();
   private ticking = false;
-  // Serialize launch commands; running transcription and speaker processes have separate slots.
+  // Serialize transcription launches, including while native start is in flight.
   private startInFlight = false;
   private startingRun?: WorkflowRun;
   private notifiedStopped = new Set<string>();
@@ -230,9 +229,6 @@ export class LocalWorkflow {
   private activeTranscription() {
     return this.state.runs.some(run => run.job && !isTerminalJob(run.job.state));
   }
-  private activeSpeaker() {
-    return this.state.runs.some(run => run.speakerJob && !isTerminalJob(run.speakerJob.state));
-  }
   private draftSettled(run: WorkflowRun) {
     const draft = this.state.runs.find(item => item.role === 'live-draft' && this.sameCapture(item, run.capture));
     if (!draft) return true; // A durably adopted Final does not invent a missing Draft.
@@ -249,10 +245,6 @@ export class LocalWorkflow {
     return isTerminalJob(run.job.state) && Array.isArray(run.job.segments)
       && run.importedCount === run.job.segments.length && run.importedState === run.job.state
       && run.importedRevision === run.job.segments_revision;
-  }
-  private speakerSourceReady(run: WorkflowRun) {
-    return run.role !== 'live-draft' && !run.recording && !run.pausedByUser && !run.needsRecovery
-      && run.job?.state === 'complete' && !!run.transcriptMeetingId && this.checkpointSettled(run);
   }
   private eligible(run: WorkflowRun) {
     if (run.pausedByUser || run.needsRecovery || run.error || !run.meetingId) return false;
@@ -404,20 +396,6 @@ export class LocalWorkflow {
     this.changed();
     await this.tick();
   }
-  async checkSpeakerSetup() {
-    try { const result = await this.dependencies.invoke<SpeakerSetup>('get_speaker_setup_status'); this.state.speakerSetup = result && typeof result.available === 'boolean' ? result : { available: false, reason: 'Speaker setup is not configured.' }; }
-    catch (error) { this.state.speakerSetup = { available: false, reason: String(error) }; }
-    this.changed();
-  }
-  async retrySpeakers(run: WorkflowRun) {
-    if (!this.speakerSourceReady(run) || this.startInFlight || this.activeSpeaker()) return;
-    this.startInFlight = true; run.speakerError = undefined;
-    try {
-      if (run.speakerJob) run.speakerJob = await this.dependencies.invoke<SpeakerJob>('retry_speaker_identification', { jobId: run.speakerJob.job_id });
-      else if (run.job && run.transcriptMeetingId) run.speakerJob = await this.dependencies.invoke<SpeakerJob>('start_speaker_identification', { transcriptionJobId: run.job.job_id, meetingId: run.transcriptMeetingId });
-    } catch (error) { run.speakerError = String(error); }
-    finally { this.startInFlight = false; this.changed(); }
-  }
   /** Quiesce imports/launches before the native stop + database transaction. */
   async deleteMeeting(meetingId: string) {
     if (this.deleting) throw new Error('A conversation is already being removed.');
@@ -495,23 +473,17 @@ export class LocalWorkflow {
           else if (run.job && !isTerminalJob(run.job.state)) await this.requestStop(run);
         }
         if (run.pausedByUser && run.job && !isTerminalJob(run.job.state)) await this.requestStop(run);
+        // Older installations may have saved a job pointer before its result was imported.
         if (run.speakerJob && !isTerminalJob(run.speakerJob.state)) {
           try {
             run.speakerJob = await this.dependencies.invoke<SpeakerJob>('get_speaker_job_status', { jobId: run.speakerJob.job_id });
             if (run.speakerJob.state === 'complete' && run.transcriptMeetingId) this.dependencies.imported(run.transcriptMeetingId);
-          } catch (error) { run.speakerError = String(error); }
+          } catch { /* Keep the saved pointer so an unread result can be retried on the next tick. */ }
         }
       }
       const priority = (run: WorkflowRun) => run.role === 'fallback' ? 0 : run.role === 'live-final' ? 1 : run.role === 'final' ? 2 : run.role === 'live-draft' ? 4 : 3;
       const queued = this.state.runs.filter(run => this.eligible(run)).sort((a, b) => priority(a) - priority(b))[0];
       if (queued) { if (queued.job) await this.resume(queued); else await this.start(queued); }
-      if (!this.activeSpeaker()) {
-        if (!this.state.speakerSetup) await this.checkSpeakerSetup();
-        if (this.state.speakerSetup?.available && this.state.speakerSetup.enabled !== false) {
-          const next = this.state.runs.find(run => this.speakerSourceReady(run) && !run.speakerJob && !run.speakerError && !run.error);
-          if (next) await this.retrySpeakers(next);
-        }
-      }
       this.changed();
     } finally { this.ticking = false; this.finishTick?.(); this.finishTick = undefined; }
   }

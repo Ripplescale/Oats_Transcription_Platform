@@ -1,4 +1,6 @@
-# Optional post-call speaker identification
+# Historical post-call speaker identification
+
+This page documents the integration in older Oats builds. Current Oats builds use speaker indicators and audio-based estimates in the transcript, and can open saved post-call speaker assignments from earlier builds.
 
 Community-1 runs after a completed STT job. Its first setup requires accepting
 the model's Hugging Face conditions and authenticating locally. Recording and

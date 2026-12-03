@@ -12,9 +12,9 @@ The app does not claim to encrypt its database or recordings itself. Protection 
 
 ## Network use
 
-Installed ASR and speaker workers load local files and use offline settings. The local interface disables the inherited analytics/cloud-summary workflow and upstream automatic updating. Recordings are not automatically sent to a transcription API, summary API, or model publisher.
+The installed ASR worker loads local files and uses offline settings. The local interface disables the inherited analytics/cloud-summary workflow and upstream automatic updating. Recordings are not automatically sent to a transcription API, summary API, or model publisher.
 
-Setup uses the network for dependencies, models, and build tools. Download servers receive normal request metadata. Optional Community-1 setup requires accepting the model's conditions and signing in to Hugging Face through its local CLI; the token stays in that tool's credential store. Setup validates audio processing locally and does not upload recordings.
+Setup uses the network for dependencies, models, and build tools. Download servers receive normal request metadata. Setup validates audio processing locally and does not upload recordings.
 
 Some upstream provider code remains in the repository for provenance and compatibility. Its presence does not mean arbitrary upstream modes share this local workflow's behavior.
 

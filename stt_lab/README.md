@@ -12,7 +12,7 @@ One heavy worker runs at a time. Saved audio continues accumulating while jobs q
 | Adapter and provenance | `sttbench/runtime/api.py`, [contract](sttbench/runtime/README.md) |
 | Recording-window jobs and recovery | `sttbench/local_worker.py` |
 | Versioned worker installation | `tools/install_local_worker.py` |
-| Optional post-call speakers | [setup](SPEAKER_SETUP.md), `sttbench/speaker_worker.py`, `sttbench/speaker_reconciliation.py` |
+| Historical post-call speaker experiments | [Community-1 qualification setup](SPEAKER_SETUP.md), `sttbench/speaker_worker.py`, `sttbench/speaker_reconciliation.py` |
 | Apex conversion and Vulkan | [whisper.cpp setup](tools/WHISPER_CPP_SETUP.md) |
 | Tests | `tests/` |
 

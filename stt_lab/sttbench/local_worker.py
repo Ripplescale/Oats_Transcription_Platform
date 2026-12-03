@@ -13,7 +13,9 @@ import math
 import os
 from pathlib import Path
 import socket
+import sys
 import time
+import traceback
 import wave
 import contextlib
 
@@ -595,6 +597,45 @@ def run(config_path: Path, request_path: Path):
         return run_locked(config_path, request_path)
 
 
+def disable_network():
+    # The installed models and recorder data are entirely local.
+    def no_network(*args, **kwargs):
+        raise OSError('Local transcription worker cannot connect to a network')
+    socket.socket.connect = socket.socket.connect_ex = socket.create_connection = no_network
+
+
+def prewarm_then_run(config_path: Path, handoff_path: Path):
+    """Load Trelis at app launch, then process one real meeting in this process."""
+    if not parent_alive():
+        return 0
+    disable_network()
+    try:
+        config = read_json(config_path)
+        registry = read_json(Path(config['registry_path']))
+        spec = next(model for model in registry['models'] if model['id'] == 'trelis')
+        loaded = warmup(spec, config['models']['trelis'])
+        if loaded['status'] != 'ok':
+            print(f"Meeting model preload: {loaded.get('error')}", file=sys.stderr, flush=True)
+    except (OSError, ValueError, KeyError, StopIteration) as exc:
+        print(f'Meeting model preload: {exc}', file=sys.stderr, flush=True)
+
+    while parent_alive():
+        try:
+            handoff = read_json(handoff_path)
+        except FileNotFoundError:
+            time.sleep(.1)
+            continue
+        request = Path(handoff['request'])
+        with (request.parent / 'worker.log').open('a', encoding='utf-8') as log:
+            with contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
+                try:
+                    return run_job(Path(handoff['config']), request)
+                except Exception:
+                    traceback.print_exc()
+                    return 1
+    return 0
+
+
 def run_locked(config_path: Path, request_path: Path):
     config = read_json(config_path)
     request = read_json(request_path)
@@ -624,10 +665,7 @@ def run_locked(config_path: Path, request_path: Path):
         raise ValueError('Cannot resume changed model, input or worker identity')
     status.setdefault('segments_revision', 0)
     status.setdefault('superseded_segments', [])
-    # Network calls are never needed by this app worker. Native CLI also has no service URL.
-    def no_network(*args, **kwargs):
-        raise OSError('Local transcription worker cannot connect to a network')
-    socket.socket.connect = socket.socket.connect_ex = socket.create_connection = no_network
+    disable_network()
     stop = job/'stop.request'
     status.pop('error', None)
     last_idle_publication = None
@@ -745,11 +783,19 @@ def run_locked(config_path: Path, request_path: Path):
     return status
 
 
+def run_job(config_path: Path, request_path: Path) -> int:
+    report = run(config_path, request_path)
+    print(json.dumps({'job_id': report['job_id'], 'state': report['state']}), flush=True)
+    return int(report['state'] == 'failed')
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, required=True)
-    parser.add_argument('--request', type=Path, required=True)
+    entry = parser.add_mutually_exclusive_group(required=True)
+    entry.add_argument('--request', type=Path)
+    entry.add_argument('--prewarm-and-wait', type=Path, metavar='HANDOFF')
     args = parser.parse_args()
-    report = run(args.config, args.request)
-    print(json.dumps({'job_id': report['job_id'], 'state': report['state']}), flush=True)
-    raise SystemExit(1 if report['state'] == 'failed' else 0)
+    if args.prewarm_and_wait is not None:
+        raise SystemExit(prewarm_then_run(args.config, args.prewarm_and_wait))
+    raise SystemExit(run_job(args.config, args.request))

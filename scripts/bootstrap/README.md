@@ -109,7 +109,6 @@ models, check:
 - Rerun setup against an existing installation and verify its configuration,
   recordings and notes are preserved.
 
-Optional Community-1 speaker identification is not bundled. No AMD/NVIDIA
-acceleration, ARM support, driver installation, or Windows Authenticode publisher
+No AMD/NVIDIA acceleration, ARM support, driver installation, or Windows Authenticode publisher
 certificate is provided by this package. Detached release signatures use the
 existing oats updater identity; they are not an Authenticode certificate.
