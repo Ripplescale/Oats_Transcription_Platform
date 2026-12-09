@@ -11,14 +11,14 @@ The default window is a narrow 680 × 820 writing space, fitted to the available
 The install includes the desktop application, FFmpeg, and required Microsoft C++ runtime files. It reuses the existing local models and Python environments. Its adjacent `sttapp-local-install.json` points to the data root; do not commit this machine-specific file.
 
 1. Check the local runtime status, microphone, and system-audio device.
-2. Choose the call language. Live Trelis uses five seconds for each of the first two windows and ten seconds thereafter. For deferred transcription and saved-audio replays, choose a fixed window of **5, 10 or 20 seconds**. OpenVINO GPU FP16 preserves original Hindi/English script. Each update takes time to collect the audio and run the model. Repetition or a reached generation limit first triggers a retry with up to 30 seconds of surrounding audio. If usable text and neighboring speech cannot both be preserved, the original window gets a bounded fallback in pieces of at most 5 seconds. A completed, nonempty combined fallback becomes the displayed and copied text even if repetition remains. Originals and attempts stay available for review.
+2. Choose the call language under **Settings → Transcription → Language**. Nemotron provides 20-second recording windows for 26 languages. IndicConformer processes 21 supported Indic languages after capture. Live Trelis uses five seconds for each of the first two windows and ten seconds thereafter. For deferred transcription and saved-audio replays, choose a fixed window of **5, 10 or 20 seconds**. OpenVINO GPU FP16 preserves original Hindi/English script. Each update takes time to collect the audio and run the model. Repetition or a reached generation limit first triggers a retry with up to 30 seconds of surrounding audio. If usable text and neighboring speech cannot both be preserved, the original window gets a bounded fallback in pieces of at most 5 seconds. A completed, nonempty combined fallback becomes the displayed and copied text even if repetition remains. Originals and attempts stay available for review.
 3. Select a project, then click **New note** at the top right. This immediately starts microphone and system-audio recording and opens a blank notes editor. Notes autosave; the **Transcript** control beside the recording controls reveals live text. For a short test, choose **Finish recording** and let the same job finish remaining audio; there is no second full pass. Check playback and the transcript before relying on a longer call.
-4. If Trelis needs attention, choose **Use Apex fallback**. The app pauses Trelis after its current window and imports its last output before Apex replays the saved audio as a separate version. GPU errors are shown, without a silent Trelis CPU fallback.
+4. To reprocess saved audio, choose a language in **Tools → Transcription & versions** and create another version. To retry the selected model, repair its setup and rerun the saved audio.
 5. Review the transcript, correct text as needed, and check speaker labels against the recording. “Final transcript” means processing completed. Copy/export into Claude only when you want to review and send it yourself.
 
-Trelis live text may lag or be incomplete. Its raw output and checkpoint remain available if you switch to Apex. Corrections and notes stay with the version you edited; they are not silently copied between models. Additional manual versions remain available through Tools.
+Each transcript version retains its raw output, notes, and corrections. The meeting tools let you open earlier versions and choose a language for a new pass.
 
-One heavy worker runs at a time. Back-to-back calls keep recording while earlier work finishes; a delayed Trelis job can still use all saved audio. Pausing a worker does not stop capture. After choosing Apex fallback, Trelis stays paused until you explicitly retry it after Apex has finished or paused. Existing legacy versions, including the older two-pass workflow, remain unchanged.
+One heavy worker runs at a time. Back-to-back calls keep recording while earlier work finishes. Pausing transcription saves the current checkpoint and leaves audio capture running.
 
 Public oats app releases use oats' own signed update feed, with separate approval to download and install. Local developer installers and detached updater signatures are distinct from Windows Authenticode publisher signing. The default live Trelis profile requires a verified OpenVINO GPU runtime; CPU configuration is not qualified for live use. Optional speaker setup is described below.
 
@@ -29,71 +29,54 @@ Use PowerShell 7, Git, Node.js 22, pnpm, and Windows x64 CPython 3.12. The priva
 Use a local data directory outside OneDrive. The acceleration experiment used a 32 GB laptop with an Intel Ultra 7 268V and Arc 140V GPU; that is a tested engine configuration, not an established minimum requirement or complete-app hardware qualification. Leave headroom for the calling app and run only one heavy model job at a time. Dependency/model setup needs the network and substantial disk space; installed transcription can run offline.
 
 ```powershell
-git clone https://github.com/Ripplescale/Hinglish-Transcription-Platform.git
-Set-Location Hinglish-Transcription-Platform
+git clone https://github.com/Ripplescale/Oats_Transcription_Platform.git
+Set-Location Oats_Transcription_Platform
 $sttRoot = Join-Path $env:LOCALAPPDATA 'STTApp'
 $sttLab = Join-Path $sttRoot 'lab'
 ```
 
 The repository is public. No private recordings or reference transcripts are required to install the worker.
 
-## Download the two ASR models
+## Prepare the local transcription models
 
-Set `$basePython` to your existing CPython 3.12 executable. The following helper creates an isolated environment; it does not install a system Python:
+Keep the existing verified Trelis model configuration for English, Hindi, and Hinglish. For a fresh development setup, prepare a private Python environment and verify the Trelis source checkpoint before exporting it.
 
 ```powershell
-$basePython = 'C:\Python312\python.exe' # replace with your actual installation
+$basePython = 'C:\Python312\python.exe'
 .\stt_lab\tools\bootstrap_whisper.ps1 -Python $basePython
 $sttPython = Join-Path $sttLab 'venvs\whisper\Scripts\python.exe'
-& $sttPython -B stt_lab/tools/model_assets.py fetch apex
 & $sttPython -B stt_lab/tools/model_assets.py fetch trelis
-& $sttPython -B stt_lab/tools/model_assets.py verify apex
 & $sttPython -B stt_lab/tools/model_assets.py verify trelis
 ```
 
-The bootstrap includes the pinned SciPy resampling dependency used by the capture worker. The model helper uses exact revisions from [`models.json`](../stt_lab/models.json), retains license/source metadata, and writes file hashes. No Qwen model is downloaded. The default download location is `%LOCALAPPDATA%\STTApp\lab`; changing `STTAPP_DATA_DIR` alone does not redirect these download helpers.
+Nemotron and IndicConformer use a separate Sherpa-ONNX CPU environment. The provisioning helper reuses the verified shared Nemotron files from a completed STT Lab benchmark and obtains the pinned IndicConformer assets. It builds one family configuration per model and checks each file's digest.
 
-## Prepare Apex's local engine
-
-Follow [the pinned whisper.cpp setup](../stt_lab/tools/WHISPER_CPP_SETUP.md) to download the CPU converter/runtime, convert Apex to Q5_0, and build the Vulkan CLI. Retain the generated `.bin.provenance.json` sidecars. The Vulkan build uses portable, pinned tools; it does not install a graphics driver.
-
-The expected paths below follow that guide. Use your actual verified executable if you chose another build directory. A successful build alone does not prove that inference uses the GPU; inspect its runtime log.
+```powershell
+$sherpaRoot = Join-Path $sttLab 'venvs\sherpa-onnx'
+& $basePython -m venv $sherpaRoot
+$sherpaPython = Join-Path $sherpaRoot 'Scripts\python.exe'
+& $sherpaPython -m pip install numpy==2.2.6 scipy==1.15.3 sherpa-onnx==1.13.5 sherpa-onnx-core==1.13.5
+& $sherpaPython -B stt_lab/tools/provision_local_asr.py --help
+```
 
 ## Configure and install the ASR worker
 
-Create the baseline CPU/Apex configuration first, then prepare OpenVINO in the next section. The OpenVINO preparation helper needs the existing original Trelis configuration and its verified checkpoint. **Do not use this baseline as the new live Trelis configuration.**
-
-Create a private configuration directory. The installer's historical `--study` argument means a directory containing `configs/apex.json` and `configs/trelis.json`; it does not require a benchmark or private call data.
+The installer's `--study` argument points to a private directory with a `configs` subdirectory. Write your verified Trelis configuration to `configs/trelis.json`. For an existing setup, copy the current `models.trelis` configuration from `runtime.json`. The provisioning helper writes `configs/nemotron.json` and `configs/indicconformer.json` and records the family Python executable and asset digests.
 
 ```powershell
 $sttConfig = Join-Path $sttRoot 'setup\asr'
-$sttWork = Join-Path $sttLab 'work'
-New-Item -ItemType Directory -Force (Join-Path $sttConfig 'configs'), $sttWork | Out-Null
-$apex = @{
-  backend = 'whisper_cpp'
-  artifact_path = (Join-Path $sttLab 'converted\whisper-cpp-b5130\apex\ggml-model-q5_0.bin')
-  executable = (Join-Path $sttLab 'vk\build\bin\whisper-cli.exe')
-  work_dir = $sttWork
-  device = 'vulkan'; threads = 4; num_beams = 5; timestamps = $false
-}
-$trelis = @{
-  backend = 'transformers'
-  artifact_path = (Join-Path $sttLab 'models\trelis\eab1188fd2d0e91f2584229b32b3bfe1901c896c')
-  device = 'cpu'; dtype = 'float32'; threads = 4
-  num_beams = 1; max_new_tokens = 440; timestamps = $false
-}
-$utf8 = [Text.UTF8Encoding]::new($false)
-[IO.File]::WriteAllText((Join-Path $sttConfig 'configs\apex.json'), ($apex | ConvertTo-Json), $utf8)
-[IO.File]::WriteAllText((Join-Path $sttConfig 'configs\trelis.json'), ($trelis | ConvertTo-Json), $utf8)
 & $sttPython -B stt_lab/tools/install_local_worker.py `
-  --data-root $sttRoot --study $sttConfig --python $sttPython
+  --data-root $sttRoot --study $sttConfig --python $sttPython --no-activate
 ```
 
-This writes a content-addressed copy of the worker and `runtime.json`. It does not copy recordings or download weights. Paths and asset provenance are validated during inference. Keep the original checkpoint and conversion records outside Git.
+The installer publishes an immutable candidate configuration and a content-addressed copy of the worker. After verifying the candidate with the matching desktop app, quit oats through the tray and wait for the workers to exit. Set `$candidatePath` to the printed candidate path.
+
+```powershell
+& $sttPython -B stt_lab/tools/prepare_openvino_runtime.py `
+  --data-root $sttRoot --candidate $candidatePath --activate
+```
 
 For the conservative speech gate, supply `--speech-gate-model C:\LocalModels\silero_vad.onnx` to this installer or the OpenVINO preparation tool. New candidates use Silero **6.2.3**, pinned to model SHA-256 `1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3`. Alternatively, explicitly pass `--download-speech-gate` to fetch the pinned public wheel and extract its verified ONNX asset; this does not install or execute wheel code. Downloading is opt-in, and inference never downloads models. The installer copies the verified asset under `lab/models/silero`; `onnxruntime` is included in the OpenVINO lock. Without the verified model, the worker retains uncertain input and records `speech_gate_unavailable`. Existing jobs retain their historical runtime/model snapshots, including the earlier v4 asset.
-
-For an existing installation, stage the updated worker and speech gate with `install_local_worker.py --data-root $sttRoot --update-existing --no-activate --speech-gate-model C:\LocalModels\silero_vad.onnx`. It retains the current Python and ASR model configuration, creates an immutable candidate, and leaves existing jobs untouched. After saving notes and fully quitting through the tray, run the same command without `--no-activate` to preserve historical runtime snapshots and activate. Deploy the updated desktop app and worker together for recovery and revision-aware selection.
 
 ## Prepare Trelis OpenVINO GPU
 
@@ -126,7 +109,7 @@ After checking the candidate and stopping capture and worker processes, activate
   --data-root $sttRoot --export-source $verifiedExport --python $ovPython --activate
 ```
 
-Activation must retain the original CPU configuration for older jobs and Apex's separate engine. Keep the source checkpoint, export hashes, and environment setup report. Test the actual app's two-track recording-to-transcript path, fallback, recovery, and corrections before treating the installation as qualified. GPU model startup is additional to warm processing. Quiet input, two active tracks, and retries can change elapsed time substantially. See [the benchmark limits](HOW_IT_WORKS.md#models-and-timing).
+Keep the source checkpoint, export hashes, and environment setup report. Test two-track capture, saved-audio transcription, recovery, and corrections with the desktop build. Live GPU timings include model startup. Quiet input, two active tracks, and retries affect elapsed time. See [benchmark limits](HOW_IT_WORKS.md#models-and-timing).
 
 ## Building the Windows application
 
@@ -164,7 +147,7 @@ Moving data requires updating absolute recording/model/worker/environment paths 
 
 - **Runtime unavailable:** verify the data pointer, `runtime.json`, Python executable, and model/configuration paths.
 - **Speaker access denied:** use the same account for the access form and local login; preserve a working configuration while retrying setup.
-- **OpenVINO GPU unavailable:** check the independent environment and GPU driver/runtime. Recording remains available; choose the explicit Apex fallback or repair setup and retry. Do not silently change Trelis to CPU.
+- **OpenVINO GPU unavailable.** Check the independent environment and GPU driver. Repair the selected Trelis setup and retry from saved audio.
 - **Trelis queues slowly:** check whether another heavy worker is active and leave memory/GPU headroom for the call. Twenty-second windows still need processing time, and both tracks cost work. The actual 90-minute app flow is not yet qualified.
 - **Missing speech:** check the saved track and input levels, then inspect flags/retry alternatives. Re-running cannot restore missing captured audio.
 - **Build failure on GNU Rust:** use the MSVC toolchain required by the pinned native ONNX packaging step.

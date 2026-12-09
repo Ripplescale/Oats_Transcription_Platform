@@ -5,6 +5,15 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use crate::{local_workspace::{data_root, valid_id}, state::AppState};
 
+mod profiles;
+mod language_detection;
+
+#[tauri::command]
+pub async fn detect_local_recording_language(session_dir: String) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || language_detection::detect(&session_dir)).await.map_err(|e| e.to_string())?
+}
+use profiles::profile_for;
+
 #[path = "local_worker_policy.rs"]
 mod worker_policy;
 use worker_policy::{WorkerActivity, WorkerKind};
@@ -22,6 +31,10 @@ static JOB_START_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 static RETENTION_JOBS: Lazy<Mutex<HashSet<String>>> = Lazy::new(|| Mutex::new(HashSet::new()));
 static RETENTION_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static RETENTION_REQUESTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn shutdown_language_detection() {
+    language_detection::shutdown();
+}
 
 pub(crate) fn prioritize_user_work() {
     RETENTION_REQUESTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -48,7 +61,7 @@ fn schedule_completed_retention(id: String, session: String, speaker: bool) {
             let Ok(_capture) = crate::audio::recording_commands::CAPTURE_START_LOCK.try_lock() else { return Ok(false); };
             if crate::audio::recording_commands::capture_in_progress() || crate::dictation::is_busy() { return Ok(false); }
             let Ok(mut children) = CHILDREN.try_lock() else { return Ok(false); };
-            if worker_activity(&mut children).map_err(|e|e.to_string())?.any_live() { return Ok(false); }
+            if worker_activity(&mut children).map_err(|e|e.to_string())?.any_live() || language_detection::busy() { return Ok(false); }
             RETENTION_BUSY.store(true, std::sync::atomic::Ordering::SeqCst);
             let _reservation = RetentionReservation;
             drop(children); // Status reads remain responsive during archive I/O.
@@ -88,11 +101,12 @@ fn schedule_completed_retention(id: String, session: String, speaker: bool) {
 
 pub fn profile_parts(profile: &str) -> Result<(&'static str, u32), String> {
     match profile {
-        "apex-20" => Ok(("apex",20)),
+        "nemotron-20" => Ok(("nemotron",20)),
+        "indicconformer-20" => Ok(("indicconformer",20)),
         "trelis-5" => Ok(("trelis",5)),
         "trelis-10" | "trelis-auto" => Ok(("trelis",10)),
         "trelis-20" => Ok(("trelis",20)),
-        _ => Err("Choose automatic live Trelis, fixed Trelis 5s, 10s or 20s, or Apex 20s".into()),
+        _ => Err(format!("Transcription profile {profile} is unavailable for new or resumed jobs")),
     }
 }
 
@@ -129,33 +143,10 @@ pub fn get_local_stt_profiles() -> Result<Vec<Value>, String> {
 }
 
 fn local_stt_profiles(config: Option<&Value>) -> Vec<Value> {
-    // An older installed runtime can offer only the durations admitted by its registry.
     let registry = config.and_then(runtime_registry);
-    ["trelis-auto","trelis-5","trelis-10","trelis-20","apex-20"].iter().map(|id| {
-        let (model,seconds) = profile_parts(id).unwrap();
-        let automatic = *id == "trelis-auto";
-        let accelerated = config.map(|c| c["models"][model]["backend"] == "openvino"
-            && c["models"][model]["device"] == "GPU"
-            && c["models"][model]["export_path"].as_str().map(|p|Path::new(p).join("conversion-provenance.json").is_file()).unwrap_or(false)).unwrap_or(false);
-        let configured = config.map(|c| ["python_executable","worker_script","registry_path"].iter()
-            .all(|key| c[key].as_str().map(|p| Path::new(p).is_file()).unwrap_or(false))
-            && c["models"][model]["artifact_path"].as_str().map(|p| Path::new(p).exists()).unwrap_or(false)).unwrap_or(false);
-        let supported = registry_supports_profile(registry.as_ref(), id);
-        let available = configured && supported && (!automatic || accelerated);
-        let model_name = if model=="trelis" {"Trelis"} else {"Apex"};
-        let reason = if !configured {"Local runtime needs setup (STTApp/runtime.json)".to_owned()}
-            else if automatic && !supported {"Automatic live Trelis requires a local runtime with both 5-second and 10-second windows.".to_owned()}
-            else if !supported {format!("Local worker needs setup or an update for {model_name} {seconds}s. Update the local STT runtime.")}
-            else if model=="apex" {"Available as a separate fallback transcript".to_owned()}
-            else if automatic && accelerated {"Live Trelis uses two 5-second windows, then 10-second windows.".to_owned()}
-            else if automatic {"Automatic live Trelis requires a configured OpenVINO GPU runtime.".to_owned()}
-            else if accelerated {format!("Local GPU runtime configured; {seconds}-second audio windows plus processing time")}
-            else {"Local Trelis transcription runs after recording finishes on this runtime; Apex fallback is available".to_owned()};
-        json!({"id":id,"model":model,"chunk_seconds":seconds,"available":available,
-            "reason":reason,
-            "language_modes":["hinglish","english"],"live_qualified":false,
-            "backend":config.map(|c|c["models"][model]["backend"].clone()),
-            "live_replay_supported":model=="apex" || accelerated,"recommended_timing":if model=="apex" || accelerated {"during-recording"} else {"after-recording"}})
+    ["trelis-auto", "trelis-5", "trelis-10", "trelis-20", "nemotron-20", "indicconformer-20"].iter().map(|id| {
+        let (_, seconds) = profile_parts(id).unwrap();
+        profile_for(id).unwrap().description(config.unwrap_or(&Value::Null), id, seconds, registry_supports_profile(registry.as_ref(), id))
     }).collect()
 }
 
@@ -185,7 +176,7 @@ fn require_runtime_profile(config: &Value, profile: &str) -> Result<(), String> 
         return Ok(());
     }
     if registry_supports_profile(runtime_registry(config).as_ref(), profile) { return Ok(()); }
-    let model_name = if model=="trelis" {"Trelis"} else {"Apex"};
+    let model_name = model;
     Err(format!("The local worker needs setup or an update for {model_name} {seconds}s. Update the local STT runtime before starting this chunk size; saved recordings and existing jobs are preserved."))
 }
 
@@ -234,7 +225,6 @@ pub(crate) fn prepare_model_working_directory(config: &Value, model: &str) -> Re
     let runtime = &config["models"][model];
     let (key, leaf) = match runtime["backend"].as_str() {
         Some("openvino") => ("cache_dir", "openvino"),
-        Some("whisper_cpp") => ("work_dir", "apex"),
         _ => return Ok(()),
     };
     let path = runtime[key].as_str().ok_or("The local speech working folder is not configured")?;
@@ -331,8 +321,8 @@ pub(crate) fn shutdown_meeting_model_prewarm() {
     meeting_model_prewarm::shutdown();
 }
 
-fn worker_command(kind: WorkerKind, config: &Value, config_file: &Path) -> Result<Command, String> {
-    let python = config["python_executable"].as_str().ok_or("Missing local Python")?;
+fn worker_command(kind: WorkerKind, config: &Value, config_file: &Path, model: Option<&str>) -> Result<Command, String> {
+    let python = model.and_then(|name| config["models"][name].get("python_executable")).unwrap_or(&config["python_executable"]).as_str().ok_or("Missing local Python")?;
     let script = config["worker_script"].as_str().ok_or("Missing local worker")?;
     let mut command = Command::new(python);
     command.args(["-B", script, "--config"]).arg(config_file)
@@ -378,7 +368,13 @@ fn launch_process(kind: WorkerKind, id: &str, config_file: &Path, dir: &Path) ->
     let config = read(config_file)?;
     let model = if kind == WorkerKind::Transcription {
         let profile = request["profile"].as_str().ok_or("Missing transcription profile")?;
-        let (model, _) = profile_parts(profile)?;
+        let selected = profile_for(profile)?;
+        let language = request["language_mode"].as_str().ok_or("Missing transcription language")?;
+        selected.validate_language(language)?;
+        if !selected.language_available(&config, language) {
+            return Err(format!("Install the {} model for {language} in the local runtime", selected.model));
+        }
+        let model = selected.model;
         prepare_model_working_directory(&config, model)?;
         Some(model)
     } else { None };
@@ -392,7 +388,7 @@ fn launch_process(kind: WorkerKind, id: &str, config_file: &Path, dir: &Path) ->
     let mut child = match prewarmed {
         Some(child) => child,
         None => {
-            let mut command = worker_command(kind, &config, config_file)?;
+            let mut command = worker_command(kind, &config, config_file, model)?;
             command.arg("--request").arg(request_file)
                 .stdout(Stdio::from(log.try_clone().map_err(|e| e.to_string())?)).stderr(Stdio::from(log));
             WorkerProcess::spawn(&mut command).map_err(|e| format!("Local worker could not start safely: {e}"))?
@@ -555,29 +551,34 @@ pub async fn start_local_transcription(session_dir: String, profile: String, lan
 
 fn start_local_transcription_inner(session_dir: String, profile: String, language_mode: String, project_id: Option<String>, workflow_role: Option<String>, final_profile: Option<String>) -> Result<Value, String> {
     let _start_guard = JOB_START_LOCK.lock().map_err(|e| e.to_string())?;
-    profile_parts(&profile)?;
+    let selected = profile_for(&profile)?;
+    selected.validate_language(&language_mode)?;
     validate_workflow_role(workflow_role.as_deref(), &profile)?;
     validate_final_profile(final_profile.as_deref())?;
-    if !["hinglish","english"].contains(&language_mode.as_str()) { return Err("Choose a declared Hinglish or English decoder profile".into()); }
+    if let Some(final_id) = final_profile.as_deref() { profile_for(final_id)?.validate_language(&language_mode)?; }
     if let Some(id) = &project_id { valid_id(id)?; }
     let (session,capture) = capture_session(&session_dir)?;
     // A duplicate stop/start event or reloaded UI must attach to the original
     // pass, not create another model output or overwrite its corrections.
     if let Some(role) = workflow_role.as_deref() {
-        if let Some(existing) = find_workflow_job(&session.to_string_lossy(), role)? {
+        if let Some(existing) = find_workflow_job(&session.to_string_lossy(), role, &profile, &language_mode)? {
             return get_local_transcription_status(existing);
         }
         if role == "final" && !capture_ready_for_final(&session)? {
             return Err("Finalize or recover the saved recording before starting its final transcript".into());
         }
-        if role == "live-final" {
-            let config = read(&config_path()?)?;
-            validate_trelis_timing(&config, &session)?;
-        }
     }
     // Check only new jobs against today's worker declaration. Existing jobs
     // resume with their original runtime snapshot rather than this registry.
-    require_runtime_profile(&read(&config_path()?)?, &profile)?;
+    let config = read(&config_path()?)?;
+    require_runtime_profile(&config, &profile)?;
+    if !selected.language_available(&config, &language_mode) {
+        return Err(format!("Install the {} model for {language_mode} in the local runtime", selected.model));
+    }
+    if selected.model == "trelis" { validate_trelis_timing(&config, &session)?; }
+    if selected.model == "indicconformer" && !capture_ready_for_final(&session)? {
+        return Err("Finalize or recover the saved recording before starting IndicConformer".into());
+    }
     let job_id = uuid::Uuid::new_v4().to_string();
     let dir = job_dir(&job_id)?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -615,7 +616,7 @@ fn trelis_live_gpu(config: &Value) -> bool {
 
 fn validate_trelis_timing(config: &Value, session: &Path) -> Result<(),String> {
     if trelis_live_gpu(config) || capture_ready_for_final(session)? { return Ok(()); }
-    Err("This Trelis runtime transcribes after recording. Finish or recover the saved recording first; Apex fallback is available while recording.".into())
+    Err("This Trelis runtime transcribes after recording. Finish or recover the saved recording first.".into())
 }
 
 fn validate_workflow_role(role: Option<&str>, profile: &str) -> Result<(), String> {
@@ -624,23 +625,18 @@ fn validate_workflow_role(role: Option<&str>, profile: &str) -> Result<(), Strin
         return Err("Choose a fixed Trelis window length for a separate transcript version.".into());
     }
     match role {
-        None => Ok(()),
-        Some("live-draft") if profile == "apex-20" => Ok(()),
-        Some("final") | Some("live-final") if model == "trelis" => Ok(()),
-        Some("fallback") if profile == "apex-20" => Ok(()),
-        _ => Err("Use Trelis 5s, 10s or 20s for the transcript or Apex 20s for its fallback".into()),
+        None | Some("final") => Ok(()),
+        Some("live-final") if model == "trelis" || model == "nemotron" => Ok(()),
+        _ => Err(format!("The requested timing is unavailable for {profile}")),
     }
 }
 
 fn validate_final_profile(profile: Option<&str>) -> Result<(), String> {
-    match profile {
-        None => Ok(()),
-        Some(profile) if profile_parts(profile).map(|(model, _)| model == "trelis").unwrap_or(false) => Ok(()),
-        _ => Err("Choose Trelis 5s, 10s or 20s for the final transcript".into()),
-    }
+    if let Some(profile) = profile { profile_parts(profile)?; }
+    Ok(())
 }
 
-fn find_workflow_job(session: &str, role: &str) -> Result<Option<String>, String> {
+fn find_workflow_job(session: &str, role: &str, profile: &str, language: &str) -> Result<Option<String>, String> {
     let root = data_root()?.join("jobs");
     if !root.is_dir() { return Ok(None); }
     let mut matches = Vec::new();
@@ -651,7 +647,7 @@ fn find_workflow_job(session: &str, role: &str) -> Result<Option<String>, String
             Ok(request) => request,
             Err(error) => { log::warn!("Ignoring unreadable old job request at {}: {error}", path.display()); continue; }
         };
-        if request["workflow_role"] == role && request["session_dir"].as_str().map(|p| path_key(p) == path_key(session)).unwrap_or(false) {
+        if request["workflow_role"] == role && request["profile"] == profile && request["language_mode"] == language && request["session_dir"].as_str().map(|p| path_key(p) == path_key(session)).unwrap_or(false) {
             if let Some(id) = path.file_name().and_then(|v| v.to_str()) {
                 valid_id(id)?;
                 matches.push((request["created_at"].as_str().unwrap_or("").to_owned(), id.to_owned()));
@@ -733,7 +729,7 @@ fn project_supervised_interruption(status: &mut Value, dir: &Path, exited: bool)
     if !exited || status["worker_exit_interrupted"] != true { return; }
     let interruption = read(&dir.join("worker-interruption.json")).unwrap_or(Value::Null);
     if interruption["reason"] == "timed_out" {
-        status["error"] = "The local speech model did not respond for five minutes and its worker was stopped. Saved audio and completed transcript chunks are preserved; retry the transcript or choose Apex fallback.".into();
+            status["error"] = "The local speech model did not respond for five minutes and its worker was stopped. Your completed transcript chunks are saved. Retry transcription from the saved audio.".into();
         status["worker_timed_out"] = true.into();
     } else if dir.join("stop.request").is_file() {
         status["state"] = "stopped".into();
@@ -795,6 +791,7 @@ async fn has_bindings_pool(pool: &sqlx::SqlitePool) -> Result<bool,String> {
 }
 
 fn stop_meeting_workers(lease: MeetingDeletionLease, ids: HashSet<String>) -> Result<MeetingDeletionLease,String> {
+    language_detection::cancel_for_removal(&lease.sessions)?;
     stop_meeting_workers_at(&data_root()?, lease, ids)
 }
 
@@ -894,6 +891,9 @@ pub async fn resume_local_transcription(job_id: String) -> Result<Value, String>
 }
 
 fn resume_local_transcription_inner(job_id: String) -> Result<Value, String> {
+    let request = read(&job_dir(&job_id)?.join("request.json"))?;
+    let profile = profile_for(request["profile"].as_str().ok_or("Missing job profile")?)?;
+    profile.validate_language(request["language_mode"].as_str().ok_or("Missing job language")?)?;
     let status = get_local_transcription_status(job_id.clone())?;
     require_readable_transcription_checkpoint(&status)?;
     if !["failed","stopped"].contains(&status["state"].as_str().unwrap_or("")) { return Err("Only failed or stopped jobs can resume".into()); }
@@ -1612,14 +1612,14 @@ mod tests {
         assert_eq!(fs::read_dir(&job).unwrap().count(), 1);
     }
     #[test] fn automatic_roles_do_not_admit_swapped_models() {
-        assert!(validate_workflow_role(Some("live-draft"), "apex-20").is_ok());
-        assert!(validate_workflow_role(Some("fallback"), "apex-20").is_ok());
+        assert!(validate_workflow_role(Some("live-draft"), "apex-20").is_err());
+        assert!(validate_workflow_role(Some("fallback"), "apex-20").is_err());
         assert!(validate_workflow_role(Some("live-final"), "apex-20").is_err());
         assert!(validate_workflow_role(Some("final"), "apex-20").is_err());
-        assert!(validate_workflow_role(None, "apex-20").is_ok());
-        assert!(validate_workflow_role(Some("live-final"), "trelis-auto").is_ok());
-        assert!(validate_workflow_role(Some("final"), "trelis-auto").is_err());
-        assert!(validate_workflow_role(None, "trelis-auto").is_err());
+        assert!(validate_workflow_role(None, "apex-20").is_err());
+        assert!(validate_workflow_role(Some("live-final"), "nemotron-20").is_ok());
+        assert!(validate_workflow_role(Some("final"), "indicconformer-20").is_ok());
+        assert!(validate_workflow_role(Some("live-final"), "indicconformer-20").is_err());
         for profile in ["trelis-5", "trelis-10", "trelis-20"] {
             assert!(validate_workflow_role(Some("final"), profile).is_ok());
             assert!(validate_workflow_role(Some("live-final"), profile).is_ok());
@@ -1633,6 +1633,9 @@ mod tests {
                 assert!(validate_workflow_role(role, profile).is_err());
             }
         }
+        assert!(validate_workflow_role(Some("live-final"), "trelis-auto").is_ok());
+        assert!(validate_workflow_role(Some("final"), "trelis-auto").is_err());
+        assert!(validate_workflow_role(None, "trelis-auto").is_err());
     }
     #[test] fn final_requires_committed_completion_or_matching_recovery() {
         use sha2::{Digest, Sha256};
@@ -1661,8 +1664,10 @@ mod tests {
         }
         // Stored pre-choice transcripts keep the original profile identity.
         assert_eq!(profile_parts("trelis-20").unwrap(),("trelis",20));
+        assert!(profile_parts("apex-20").is_err());
+        assert_eq!(profile_parts("nemotron-20").unwrap(), ("nemotron", 20));
+        assert_eq!(profile_parts("indicconformer-20").unwrap(), ("indicconformer", 20));
         assert_eq!(profile_parts("trelis-auto").unwrap(),("trelis",10));
-        assert_eq!(profile_parts("apex-20").unwrap(),("apex",20));
     }
     #[test] fn final_profile_metadata_admits_only_declared_trelis_profiles() {
         assert!(validate_final_profile(None).is_ok());
@@ -1693,7 +1698,7 @@ mod tests {
     }
     #[test] fn profile_list_shares_runtime_availability_and_reports_each_duration() {
         let missing = local_stt_profiles(None);
-        assert_eq!(missing.len(), 5);
+        assert_eq!(missing.len(), 6);
         assert!(missing.iter().all(|profile| profile["available"] == false));
         let root = tempfile::tempdir().unwrap();
         let mut config = synthetic_asr_runtime(root.path(), "warm");
@@ -1705,13 +1710,13 @@ mod tests {
             "apex":{"backend":"whisper.cpp", "artifact_path":apex}});
         let profiles = local_stt_profiles(Some(&config));
         assert_eq!(profiles.iter().map(|profile| profile["id"].as_str().unwrap()).collect::<Vec<_>>(),
-            ["trelis-auto", "trelis-5", "trelis-10", "trelis-20", "apex-20"]);
-        for profile in &profiles {
+            ["trelis-auto", "trelis-5", "trelis-10", "trelis-20", "nemotron-20", "indicconformer-20"]);
+        for profile in profiles.iter().filter(|profile| profile["model"] == "trelis") {
             let (model, seconds) = profile_parts(profile["id"].as_str().unwrap()).unwrap();
             assert_eq!(profile["model"], model);
             assert_eq!(profile["chunk_seconds"], seconds);
             assert_eq!(profile["available"], true);
-            assert_eq!(profile["language_modes"], json!(["hinglish", "english"]));
+            assert_eq!(profile["language_modes"], json!(["english", "hindi", "hinglish"]));
             assert_eq!(profile["live_replay_supported"], true);
             assert_eq!(profile["live_qualified"], false);
             assert_eq!(profile["recommended_timing"], "during-recording");
@@ -1729,7 +1734,7 @@ mod tests {
         fs::remove_dir(&artifact).unwrap();
         let absent_trelis = local_stt_profiles(Some(&config));
         assert!(absent_trelis.iter().filter(|profile| profile["model"] == "trelis").all(|profile| profile["available"] == false));
-        assert_eq!(absent_trelis.iter().find(|profile| profile["model"] == "apex").unwrap()["available"], true);
+        assert!(absent_trelis.iter().all(|profile| profile["available"] == false));
         fs::remove_file(config["registry_path"].as_str().unwrap()).unwrap();
         assert!(local_stt_profiles(Some(&config)).iter().all(|profile| profile["available"] == false));
     }
@@ -1745,9 +1750,9 @@ mod tests {
         let legacy = json!({"application_profiles":{"apex":[15,20,30],"trelis":[15,20]}});
         fs::write(registry, serde_json::to_vec(&legacy).unwrap()).unwrap();
         let legacy_choices = local_stt_profiles(Some(&config));
-        assert_eq!(legacy_choices.len(), 5);
+        assert_eq!(legacy_choices.len(), 6);
         assert!(legacy_choices.iter().all(|profile| !profile["id"].as_str().unwrap().ends_with("-15")));
-        for profile in ["apex-20", "trelis-20"] {
+        for profile in ["trelis-20"] {
             assert!(require_runtime_profile(&config, profile).is_ok());
             assert_eq!(legacy_choices.iter().find(|choice| choice["id"] == profile).unwrap()["available"], true);
         }
@@ -1760,14 +1765,14 @@ mod tests {
         assert!(!registry_supports_profile(Some(&legacy), "trelis-15"));
         assert!(require_runtime_profile(&config, "trelis-15").is_err());
         assert!(require_runtime_profile(&config, "trelis-auto").is_err());
-        for length in [5, 10] {
-            let partial = json!({"application_profiles":{"trelis":[length]}});
+        for seconds in [5, 10] {
+            let partial = json!({"application_profiles":{"trelis":[seconds]}});
             assert!(!registry_supports_profile(Some(&partial), "trelis-auto"));
         }
         let modern = json!({"application_profiles":{"apex":[20],"trelis":[5,10,20]}});
         fs::write(registry, serde_json::to_vec(&modern).unwrap()).unwrap();
-        assert!(local_stt_profiles(Some(&config)).iter().all(|profile| profile["available"] == true));
-        for profile in ["apex-20", "trelis-auto", "trelis-5", "trelis-10", "trelis-20"] {
+        assert!(local_stt_profiles(Some(&config)).iter().filter(|profile|profile["model"]=="trelis").all(|profile| profile["available"] == true));
+        for profile in ["trelis-auto", "trelis-5", "trelis-10", "trelis-20"] {
             assert!(require_runtime_profile(&config, profile).is_ok());
         }
         let malformed = json!({"application_profiles":{"apex":[20],"trelis":["5",10.0,-20]}});

@@ -98,7 +98,7 @@ async function main() {
     });
     assert.equal(native.version, expectedVersion, 'Installed version does not match the tested build.');
     assert.equal(path.resolve(native.data_root).toLowerCase(), path.resolve(expectedRoot).toLowerCase(), 'Installed data root changed.');
-    assert.deepEqual(native.profiles.map(profile => profile.id).sort(), ['apex-20', 'trelis-10', 'trelis-20', 'trelis-5']);
+    assert.deepEqual(native.profiles.map(profile => profile.id).sort(), ['indicconformer-20', 'nemotron-20', 'trelis-10', 'trelis-20', 'trelis-5', 'trelis-auto']);
     assert(native.profiles.every(profile => profile.available), 'A configured model is unavailable.');
     assert.equal(native.speaker.available, true, 'Speaker setup is unavailable.');
     assert.equal(native.detector.supported, true, 'Meeting detector is unsupported.');

@@ -33,11 +33,11 @@ export function TranscriptProcessingChecks({ metadata, startSeconds, endSeconds 
     </div>}
     {isContext || isShorter ? <div className="mt-2 space-y-2">
       {!isContext && <p>A shorter-window retry was selected for this transcript. Review it against the recording.</p>}
-      {metadata.original_recognition_text != null ? <details><summary className="cursor-pointer">{originalLabel}</summary><p className="mt-2 whitespace-pre-wrap leading-6">{metadata.original_recognition_text}</p></details>
+      {metadata.original_recognition_text != null ? <details><summary className="cursor-pointer">{originalLabel}</summary><p dir="auto" className="mt-2 whitespace-pre-wrap leading-6">{metadata.original_recognition_text}</p></details>
         : <p>The recognition before retry is not available in this workspace.</p>}
     </div> : !recovery && metadata.alternative?.text ? <div className="mt-2 space-y-2">
       <p>A shorter-window retry is available for comparison. It has not replaced the original recognition.</p>
-      <p className="whitespace-pre-wrap leading-6">{metadata.alternative.text}</p>
+      <p dir="auto" className="whitespace-pre-wrap leading-6">{metadata.alternative.text}</p>
     </div> : null}
   </details>;
 }

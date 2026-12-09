@@ -24,6 +24,7 @@ import time
 import wave
 import zlib
 
+from . import sherpa
 from .assets import local_path, verify_conversion_provenance, verify_model_assets, verify_openvino_assets
 from . import direct_openvino, direct_openvino_assets
 
@@ -34,6 +35,7 @@ _BACKENDS = {
     "transformers": ("torch", "transformers", "numpy"),
     "openvino": ("torch", "transformers", "numpy", "openvino", "optimum.intel.openvino"),
     "whisper_cpp": (),
+    "sherpa_onnx": ("sherpa_onnx", "numpy"),
 }
 _OFFLINE = {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
             "HF_DATASETS_OFFLINE": "1", "HF_HUB_DISABLE_TELEMETRY": "1",
@@ -597,7 +599,13 @@ def _run_stock(spec, audio_path, backend, config, result, warmup_only, checkpoin
         result["provenance"].update(implementation="optimum_openvino", direct_openvino_fallback=fallback)
     checkpoint()
     verify_started = time.perf_counter()
-    verification = verify_model_assets(spec, backend)
+    if backend == "sherpa_onnx":
+        try:
+            verification = sherpa.verify_assets(spec["id"], config)
+        except (KeyError, OSError, TypeError, ValueError) as exc:
+            raise RuntimeFailure("model_assets_invalid", str(exc), "unavailable") from exc
+    else:
+        verification = verify_model_assets(spec, backend)
     result["timing"]["verification_seconds"] = time.perf_counter() - verify_started
     result["provenance"]["asset_verification"] = verification
     if not verification["ok"]:
@@ -626,6 +634,8 @@ def _run_stock(spec, audio_path, backend, config, result, warmup_only, checkpoin
         checkpoint()
         if backend == "openvino":
             _openvino_whisper(spec, audio, raw, config, result, checkpoint)
+        elif backend == "sherpa_onnx":
+            sherpa.recognize(spec, raw, config, result, _CACHE, _load_dependency)
         else:
             {"transformers": _hf_whisper, "whisper_cpp": _whisper_cpp}[backend](spec, audio, raw, config, result)
         checkpoint()
@@ -663,8 +673,8 @@ def _run(model_spec, audio_path, runtime_config, *, warmup_only=False, should_co
         checkpoint()
         if backend not in _BACKENDS:
             raise RuntimeFailure("backend_unknown", f"Unknown ASR backend: {backend}", "unavailable")
-        if warmup_only and backend != "openvino":
-            raise RuntimeFailure("warmup_unsupported", "Load/compile warmup is implemented only for OpenVINO.", "unavailable")
+        if warmup_only and backend not in ("openvino", "sherpa_onnx"):
+            raise RuntimeFailure("warmup_unsupported", f"Load-only warmup is unavailable for {backend}.", "unavailable")
         if "artifact_path" in config:
             spec["artifact_path"] = config["artifact_path"]
         if backend == "whisper_cpp" and "model_path" in config:

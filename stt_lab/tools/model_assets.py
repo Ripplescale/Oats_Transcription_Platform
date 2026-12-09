@@ -38,6 +38,8 @@ def load_spec(model_id: str) -> dict:
     registry = json.loads(REGISTRY.read_text(encoding="utf-8"))
     for spec in registry["models"]:
         if spec["id"] == model_id:
+            if model_id in ("nemotron", "indicconformer"):
+                raise ValueError("Use the multilingual Sherpa asset setup for this model")
             if spec["license"] not in registry["policy"]["stt_licenses"]:
                 raise ValueError("Model license is not admitted")
             if not re.fullmatch(r"[0-9a-f]{40}", spec["source_revision"]):
@@ -114,7 +116,7 @@ def download_file(opener, url: str, partial: Path, entry: dict, attempts: int = 
             time.sleep(min(attempt + 1, 5))
 
 
-def fetch(model_id: str, direct=False, include_smoke=False) -> dict:
+def fetch(model_id: str, direct=False) -> dict:
     spec = load_spec(model_id)
     revision = spec["source_revision"]
     root = runtime_root() / "models" / spec["id"] / revision
@@ -131,8 +133,6 @@ def fetch(model_id: str, direct=False, include_smoke=False) -> dict:
     for entry in metadata["siblings"]:
         name = entry["rfilename"]
         chosen = name in SUPPORT_FILES or re.fullmatch(r"model(?:-\d+-of-\d+)?\.safetensors", name)
-        if include_smoke and name == "audios/f5e0178c-354c-40c9-b3a7-687c86240a77_1_1152496_1175488.wav":
-            chosen = True
         if not chosen:
             continue
         target = (root / name).resolve()
@@ -196,10 +196,9 @@ def main() -> int:
     parser.add_argument("command", choices=["fetch", "verify"])
     parser.add_argument("model_id")
     parser.add_argument("--direct", action="store_true", help="Use direct HTTPS for this setup command only")
-    parser.add_argument("--include-smoke", action="store_true", help="Download one publisher example for smoke testing; not human reference")
     args = parser.parse_args()
     try:
-        result = fetch(args.model_id, args.direct, args.include_smoke) if args.command == "fetch" else verify(args.model_id)
+        result = fetch(args.model_id, args.direct) if args.command == "fetch" else verify(args.model_id)
         print(json.dumps(result, indent=2))
         return 0
     except (ValueError, OSError, KeyError) as exc:

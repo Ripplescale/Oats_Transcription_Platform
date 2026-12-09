@@ -10,10 +10,11 @@ import { Button } from '@/components/ui/button';
 import { ArrowUpRight, ChevronDown, Download, FileText, Headphones, Pencil, Info } from 'lucide-react';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { useLocalWorkflow } from '@/contexts/LocalWorkflowContext';
-import { isTerminalJob, isTrelisProfile, profileLabel, type WorkflowRole } from '@/lib/local-transcription-workflow';
+import { CAPTURE_RECOVERY_INSTRUCTIONS, isTerminalJob, profileLabel, type WorkflowRole } from '@/lib/local-transcription-workflow';
 import { useRouter } from 'next/navigation';
 import { TranscriptProcessingChecks } from '@/components/TranscriptProcessingChecks';
 import { WindowSpeakers } from '@/components/WindowSpeakers';
+import { RecordingLanguageStatus } from '@/components/RecordingLanguageStatus';
 import { useDisplayMode, useDisplayModeScroll } from '@/contexts/DisplayModeContext';
 import { registerUpdateSaveGuard } from '@/lib/update-safety';
 
@@ -49,15 +50,16 @@ export function TranscriptWorkspacePanel({ meeting, review, hasMore, isLoadingMo
   const activeLayer = layers.find(layer => layer.meeting_id === meeting.id);
   const activeRole = activeLayer?.workflow_role ?? (run && 'role' in run ? run.role : null) ?? (activeLayer?.primary && layers.some(layer => layer.workflow_role === 'live-draft') ? 'final' : null);
   const needsAttention = !!(run?.error || run?.job?.error) || ['failed', 'stopped'].includes(activeLayer?.state ?? '');
-  const pendingFinal = activeRole === 'final' && !meeting.transcripts.length && (run?.job?.state ?? activeLayer?.state) !== 'complete' && !needsAttention;
+  const waitingForLanguage = run?.languageDetection?.state === 'detecting' || run?.languageDetection?.state === 'unresolved';
+  const pendingFinal = activeRole === 'final' && !waitingForLanguage && !meeting.transcripts.length && (run?.job?.state ?? activeLayer?.state) !== 'complete' && !needsAttention;
   const processing = run?.job && !isTerminalJob(run.job.state);
   const liveState = run?.job?.state ?? activeLayer?.state;
-  const waitingForRecordedTranscript = !!run?.recording && run.preferences.timing === 'after-recording';
+  const waitingForRecordedTranscript = !!run?.recording && !waitingForLanguage && run.preferences.timing === 'after-recording';
   const liveTitle = liveState === 'complete' ? 'Final transcript' : waitingForRecordedTranscript ? 'Queued transcript' : !run?.recording && !isTerminalJob(liveState ?? 'queued') && !!run?.captureEnded ? 'Finishing transcript' : 'Live transcript';
   const internalAudio = useRef<HTMLAudioElement>(null);
   const audio = playback?.audio ?? internalAudio;
   const playablePath = playback ? playback.path : audioPath;
-  const profileId = review.workspace.profile || activeLayer?.profile;
+  const profileId = review.workspace.profile || activeLayer?.profile || run?.job?.profile;
   const transcriptProfile = profileLabel(profileId);
   const layerRefresh = state.runs.map(item => `${item.transcriptMeetingId}:${item.job?.job_id}:${item.job?.state}`).join('|');
   useEffect(() => {
@@ -84,7 +86,9 @@ export function TranscriptWorkspacePanel({ meeting, review, hasMore, isLoadingMo
     }
     if (layer.workflow_role === 'live-draft') return 'Live draft';
     if (layer.workflow_role === 'final' || (layer.primary && layers.some(item => item.workflow_role === 'live-draft'))) return 'Final transcript';
-    return layer.profile === 'apex-20' ? 'Apex version' : isTrelisProfile(layer.profile) ? `${profileLabel(layer.profile)} version` : 'Original transcript';
+    if (layer.profile === 'apex-20') return 'Apex version';
+    const profile = profileLabel(layer.profile);
+    return profile ? `${profile} version` : 'Original transcript';
   };
   useEffect(() => { onDraftChange?.(editing !== null); }, [editing, onDraftChange]);
   useEffect(() => {
@@ -159,7 +163,7 @@ export function TranscriptWorkspacePanel({ meeting, review, hasMore, isLoadingMo
   useEffect(() => { if (displacedDraft) retainedDraft.current?.scrollIntoView({ block: 'nearest' }); }, [displacedDraft]);
   return <section className="flex h-full min-h-0 min-w-0 flex-col bg-[var(--xx-paper)] text-[var(--xx-ink)]" aria-label="Transcript review">
     <header className={`shrink-0 border-b border-[var(--xx-border)] px-5 ${compact ? 'pt-4 pb-3 space-y-2 max-h-[45%] overflow-y-auto' : 'pt-5 pb-4 space-y-3'}`}>
-      <div className="xx-eyebrow flex items-center gap-2"><FileText size={13} aria-hidden="true" />{activeRole === 'fallback' ? 'Apex fallback' : activeRole === 'live-final' ? liveTitle : activeRole === 'live-draft' ? 'Live draft' : activeRole === 'final' ? 'Final transcript' : 'Transcript'}</div>
+      <div className="xx-eyebrow flex items-center gap-2"><FileText size={13} aria-hidden="true" />{waitingForLanguage ? 'Transcript' : activeRole === 'fallback' ? 'Apex fallback' : activeRole === 'live-final' ? liveTitle : activeRole === 'live-draft' ? 'Live draft' : activeRole === 'final' ? 'Final transcript' : 'Transcript'}</div>
       {!compact && <h1 className="xx-heading text-[24px] leading-tight break-words">{displayTitle}</h1>}
       <div className="flex flex-wrap items-center justify-between gap-2">
         {isDev && <p className="text-[11px] text-[var(--xx-muted)]">{transcriptProfile ? <span className="font-medium text-[var(--xx-accent)]">Transcript: {transcriptProfile}</span> : 'Original script'}<span className="mx-2">·</span>{totalCount ?? meeting.transcripts.length} segments</p>}
@@ -194,23 +198,26 @@ export function TranscriptWorkspacePanel({ meeting, review, hasMore, isLoadingMo
         {layers.map(layer => <button type="button" key={layer.meeting_id} aria-current={layer.meeting_id === meeting.id ? 'page' : undefined} className={`shrink-0 rounded-md px-3 py-1.5 text-xs transition-colors ${layer.meeting_id === meeting.id ? 'bg-[var(--xx-canvas)] font-medium text-[var(--xx-accent)]' : 'text-[var(--xx-muted)] hover:bg-[var(--xx-canvas)]'}`} onClick={() => openLayer(layer.meeting_id)}>{layerName(layer)}{['queued', 'not_started'].includes(layer.state) ? ' · pending' : !isTerminalJob(layer.state) ? ' · processing' : layer.state === 'failed' || layer.state === 'stopped' ? ' · needs attention' : ''}</button>)}
       </nav>}
       {isDev && activeRole === 'live-draft' && <p className="text-[11px] leading-4 text-[var(--xx-muted)]">Apex live draft, kept separately from the Trelis final transcript and its corrections.</p>}
+      {run?.languageDetection && <div className="text-xs text-[var(--xx-muted)]"><RecordingLanguageStatus key={run.capture.session_id} run={run} /></div>}
       {waitingForRecordedTranscript && <p role="status" className="px-4 py-2 text-xs text-[var(--xx-muted)]">Transcription starts after you finish recording on this computer.</p>}
       {isDev && activeRole === 'fallback' && <p className="text-[11px] leading-4 text-[var(--xx-muted)]">Apex fallback. This version keeps its own notes and corrections; the Trelis transcript is still available.</p>}
-      {isDev && activeRole === 'live-final' && <p className="text-[11px] leading-4 text-[var(--xx-muted)]">Trelis keeps the original Hindi + English script. Raw recognition and your corrections are saved separately.</p>}
+      {isDev && activeRole === 'live-final' && <p className="text-[11px] leading-4 text-[var(--xx-muted)]">Raw recognition and your corrections are saved separately.</p>}
       {layerError && <p className="text-xs text-amber-800" title={layerError}>Other transcript versions could not be loaded. Your current transcript is still available.</p>}
       {processing && <p role="status" className="text-[11px] text-[var(--xx-accent)]">{activeRole === 'live-final' && !run.recording ? 'Finishing transcript' : 'Transcribing'}{isDev && <> · {Math.round(run.job?.processed_audio_seconds ?? 0)}s processed · {Math.round(run.job?.backlog_seconds ?? 0)}s waiting</>}{run.recording ? ' · recording continues' : ''}</p>}
-      {run && !run.job && !run.error && <p role="status" className="text-[11px] text-[var(--xx-accent)]">{run.pausedByUser ? 'Transcription paused. Your saved audio is retained.' : run.recording && run.preferences.timing === 'after-recording' ? 'Listening. Transcription starts when you stop.' : isDev ? 'Audio saved. Waiting for the local worker.' : 'Audio saved. Preparing your transcript.'}</p>}
-      {(run?.error || run?.job?.error) && <p role="alert" className="text-xs text-amber-800">Audio is saved. Transcription needs attention — open Tools → Transcription &amp; versions.</p>}
+      {run && !run.job && !run.error && !waitingForLanguage && <p role="status" className="text-[11px] text-[var(--xx-accent)]">{run.pausedByUser ? 'Transcription paused. Your saved audio is retained.' : run.recording && run.preferences.timing === 'after-recording' ? 'Listening. Transcription starts when you stop.' : isDev ? 'Audio saved. Waiting for the local worker.' : 'Audio saved. Preparing your transcript.'}</p>}
+      {(run?.error || run?.job?.error) && <p role="alert" className="text-xs text-amber-800">{run.needsRecovery && run.languageDetection
+        ? CAPTURE_RECOVERY_INSTRUCTIONS
+        : <>Audio is saved. Transcription needs attention — open Tools → Transcription &amp; versions.</>}</p>}
     </header>
     <div ref={scroll} className="xx-transcript-thread min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable]">
       {displacedDraft && editing && <div ref={retainedDraft} role="region" aria-label="Earlier correction draft" data-separate-save="Apply the correction first, then save your changes." className="mb-4 min-w-0 space-y-2 rounded-xl border border-[var(--xx-border)] bg-[var(--xx-canvas)] p-4 text-xs leading-6">
         <p className="font-medium">Your correction draft is still here</p>
         <p>Recognition changed while you were editing. Apply this draft to keep it as a reference for the earlier source; it will not change the selected transcript.</p>
-        <textarea aria-label="Correct earlier transcript text" className="w-full min-w-0 min-h-32 rounded-xl border border-[var(--xx-border)] bg-white/50 p-3 text-[15px] leading-7 focus:outline-[var(--xx-accent)]" value={draft} onChange={event => setDraft(event.target.value)} />
-        <details><summary className="cursor-pointer">Source text for this draft</summary><p className="mt-1 whitespace-pre-wrap">{editing.text}</p></details>
+        <textarea dir="auto" aria-label="Correct earlier transcript text" className="w-full min-w-0 min-h-32 rounded-xl border border-[var(--xx-border)] bg-white/50 p-3 text-[15px] leading-7 focus:outline-[var(--xx-accent)]" value={draft} onChange={event => setDraft(event.target.value)} />
+        <details><summary className="cursor-pointer">Source text for this draft</summary><p dir="auto" className="mt-1 whitespace-pre-wrap">{editing.text}</p></details>
         <div className="flex gap-2"><button className="xx-button-primary text-xs" disabled={review.saving} onClick={() => { review.updateCorrection(editing, draft); setEditing(null); }}>Apply correction</button><button className="xx-button-secondary text-xs" onClick={() => setEditing(null)}>Cancel</button></div>
       </div>}
-      {!meeting.transcripts.length && <div className="py-12 text-center"><Headphones className="mx-auto mb-3 text-[var(--xx-accent)]" size={26} /><p className="text-sm text-[var(--xx-muted)]">{pendingFinal ? 'The final transcript is on its way.' : 'Your words will appear here.'}</p><p className="mt-2 text-xs leading-5 text-[var(--xx-muted)]">{!isDev ? 'Your saved audio is kept while the transcript is prepared.' : pendingFinal ? 'Trelis processes the saved audio after the call. You can read the Apex live draft while you wait.' : activeRole === 'fallback' ? 'Apex replays the saved recording into this separate version.' : 'Audio is transcribed in the selected chunks plus processing time. Your original recording is retained.'}</p></div>}
+      {!meeting.transcripts.length && <div className="py-12 text-center"><Headphones className="mx-auto mb-3 text-[var(--xx-accent)]" size={26} /><p className="text-sm text-[var(--xx-muted)]">{pendingFinal ? 'The final transcript is on its way.' : 'Your words will appear here.'}</p><p className="mt-2 text-xs leading-5 text-[var(--xx-muted)]">{!isDev ? 'Your saved audio is kept while the transcript is prepared.' : pendingFinal ? 'The selected model transcribes the saved audio after the call.' : activeRole === 'fallback' ? 'Apex generated this version from the saved recording.' : 'Audio is transcribed in the selected chunks plus processing time. Your original recording is retained.'}</p></div>}
       {!reviewReady && <p role="status" className="p-4 text-sm text-[var(--xx-muted)]">{review.error ? 'Transcript review could not be loaded.' : 'Loading transcript…'}</p>}
       {reviewReady && !!omitted.length && !visibleSegments.length && <p className="p-4 text-sm text-[var(--xx-muted)]">Quiet microphone audio omitted. Your original recording is saved.</p>}
       {visibleSegments.map(segment => {
@@ -239,16 +246,16 @@ export function TranscriptWorkspacePanel({ meeting, review, hasMore, isLoadingMo
             <button type="button" aria-label="Edit" title="Edit transcript text" className={`ml-auto inline-flex items-center gap-1 rounded px-2 py-1 text-[var(--xx-accent)] hover:bg-[var(--xx-canvas)] focus-visible:outline focus-visible:outline-2 disabled:opacity-40${isDev ? '' : ' xx-transcript-edit'}`} disabled={!review.loaded || review.saving || editing !== null} onClick={() => { setEditing({ ...segment }); setDraft(text); }}><Pencil size={11} aria-hidden="true" />{isDev && 'Edit'}</button>
           </div>
           {editing?.id === segment.id && editing.text === segment.text ? <div data-separate-save="Apply the correction first, then save your changes." className="space-y-2">
-            <textarea aria-label="Correct transcript text" className="w-full min-h-32 border border-[var(--xx-border)] bg-white/50 rounded-xl p-3 text-[15px] leading-7 focus:outline-[var(--xx-accent)]" value={draft} onChange={event => setDraft(event.target.value)} />
+            <textarea dir="auto" aria-label="Correct transcript text" className="w-full min-h-32 border border-[var(--xx-border)] bg-white/50 rounded-xl p-3 text-[15px] leading-7 focus:outline-[var(--xx-accent)]" value={draft} onChange={event => setDraft(event.target.value)} />
             <div className="flex gap-2"><button className="xx-button-primary text-xs" disabled={review.saving} onClick={() => { review.updateCorrection(segment, draft); setEditing(null); }}>Apply correction</button><button className="xx-button-secondary text-xs" onClick={() => setEditing(null)}>Cancel</button></div>
-          </div> : <p className="xx-transcript-message-text whitespace-pre-wrap text-[15px] leading-[1.85]">{text}</p>}
-          {isDev && text !== segment.text && <details className="text-xs text-gray-500"><summary className="cursor-pointer">Original recognition</summary><p className="whitespace-pre-wrap leading-6 mt-2">{segment.text}</p></details>}
+          </div> : <p dir="auto" className="xx-transcript-message-text whitespace-pre-wrap text-[15px] leading-[1.85]">{text}</p>}
+          {isDev && text !== segment.text && <details className="text-xs text-gray-500"><summary className="cursor-pointer">Original recognition</summary><p dir="auto" className="whitespace-pre-wrap leading-6 mt-2">{segment.text}</p></details>}
           {stale && <p className="text-xs text-amber-700">A saved correction belongs to an earlier recognition result and was not applied.</p>}
           {isDev && !!speakers?.speaker_candidates.length && <p className="text-[11px] text-[var(--xx-muted)]" title="Estimated speakers heard in this audio window. Individual words are not assigned to a person.">Heard in this window: {speakers.speaker_candidates.map(id => review.workspace.speaker_names?.[id] || id).join(', ')}{speakers.has_overlap ? ' · overlapping speech' : ''}</p>}
           {isDev && <TranscriptProcessingChecks metadata={metadata} startSeconds={segment.audio_start_time} endSeconds={segment.audio_end_time} />}
         </article>;
       })}
-      {isDev && !!omitted.length && <details className="m-4 text-xs text-[var(--xx-muted)]"><summary>{omitted.length} quiet microphone chunks omitted on this page</summary><p>Original recognition retained for inspection; excluded from transcript exports.</p>{omitted.map(segment => <p key={segment.id} className="mt-2 whitespace-pre-wrap">{recordingTime(segment.audio_start_time)} · {segment.text}</p>)}</details>}
+      {isDev && !!omitted.length && <details className="m-4 text-xs text-[var(--xx-muted)]"><summary>{omitted.length} quiet microphone chunks omitted on this page</summary><p>Original recognition retained for inspection; excluded from transcript exports.</p>{omitted.map(segment => <p dir="auto" key={segment.id} className="mt-2 whitespace-pre-wrap">{recordingTime(segment.audio_start_time)} · {segment.text}</p>)}</details>}
       {hasMore && <Button variant="outline" className="w-full" disabled={isLoadingMore} onClick={onLoadMore}>{isLoadingMore ? 'Loading…' : 'Load more transcript'}</Button>}
     </div>
     {!playback && <footer className="shrink-0 border-t border-[var(--xx-border)] px-4 py-3 space-y-2 bg-[var(--xx-paper)]">

@@ -109,9 +109,35 @@ class BundleTests(unittest.TestCase):
                 "assert api.direct_openvino.__file__.startswith(sys.argv[1]);"
             ), str(worker)], cwd=root, check=True)
 
+    def test_sherpa_payload_uses_the_shared_cpython_base(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            python = root / "Scripts/python.exe"
+            python.parent.mkdir()
+            python.touch()
+            site = root / "Lib/site-packages"
+            versions = {"sherpa-onnx": "1.13.5", "sherpa-onnx-core": "1.13.5",
+                        "numpy": "2.2.6", "scipy": "1.15.3"}
+            components = ["sherpa_onnx", "numpy", "numpy.libs", "scipy", "scipy.libs"]
+            components += [name.replace("-", "_") + "-" + version + ".dist-info"
+                           for name, version in versions.items()]
+            for component in components:
+                directory = site / component
+                directory.mkdir(parents=True)
+                (directory / "fixture").write_bytes(b"local package")
+            info = {"version": [3, 12], "platform": "win32", "bits": 64,
+                    "site": str(site), "packages": versions}
+            sources = builder.Sources()
+            with patch.object(builder.subprocess, "check_output", return_value=json.dumps(info)):
+                interpreter = builder.add_sherpa_runtime(sources, python)
+            self.assertEqual(interpreter, "@PACKAGE@/sherpa-venv/Scripts/python.exe")
+            self.assertEqual(json.loads(sources["setup/sherpa-packages.json"].data), versions)
+            self.assertEqual(set(sources) - {"setup/sherpa-packages.json"},
+                             {"sherpa-venv/Lib/site-packages/" + name + "/fixture" for name in components})
+
     def smoke_fixture(self, bundle, device="GPU"):
         (bundle / "cache").mkdir()
-        candidate = {"models": {"trelis": {"device": device, "backend": "openvino" if device == "GPU" else "transformers"}}}
+        candidate = {"models": {"trelis": {"device": device, "backend": "openvino" if device == "GPU" else "transformers"}, "nemotron":{}, "indicconformer":{}}}
         (bundle / "candidate-runtime.json").write_bytes(builder.encoded(candidate))
         return candidate
 
@@ -122,10 +148,9 @@ class BundleTests(unittest.TestCase):
             worker = bundle / "worker"
             runtime = worker / "sttbench/runtime"
             runtime.mkdir(parents=True)
-            registry = '{"models":[{"id":"apex"},{"id":"trelis"}]}'
+            registry = '{"models":[{"id":"nemotron"},{"id":"indicconformer"},{"id":"trelis"}]}'
             (worker / "models.json").write_text(registry, encoding="utf-8")
             candidate["registry_path"] = str(worker / "models.json")
-            candidate["models"]["apex"] = {}
             (bundle / "candidate-runtime.json").write_bytes(builder.encoded(candidate))
             stock = "def transcribe(spec, audio, options):\n    assert 'meeting_direct_openvino' not in options\n    return {'status': 'ok'}\n"
             (runtime / "api.py").write_text(stock, encoding="utf-8")
@@ -157,9 +182,9 @@ class BundleTests(unittest.TestCase):
                 result = configure.smoke(bundle, signed_worker)
             self.assertTrue(result["passed"])
             self.assertTrue(result["direct_cache_prepared"])
-            self.assertEqual(set(result["models"]), {"apex", "trelis", "trelis_meeting"})
+            self.assertEqual(set(result["models"]), {"nemotron", "indicconformer", "trelis", "trelis_meeting"})
             self.assertEqual(result["models"]["trelis_meeting"]["openvino_disk_cache_hits"], {"encoder": False, "decoder": False})
-            self.assertEqual(runner.call_count, 3)
+            self.assertEqual(runner.call_count, 4)
             self.assertEqual((runtime / "api.py").read_text(encoding="utf-8"), stock)
             self.assertEqual(list((bundle / "cache").iterdir()), [])
 
@@ -170,8 +195,8 @@ class BundleTests(unittest.TestCase):
             with patch.object(configure, "isolated", return_value='{"status":"ok","timing":{}}') as runner:
                 result = configure.smoke(bundle)
             self.assertTrue(result["passed"])
-            self.assertEqual(set(result["models"]), {"trelis", "apex"})
-            self.assertEqual(runner.call_count, 2)
+            self.assertEqual(set(result["models"]), {"trelis", "nemotron", "indicconformer"})
+            self.assertEqual(runner.call_count, 3)
             self.assertTrue(all(call.kwargs["timeout"] == 300 for call in runner.call_args_list))
             self.assertTrue(all("transcribe" in call.args[1][1] for call in runner.call_args_list))
             self.assertEqual(list((bundle / "cache").iterdir()), [])
@@ -185,7 +210,7 @@ class BundleTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "speech test failed"):
                     configure.smoke(bundle)
             self.assertFalse((bundle / "speech-check.json").exists())
-            self.assertEqual(configure.read(bundle / "speech-check-failure.json")["model"], "apex")
+            self.assertEqual(configure.read(bundle / "speech-check-failure.json")["model"], "nemotron")
             self.assertEqual(list((bundle / "cache").iterdir()), [])
 
     def test_failed_gpu_inference_identifies_trelis_and_invalidates_old_success(self):
@@ -211,7 +236,7 @@ class BundleTests(unittest.TestCase):
                 self.smoke_fixture(bundle)
                 worker = bundle / "setup-worker.zip"
                 worker.touch()
-                with patch.object(configure, "isolated", side_effect=['{"status":"ok"}', '{"status":"ok"}',
+                with patch.object(configure, "isolated", side_effect=['{"status":"ok"}'] * 3 + [
                                                                         json.dumps({"status": "ok", **direct})]):
                     with self.assertRaisesRegex(RuntimeError, "Trelis"):
                         configure.smoke(bundle, worker)
@@ -238,7 +263,7 @@ class BundleTests(unittest.TestCase):
             fallback = {"status": "ok", "implementation": "optimum_openvino", "stock_source_and_export_verified": True,
                         "execution_devices": {"encoder": ["GPU.0"], "decoder": ["GPU.0"]},
                         "direct_openvino_fallback": {"code": "load_failed"}}
-            with patch.object(configure, "isolated", side_effect=['{"status":"ok"}', '{"status":"ok"}', json.dumps(fallback)]):
+            with patch.object(configure, "isolated", side_effect=['{"status":"ok"}'] * 3 + [ json.dumps(fallback)]):
                 result = configure.smoke(bundle, worker)
             self.assertTrue(result["passed"])
             self.assertFalse(result["direct_cache_prepared"])
@@ -288,14 +313,13 @@ class BundleTests(unittest.TestCase):
     def test_work_directories_preserve_existing_files_and_reject_other_paths(self):
         with tempfile.TemporaryDirectory() as directory:
             bundle = Path(directory).resolve()
-            config = {"models": {"trelis": {"backend": "openvino", "cache_dir": str(bundle / "cache/openvino")},
-                                 "apex": {"work_dir": str(bundle / "cache/apex")}}}
+            config = {"models": {"trelis": {"backend": "openvino", "cache_dir": str(bundle / "cache/openvino")}}}
             configure.ensure_working_directories(config, bundle)
             sentinel = bundle / "cache/openvino/existing-cache"
             sentinel.write_bytes(b"preserved")
             configure.ensure_working_directories(config, bundle)
             self.assertEqual(sentinel.read_bytes(), b"preserved")
-            config["models"]["apex"]["work_dir"] = str(bundle / "recordings")
+            config["models"]["trelis"]["cache_dir"] = str(bundle / "recordings")
             with self.assertRaises(ValueError):
                 configure.ensure_working_directories(config, bundle)
             self.assertFalse((bundle / "recordings").exists())
@@ -307,17 +331,14 @@ class BundleTests(unittest.TestCase):
             gate = bundle / "gate.onnx"
             gate.write_bytes(b"synthetic gate")
             template = {"models": {
-                "trelis": {"backend": "openvino", "cache_dir": "@PACKAGE@/cache/openvino", "export_path": "@PACKAGE@/models/export"},
-                "apex": {"backend": "whisper_cpp", "work_dir": "@PACKAGE@/cache/apex"}},
+                "trelis": {"backend": "openvino", "cache_dir": "@PACKAGE@/cache/openvino", "export_path": "@PACKAGE@/models/export"}},
                 "speech_gate": {"model_path": "@PACKAGE@/gate.onnx", "model_sha256": builder.digest(gate)}}
             (bundle / "setup/runtime-template.json").write_bytes(builder.encoded(template))
             def check_before_model_validation(*args):
                 self.assertTrue((bundle / "cache/openvino").is_dir(), "Trelis cache missing on fresh setup")
-                self.assertTrue((bundle / "cache/apex").is_dir(), "Apex workspace missing on fresh setup")
                 return "verified"
             with patch.object(configure, "isolated", side_effect=check_before_model_validation):
                 configure.prepare(bundle, "GPU")
-            self.assertEqual(list((bundle / "cache/apex").iterdir()), [])
             self.assertEqual(list((bundle / "cache/openvino").iterdir()), [])
 
     def test_embedded_crt_manifest(self):
@@ -327,7 +348,7 @@ class BundleTests(unittest.TestCase):
             (inputs / "msvc").mkdir(parents=True)
             output.mkdir()
             verified = {}
-            for name in ["msvcp140_1.dll"] + [f"runtime{i}.dll" for i in range(9)]:
+            for name in ["msvcp140_1.dll"] + [f"runtime{i}.dll" for i in range(19)]:
                 data = b"MZ test fixture " + name.encode()
                 (inputs / "msvc" / name).write_bytes(data)
                 verified["msvc/" + name] = {"sha256": hashlib.sha256(data).hexdigest()}

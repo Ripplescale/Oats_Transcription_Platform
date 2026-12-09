@@ -565,7 +565,7 @@ class LocalWorkerTests(unittest.TestCase):
                                                    {'kind':'capture_finalized'}]
         self.journal(events)
         registry = self.root/'models.json'
-        write_json(registry,{'models':[{'id':'trelis','decoding':{}}]})
+        write_json(registry,{'models':[{'id':'trelis','decoding':{},'language_modes':['english','hindi','hinglish']}]})
         config = self.root/'runtime.json'
         write_json(config,{'registry_path':str(registry),'models':{'trelis':{}},'speech_gate':{}})
         job = self.root/'run-job';job.mkdir()
@@ -1077,7 +1077,7 @@ class LocalWorkerTests(unittest.TestCase):
         row = self.chunk(0, np.ones(10 * 16000) * 1000)
         self.journal([row, {'kind': 'capture_stopped', 'at_seconds': 10}, {'kind': 'capture_finalized'}])
         registry = self.root / 'models.json'
-        write_json(registry, {'models': [{'id': 'trelis', 'decoding': {}}]})
+        write_json(registry, {'models': [{'id': 'trelis', 'decoding': {}, 'language_modes':['english','hindi','hinglish']}]})
         config = self.root / 'runtime.json'
         gate_settings = {'model_path': 'synthetic', 'model_sha256': 'a' * 64, 'threshold': .15}
         settings = {'registry_path': str(registry), 'models': {'trelis': {}}, 'speech_gate': gate_settings}
@@ -1111,11 +1111,40 @@ class LocalWorkerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Cannot resume changed'):
             worker.run(config, request)
 
+    def test_multilingual_jobs_label_only_system_speech_from_call_observations(self):
+        samples = np.full(16000, 1000, dtype=np.int16)
+        tracks = [self.chunk(0, samples, track=track) for track in ('system', 'microphone')]
+        self.journal([*tracks, {'kind': 'capture_stopped', 'at_seconds': 1}, {'kind': 'capture_finalized'}])
+        observations = [
+            {'start': 0, 'end': .5, 'app': 'Zoom', 'name': 'Ana'},
+            {'start': .5, 'end': 1, 'app': 'Teams', 'name': 'Dev'},
+        ]
+        (self.session / 'call-speakers.jsonl').write_text(
+            ''.join(json.dumps(row) + '\n' for row in observations), encoding='utf-8')
+        registry = Path(worker.__file__).resolve().parents[1] / 'models.json'
+        for family, language in [('nemotron', 'de'), ('indicconformer', 'ta')]:
+            with self.subTest(family=family):
+                job = self.root / family
+                job.mkdir()
+                config, request = job / 'runtime.json', job / 'request.json'
+                write_json(config, {'registry_path': str(registry), 'models': {family: {
+                    'backend': 'sherpa_onnx', 'languages': {language: {'artifact_path': str(job)}}}}})
+                write_json(request, {'job_id': family, 'session_dir': str(self.session),
+                                     'profile': family + '-20', 'language_mode': language})
+                with patch.object(worker, 'warmup', return_value={'status': 'ok'}):
+                    status = self.run_synthetic(config, request, lambda *args: {
+                        'status': 'ok', 'text': 'Hello', 'segments': []})
+                self.assertEqual(status['state'], 'complete')
+                segments = {segment['source_track']: segment for segment in status['segments']}
+                self.assertEqual(segments['system']['call_speakers'], observations)
+                self.assertNotIn('call_speakers', segments['microphone'])
+                self.assertEqual(status['speaker_identification'], 'call_app_indicators')
+
     def test_direct_cancellation_leaves_first_window_available_to_resume(self):
         row = self.chunk(0, np.ones(5 * 16000) * 1000)
         self.journal([row, {'kind': 'capture_stopped', 'at_seconds': 5}, {'kind': 'capture_finalized'}])
         registry = self.root / 'models.json'
-        write_json(registry, {'models': [{'id': 'trelis', 'decoding': {}}]})
+        write_json(registry, {'models': [{'id': 'trelis', 'language_modes': ['hinglish'], 'decoding': {}}]})
         config = self.root / 'runtime.json'
         write_json(config, {'registry_path': str(registry), 'models': {
             'trelis': {'backend': 'openvino', 'device': 'GPU', 'meeting_direct_openvino': True}}})
@@ -1151,11 +1180,11 @@ class LocalWorkerTests(unittest.TestCase):
     def test_checkpoint_resume_does_not_duplicate_and_identity_changes_fail(self):
         row = self.chunk(0,np.zeros(16000))
         self.journal([row,{'kind':'capture_stopped','at_seconds':1},{'kind':'capture_finalized'}])
-        registry = self.root/'models.json'; write_json(registry,{'models':[{'id':'apex','decoding':{}}]})
-        config = self.root/'runtime.json'; write_json(config,{'registry_path':str(registry),'models':{'apex':{}}})
+        registry = self.root/'models.json'; write_json(registry,{'models':[{'id':'trelis','decoding':{},'language_modes':['english','hindi','hinglish']}]})
+        config = self.root/'runtime.json'; write_json(config,{'registry_path':str(registry),'models':{'trelis':{}}})
         job = self.root/'job'; job.mkdir()
         request = job/'request.json'
-        req = {'job_id':'synthetic','session_dir':str(self.session),'profile':'apex-15','language_mode':'english'}
+        req = {'job_id':'synthetic','session_dir':str(self.session),'profile':'trelis-10','language_mode':'english'}
         write_json(request,req)
         with patch.object(socket.socket,'connect',socket.socket.connect), patch.object(socket.socket,'connect_ex',socket.socket.connect_ex), patch.object(socket,'create_connection',socket.create_connection), patch.object(worker,'parent_alive',return_value=True):
             first = worker.run(config,request)
@@ -1213,7 +1242,7 @@ class LocalWorkerTests(unittest.TestCase):
         row = self.chunk(0, np.zeros(16000))
         self.journal([row, {'kind':'capture_stopped','at_seconds':1}, {'kind':'capture_finalized'}])
         registry = self.root/'models.json'
-        write_json(registry, {'models':[{'id':'trelis','decoding':{}}]})
+        write_json(registry, {'models':[{'id':'trelis','decoding':{},'language_modes':['english','hindi','hinglish']}]})
         config = self.root/'runtime.json'
         write_json(config, {'registry_path':str(registry),'models':{'trelis':{'backend':'openvino'}}})
         before = file_digest(self.session/row['file'])

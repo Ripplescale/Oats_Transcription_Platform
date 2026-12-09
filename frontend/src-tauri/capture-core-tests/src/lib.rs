@@ -32,6 +32,9 @@ pub mod storage_retention;
 #[cfg(test)]
 #[path = "../../src/bundled_asr_runtime.rs"]
 mod bundled_asr_runtime;
+#[cfg(test)]
+#[path = "../../src/local_transcription/language_detection/decision.rs"]
+mod language_decision;
 
 #[cfg(test)]
 #[path = "../../src/dictation/engine.rs"]
@@ -167,6 +170,7 @@ mod worker_deletion {
 
 #[cfg(test)]
 mod automatic_workflow {
+    use crate::transcription_profiles::profile_for;
     use serde_json::{json, Value};
     use std::{fs, path::Path};
     include!(concat!(env!("OUT_DIR"), "/automatic_workflow.rs"));
@@ -227,3 +231,6 @@ mod syntax_checks {
         }
     }
 }
+
+#[path = "../../src/local_transcription/profiles.rs"]
+mod transcription_profiles;

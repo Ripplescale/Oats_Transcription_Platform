@@ -1,12 +1,14 @@
 # Local runtime adapters
 
+The application pins English, Hindi and Hinglish to Trelis, the 26 supported non-Indic languages including French, German, Spanish and Japanese to Nemotron, and the other supported Indic languages to IndicConformer. Each job retains its selected language and family. Nemotron and IndicConformer use local CPU ONNX files with sherpa-onnx 1.13.5, verified during setup from their model and token file SHA-256 receipts. The worker starts only the interpreter configured for that family. The older whisper.cpp conversion examples below describe standalone benchmark runs.
+
 ```python
 from pathlib import Path
 from sttbench.runtime import transcribe
 
 result = transcribe(model_spec, Path("clip.wav"), {
     "backend": "transformers",
-    "artifact_path": r"C:\local-models\apex\pinned-revision",
+    "artifact_path": r"C:\local-models\trelis\pinned-revision",
     "device": "cpu",
     "dtype": "float32",
     "threads": 4,
@@ -115,7 +117,7 @@ config = {
 }
 ```
 
-The caller retains its 20-second windows and durable recording timeline. The
+The worker retains the selected Trelis capture cadence and durable recording timeline. The
 adapter performs no re-chunking, VAD, transliteration, or word alignment. It
 returns empty `segments`; the worker may attach the original input window's
 boundaries as `input_window_only`, never word-level timestamps.
@@ -168,8 +170,7 @@ The pinned Optimum loader's local `_from_pretrained` path is intentional: it
 avoids the public loader's Windows HF-cache discovery and automatic-export
 heuristic. Both compiled encoder and decoder must report GPU execution through
 `EXECUTION_DEVICES`. A missing GPU, changed dependency, bad graph hash, or
-unverifiable device returns an explicit failure; an application can offer Apex
-separately without hiding the failed backend. CPU float32 input tensors are the
+unverifiable device returns an explicit failure to the calling job. CPU float32 input tensors are the
 Optimum interface, while OpenVINO runs the graphs with the FP16 GPU hint.
 
 `sttbench.runtime.api.warmup(spec, config)` verifies, loads, and compiles the model

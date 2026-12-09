@@ -106,9 +106,10 @@ class DictationWorkerTests(unittest.TestCase):
         self.assertEqual(self.calls[0]['spec']['decoding'], {'language': 'en', 'mixed_code': False})
         self.assertEqual(self.registry.read_bytes(), original)
         request['model'] = 'apex'; request['language_mode'] = 'hinglish'; self.request.write_text(json.dumps(request))
-        result = self.run_worker()
-        self.assertEqual(result['model'], 'apex')
-        self.assertEqual(self.calls[-1]['spec']['decoding'], {'language': 'en'})
+        with self.assertRaisesRegex(ValueError, 'available dictation model'):
+            self.run_worker()
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.registry.read_bytes(), original)
 
     def test_model_failure_never_returns_partial_dictation(self):
         self.wav(seconds=21)

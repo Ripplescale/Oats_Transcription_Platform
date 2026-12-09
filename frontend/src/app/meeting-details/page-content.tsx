@@ -20,7 +20,7 @@ import { LocalTranscriptionPanel } from '@/components/LocalTranscriptionPanel';
 import { SpeakerReviewPanel } from '@/components/MeetingDetails/SpeakerReviewPanel';
 import { useLocalWorkflow } from '@/contexts/LocalWorkflowContext';
 import { projectLabel, useProjectLibrary } from '@/hooks/useProjectLibrary';
-import { isTerminalJob } from '@/lib/local-transcription-workflow';
+import { CAPTURE_RECOVERY_INSTRUCTIONS, isTerminalJob } from '@/lib/local-transcription-workflow';
 import { RichNotesEditor } from '@/components/RichNotesEditor';
 import { MeetingTitle, type TitleEditState } from '@/components/MeetingDetails/MeetingTitle';
 import { registerUpdateSaveGuard } from '@/lib/update-safety';
@@ -205,7 +205,14 @@ export default function PageContent({ meeting, summaryData, onMeetingUpdated, ha
           </div>
         </header>
         {review.error && <p role="alert" className="mx-5 mt-3 max-h-28 overflow-y-auto rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-700 break-words">{review.error}</p>}
-        {transcriptionError && !transcriptOpen && <p role="alert" className="mx-5 mb-2 text-xs text-amber-800">Audio is saved. Transcription needs attention. <button type="button" className="underline underline-offset-2" onClick={() => setTranscriptOpen(true)}>View transcript</button></p>}
+        {transcriptionError && !transcriptOpen && <p role="alert" className="mx-5 mb-2 text-xs text-amber-800">{run?.needsRecovery && run.languageDetection
+          ? CAPTURE_RECOVERY_INSTRUCTIONS
+          : <>Audio is saved. Transcription needs attention. <button type="button" className="underline underline-offset-2" onClick={() => setTranscriptOpen(true)}>View transcript</button></>}</p>}
+        {!transcriptionError && !transcriptOpen && run?.languageDetection?.state === 'unresolved' && <p role="status" className="mx-5 mb-2 text-xs text-amber-800">
+          Choose a language to transcribe this recording. <button type="button" className="underline underline-offset-2" onClick={() => setTranscriptOpen(true)}>Choose language</button>
+        </p>}
+        {!transcriptionError && !transcriptOpen && run?.languageDetection?.state === 'detecting'
+          && <p role="status" className="mx-5 mb-2 text-xs text-[var(--xx-muted)]">Detecting the recording language…</p>}
         <div className={`xx-saved-note-body${transcriptOpen ? ' has-transcript' : ''}`}>
           <div className="xx-saved-note-canvas"><RichNotesEditor key={meeting.id} notes={review.workspace.notes} document={review.workspace.notes_document} onChange={review.updateNotes} disabled={!review.loaded} ariaLabel="Meeting notes" placeholder="What would you like to remember?" /></div>
           <div id="saved-note-transcript" role="region" aria-label="Transcript" className="xx-saved-note-transcript" hidden={!transcriptOpen}>

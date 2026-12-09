@@ -24,7 +24,7 @@ async function main() {
     });
     assert.equal(report.active_capture, null, 'A recording is active; do not close the app.');
     assert.equal(path.resolve(report.data_root).toLowerCase(), path.resolve(expectedRoot).toLowerCase());
-    assert.deepEqual(report.profiles.map(profile => profile.id).sort(), ['apex-20', 'trelis-10', 'trelis-20', 'trelis-5']);
+    assert.deepEqual(report.profiles.map(profile => profile.id).sort(), ['indicconformer-20', 'nemotron-20', 'trelis-10', 'trelis-20', 'trelis-5', 'trelis-auto']);
     assert(report.profiles.every(profile => profile.available), 'A selected model is unavailable.');
     assert.equal(report.speaker_setup.available, true);
     assert.equal(report.speaker_setup.enabled, true);

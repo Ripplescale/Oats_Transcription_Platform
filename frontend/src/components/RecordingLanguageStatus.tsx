@@ -1,0 +1,49 @@
+'use client';
+
+import { useState } from 'react';
+import { Button } from '@/components/ui/button';
+import { useLocalWorkflow } from '@/contexts/LocalWorkflowContext';
+import { isLocalLanguageMode, LOCAL_TRANSCRIPTION_LANGUAGES, localModelName, type LocalLanguageMode } from '@/lib/local-transcription-languages';
+import type { WorkflowRun } from '@/lib/local-transcription-workflow';
+
+export function RecordingLanguageStatus({ run }: { run: WorkflowRun }) {
+  const { workflow } = useLocalWorkflow();
+  const [choice, setChoice] = useState<LocalLanguageMode>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const detection = run.languageDetection;
+  if (!detection || run.needsRecovery) return null;
+  if (detection.state === 'detecting') return <p role="status">Detecting the recording language…</p>;
+  if (detection.state !== 'unresolved') return <p role="status">
+    {LOCAL_TRANSCRIPTION_LANGUAGES[detection.language]} {detection.state === 'detected' ? 'detected' : 'selected'} · {localModelName(run.preferences.profile)}
+  </p>;
+
+  const language = choice ?? detection.suggestedLanguage;
+  const transcribe = async () => {
+    if (!language) return;
+    setBusy(true);
+    setError('');
+    try { await workflow.chooseRecordingLanguage(run, language); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)); }
+    finally { setBusy(false); }
+  };
+  return <div className="space-y-2">
+    <p role="status">{detection.reason} {run.recording ? 'Audio is still being saved.' : 'Your audio is saved.'}</p>
+    <div className="flex flex-wrap items-end gap-2">
+      <label className="space-y-1">
+        <span className="block">Choose the language for this recording</span>
+        <select disabled={busy} value={language ?? ''} onChange={event => {
+          const value = event.currentTarget.value;
+          if (isLocalLanguageMode(value)) setChoice(value);
+        }} className="min-h-8 rounded-lg border border-[var(--xx-border)] bg-[var(--xx-paper)] px-2 text-[var(--xx-ink)]">
+          <option value="" disabled>Choose language</option>
+          {Object.entries(LOCAL_TRANSCRIPTION_LANGUAGES).map(([code, name]) => <option key={code} value={code}>{name}</option>)}
+        </select>
+      </label>
+      <Button size="sm" variant="outline" disabled={!language || busy} onClick={() => void transcribe()}>
+        {busy ? 'Starting transcription…' : 'Transcribe recording'}
+      </Button>
+    </div>
+    {error && <p role="alert" className="text-amber-800">{error}</p>}
+  </div>;
+}

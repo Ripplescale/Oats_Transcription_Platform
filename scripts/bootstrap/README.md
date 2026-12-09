@@ -12,7 +12,7 @@ replace `latest.json`, or mark it as the latest app release.
 The small executable also embeds the full verified app-local Microsoft CRT.
 Extract it before probing Python: ONNX Runtime needs msvcp140_1.dll even when
 that dependency happens to be available system-wide on the development PC.
-An immutable large payload can be reused with `--reuse-bundle <bundle.json>`;
+An immutable multilingual payload matching the exact release language registry and Sherpa venv layout can be reused with `--reuse-bundle <bundle.json>`;
 the new manifest's `payload_id` pins its original GitHub release and part names.
 This permits a corrected small setup release without reuploading the models.
 
@@ -41,7 +41,7 @@ runtime or installs oats.
    --output <output directory> --app-installer <oats_CURRENT_x64-setup.exe>
    --update-feed <matching latest.json> --public-key <trusted updater.pub>
    --node <maintainer node.exe>`. The same signed-app arguments are mandatory
-   when adding `--reuse-bundle <old bundle.json>` or using `repack_bundle.py`.
+   when adding `--reuse-bundle <verified multilingual bundle.json>` or using `repack_bundle.py`.
    These are maintainer inputs, never recipient
    instructions. The tool explicitly selects components, not the app data tree.
 5. Run `CoreChecks.exe extract <bundle.json> <disposable root>/packages/<id>`.
@@ -99,7 +99,7 @@ models, check:
   install and open oats. Test both a folder containing spaces and a longer user
   profile path. Missing parts must report what is missing and resume when online.
 - Record and play back microphone and system audio. Confirm saved notes and a
-  transcript survive app restart. Test Apex fallback on a saved recording.
+  transcript survive app restart. Test saved German, French, Japanese, Spanish and Tamil recordings with their selected language.
 - On a supported Intel GPU/driver, check Trelis live meeting transcription and
   dictation into another application, including Hindi/English input. Measure
   real latency separately; detection of a GPU is not a performance qualification.
