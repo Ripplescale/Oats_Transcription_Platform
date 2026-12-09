@@ -59,6 +59,8 @@ test('User hides live diagnostics while keeping transcript, timestamps, and actu
   const segment = { id: 'one', text: 'Keep this exact transcript.', source_track: 'microphone', start_seconds: 12, end_seconds: 22, quality_flags: ['needs_review'], recovery: { method: 'context_window_retry', requires_review: true } };
   const state = { currentSession: 'session', preferences: { profile: 'trelis-20' }, runs: [{ capture: { session_id: 'session' }, role: 'live-final', preferences: { timing: 'during-recording', profile: 'trelis-20' }, job: { state: 'failed', error: 'Worker unavailable', segments: [segment] } }] };
   const { LiveTranscriptPanel } = f.load('components/LiveTranscriptPanel.tsx', {
+    '@/lib/local-transcription-languages': f.load('lib/local-transcription-languages.ts'),
+    '@/components/RecordingLanguageStatus': { RecordingLanguageStatus: () => null },
     '@/components/WindowSpeakers': f.load('components/WindowSpeakers.tsx', {
       '@/lib/transcript-workspace': { recordingTime: () => '00:20' },
     }),
