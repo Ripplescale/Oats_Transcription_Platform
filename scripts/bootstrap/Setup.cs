@@ -151,7 +151,7 @@ namespace OatsSetup {
                     using (ZipArchive zip = new ZipArchive(runtime, ZipArchiveMode.Read)) {
                         Bundle embedded = new Bundle { installed_bytes = bundle.runtime_bytes, payload_manifest_sha256 = bundle.runtime_manifest_sha256 };
                         Payload p = PackageCore.ReadPayload(zip, embedded);
-                        if (p.files.Any(f => !(f.path.StartsWith("python/") || f.path.StartsWith("tools/whisper-cpu/")) || !f.path.EndsWith(".dll"))) throw new IOException("Unexpected Microsoft runtime content.");
+                        if (p.files.Any(f => !f.path.StartsWith("python/") || !f.path.EndsWith(".dll"))) throw new IOException("Unexpected Microsoft runtime content.");
                         Space(data, PackageCore.RemainingExtractionBytes(p, target));
                         PackageCore.Extract(zip, p, target, x => Report("Preparing included Microsoft speech-runtime dependencies…", x, bundle.runtime_bytes), cancellation.Token);
                     }
@@ -169,8 +169,8 @@ namespace OatsSetup {
                 Report("Checking the speech models and preparing local configuration…", 0, 1);
                 string configArgs = "-I -B " + Quote(configure) + " --root " + Quote(data) + " --prepare --device " + (gpu ? "GPU" : "CPU");
                 await Task.Run(() => Child(python, configArgs, target));
-                Report(gpu ? "Testing Trelis and Apex and preparing the meeting GPU cache. This can take a few minutes…" :
-                             "Testing Trelis and Apex on this PC. The first model load can take a few minutes…", 0, 1);
+                Report(gpu ? "Testing Trelis, Nemotron and IndicConformer and preparing the meeting GPU cache. This can take a few minutes…" :
+                             "Testing Trelis, Nemotron and IndicConformer on this PC. The first model load can take a few minutes…", 0, 1);
                 string smokeArgs = "-I -B " + Quote(configure) + " --root " + Quote(data) + " --smoke";
                 bool retryCpu = false;
                 try {

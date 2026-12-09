@@ -13,7 +13,7 @@ export function About() {
     <p className="mt-7 text-sm leading-7 text-[var(--xx-muted)]">A little space to listen, keep your recordings, and turn Hindi–English conversations into words you can work with.</p>
     <div className="my-7 space-y-4 text-sm">
       <p className="flex items-center gap-3"><HardDrive size={17} className="text-[var(--xx-accent)]" />Recordings and transcription stay on this device.</p>
-      <p className="flex items-center gap-3"><Languages size={17} className="text-[var(--xx-accent)]" />Trelis for mixed script. Apex for Roman Hinglish.</p>
+      <p className="flex items-center gap-3"><Languages size={17} className="text-[var(--xx-accent)]" />Trelis, Nemotron and IndicConformer serve the selected recording language.</p>
       <p className="flex items-center gap-3"><Headphones size={17} className="text-[var(--xx-accent)]" />Listen, correct, and keep your own notes.</p>
     </div>
     <p className="border-t border-[var(--xx-border)] pt-4 text-xs leading-6 text-[var(--xx-muted)]">Version {version} · Local Windows workspace<br />You choose when to send an exported transcript to Claude.</p>

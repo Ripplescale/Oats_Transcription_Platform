@@ -6,25 +6,19 @@ oats keeps audio as the source of truth and treats transcripts as editable inter
 
 1. **Open a new note.** Choose a project on the home screen, then click New note. This action starts microphone and system-audio capture and opens the writing canvas. Tracks are written independently with a session manifest and timing journal. Capture does not depend on a model loading successfully. Recording options remain available in the bottom bar.
 2. **Save before inference.** The worker builds bounded mono windows from saved audio on the session clock. Gaps and interruptions remain visible. Original tracks stay available for recovery.
-3. **Write while oats listens.** Notes autosave independently. Open the transcript with the microphone/up-arrow control when you want to check it. A compatible OpenVINO GPU supports transcription during recording; a CPU Trelis runtime waits until you finish or recover the recording. Computer audio appears in chat bubbles on the left and microphone audio on the right, in the existing transcript order. Numbered speaker estimates appear on computer-audio windows. Expand a label to see when each voice was active. Older text without a known source stays neutral. Live Trelis processes seconds 0–5 and 5–10 separately, then collects ten seconds per window. Finishing the recording sends any shorter final window for processing. Whole quiet microphone windows are omitted before speech detection and inference, as described below. A conservative Silero gate checks retained Trelis windows and retains uncertain speech. Trelis preserves the original Hindi/English script, with a small set of unambiguous hesitation fillers displayed in Roman script.
-4. **Stop and finish remaining audio.** In live GPU mode, stopping capture lets the same Trelis job drain its backlog and process the final partial window; there is no second full pass. CPU or deferred mode starts Trelis on the saved recording after capture finishes. The display changes to Final transcript on completion. “Final” means processing finished, not human verification.
+3. **Write while oats listens.** Notes autosave independently. Open the transcript with the microphone/up-arrow control when you want to check it. In Settings → Transcription, you can choose a language manually or use Auto. Silero checks for speech before AmberNet identifies a language. Auto selects one installed model for the recording, then transcribes from the first saved audio. If no supported language is identified confidently, you can transcribe the saved audio by choosing a language. Trelis on a compatible OpenVINO GPU and Nemotron can transcribe during recording. CPU Trelis and IndicConformer work from the saved recording. Computer audio appears in chat bubbles on the left and microphone audio on the right, in the existing transcript order. Numbered speaker estimates appear on computer-audio windows. Expand a label to see when each voice was active. Older text without a known source stays neutral. Live Trelis processes seconds 0–5 and 5–10 separately, then collects ten seconds per window. Finishing the recording sends any shorter final window for processing. Whole quiet microphone windows are omitted before speech detection and inference, as described below. A conservative Silero gate checks retained Trelis windows and retains uncertain speech. Trelis preserves the original Hindi/English script, with a small set of unambiguous hesitation fillers displayed in Roman script.
+4. **Stop and finish remaining audio.** A live job processes its backlog and the final partial window after capture stops. CPU Trelis, IndicConformer, and deferred jobs start once the recording is saved. The app shows Final transcript when processing finishes.
 5. **Recover suspicious output.** Long repeated phrases or a reached generation limit trigger a retry using a neighborhood of up to 30 seconds. While recording, the app waits for the needed following audio and keeps the original text visible as provisional. A clean, nonempty retry replaces its covered range. Any untouched part of a neighboring window is transcribed separately, so the replacement neither duplicates that range nor guesses which words to trim. If that cannot be completed reliably, the app retries the original window in pieces of at most 5 seconds. A completed, nonempty combined fallback becomes the displayed and copied text even if repetition remains. Failed or entirely empty fallbacks retain the original. Every recovery remains marked for review, with originals and attempts preserved.
 6. **Review speakers.** Computer-audio windows can show names from supported Windows meeting apps and numbered estimates from the audio. For earlier meetings with saved post-call speaker groups, the Speakers panel in Meeting tools still shows the timeline and lets you edit those names.
-7. **Keep notes or hand off.** Review the transcript, edit text, add notes, and play the related audio. Trelis remains the primary version; an explicitly requested Apex fallback has its own notes and corrections. Export or hand the selected version to Claude yourself.
+7. **Keep notes or hand off.** Review the transcript, edit text, add notes, and play the related audio. The selected model creates the primary version. Further versions keep separate notes and corrections. Export or hand the selected version to Claude yourself.
 
 ```mermaid
 flowchart LR
     A[Microphone and system audio] --> B[Saved tracks and timing journal]
-    B --> C["Trelis transcript: GPU during capture; CPU after Finish"]
+    B --> C[Transcribe with the selected local model]
     C --> D[Finish any remaining saved audio]
-    D --> E[Completed Trelis transcript]
-    C --> H[User chooses Apex fallback]
-    H --> I[Pause Trelis and retain its checkpoint]
-    I --> J[Apex replays saved audio as a separate version]
-    B --> J
-    J --> E2[Retained Apex fallback]
+    D --> E[Completed transcript]
     E --> F[Corrections, notes, playback and export]
-    E2 --> F
     F --> G[User-controlled Claude handoff]
 ```
 
@@ -57,7 +51,7 @@ flowchart TD
     N --> C
 ```
 
-The microphone volume policy omits a whole window when no 20 ms frame exceeds RMS 0.006 (about -44.4 dBFS). It deliberately excludes faint background voices and computer-audio leakage, including real speech below the cutoff. It does not identify who spoke or prove silence. One frame above the cutoff retains the whole window for the usual speech check. Computer audio and unknown sources are exempt. The rule applies to recording-window Trelis and Apex jobs, and skips speech detection, decoding and text-triggered retries for qualifying microphone windows. Original recording files are retained. It still pays the cost of preparing and measuring the audio window.
+The microphone volume policy omits a whole window when no 20 ms frame exceeds RMS 0.006 (about -44.4 dBFS). It deliberately excludes faint background voices and computer-audio leakage, including real speech below the cutoff. It does not identify who spoke or prove silence. One frame above the cutoff retains the whole window for the usual speech check. Computer audio and unknown sources are exempt. The rule applies to qualifying recording windows and skips speech detection, decoding and text-triggered retries for qualifying microphone windows. Original recording files are retained. It still pays the cost of preparing and measuring the audio window.
 
 Existing microphone text labelled `very_quiet_audio` is omitted from normal live/saved transcript views and TXT, Markdown, JSON and Claude exports. Raw recognition remains available in development inspection; matching manual corrections take precedence. A newly omitted window records `quiet_microphone_omitted` and the cutoff in its provenance. Starting with 0.8.8, the app embeds the recording-worker source and gives new jobs an immutable copy while retaining the existing local Python and model setup. Existing jobs keep their original runtime snapshots.
 
@@ -70,9 +64,10 @@ The app can also offer a shorter retry when there is substantial audio but surpr
 | Profile | Execution | Output | Current role |
 | --- | --- | --- | --- |
 | Trelis | OpenVINO GPU FP16 environment and verified stateful export, or a configured CPU runtime | Devanagari and English | Live GPU jobs begin with two 5-second windows, then use 10 seconds. Deferred jobs and manual replays use the selected fixed duration (5, 10 or 20 seconds). |
-| Apex · 20 seconds | Pinned whisper.cpp CLI, Q5_0 conversion, Vulkan on the tested machine | Roman Hinglish | Explicit fallback in a separate version |
+| Nemotron · 20 seconds | Sherpa-ONNX CPU | 26 languages, including Japanese, Spanish, German, and French | Buffered updates during recording |
+| IndicConformer · 20 seconds | Sherpa-ONNX CPU | 21 supported Indian languages | Starts after recording ends |
 
-The adapter preserves Trelis's custom mixed-code prefix, greedy decoding, 440-token generation limit, and original script. The FP16 export retains the original tokenizer and vocabulary; no INT8 conversion or transliteration is used. The GPU is selected explicitly, and a GPU failure is visible rather than silently changing to CPU. Apex uses its documented English/transcribe decoding profile for Roman output. Exact model revisions are in [`models.json`](../stt_lab/models.json); local configurations record paths and runtime settings.
+The adapter preserves Trelis's custom mixed-code prefix, greedy decoding, 440-token generation limit, and original script. The FP16 export retains the original tokenizer and vocabulary; no INT8 conversion or transliteration is used. The GPU is selected explicitly, and a GPU failure is visible rather than silently changing to CPU. Exact model revisions are in [`models.json`](../stt_lab/models.json); local configurations record paths and runtime settings.
 
 A chunk duration is a processing unit, not a guarantee that an update appears immediately when its audio ends. Compute and queueing add delay; loading and compiling the GPU model adds startup time. Separate microphone and system tracks require separate inference requests. A call with two fully processed tracks can cost approximately twice a single-track engine run before retries. Segment times identify source-window boundaries, not validated word-level alignments.
 
@@ -100,19 +95,19 @@ Chunk boundaries and decoding can affect omissions and repetition. Language bias
 
 ## Handoff, queueing, and recovery
 
-In live GPU mode, stopping capture leaves Trelis running until the saved audio is finished. In CPU or deferred mode, capture finishes before the Trelis job starts. Pausing transcription or choosing Apex fallback lets the current inference finish, saves and imports its output, and waits for the process to exit before the next transcription worker starts. A saved terminal checkpoint alone does not prove that model teardown is finished.
+One transcription worker runs at a time. Stopping capture leaves a live transcription job running until it processes the remaining saved audio. Deferred jobs start after capture finishes. When paused, a worker finishes its current inference and saves its checkpoint before the next worker takes its slot. The process must exit to release that slot.
 
 When calls happen back-to-back, capture continues even if an earlier worker is busy. Trelis starts when the slot is available and uses the saved recording, even if the call has already ended. This keeps recording independent of inference without claiming immediate live updates for every queued call.
 
-**Use Apex fallback** is an explicit action. It is available even if Trelis failed before creating a job. Apex replays the saved recording from the beginning into a child version; it does not fill holes in or overwrite the Trelis text. Pausing a worker leaves recording intact. Trelis does not restart automatically after fallback. Pause or finish Apex, then choose Retry Trelis to resume the original Trelis job and retain its existing corrections.
+Use **Tools → Transcription & versions** to create a separate version with a selected language. Pausing a worker leaves recording intact. Saved versions retain their own corrections.
 
-Duplicate events, reloads, and recovery retain job identities instead of creating replacement transcripts. Interrupted captures need recovery before processing resumes. Existing legacy jobs keep their original settings and versions: older Apex Live Draft / Trelis Final pairs still complete their original handoff, and manual versions are not converted into the new workflow.
+Duplicate events, reloads, and recovery retain job identities. Interrupted captures need recovery before transcription resumes. Saved Apex versions retain their text and corrections. Select a current language to run fresh inference from their recordings.
 
 If an older job's saved progress file cannot be read, oats reports that job as failed after confirming its worker has exited; a running worker keeps its slot. The damaged file, original audio and previously imported transcript remain untouched, and later recordings can proceed. The unreadable job cannot resume: start a separate transcript version from its saved recording, recovering an interrupted capture first if needed.
 
 ## Text, speakers, notes, and knowledge
 
-Each ASR job keeps its model/configuration identity and original output. The Trelis live and completed transcript belong to the same job. Recoveries update a canonical selection with a separate revision counter, so changing text does not depend on adding a new row. Replaced recognition is archived before selected rows change. Corrections to earlier text remain visible as references and are never silently applied to different recognition, including an open correction draft. An Apex fallback has a different job and workspace. Corrections, notes, and speaker assignments remain version-specific with their own history. Playback retains the related audio context.
+Each ASR job keeps its model/configuration identity and original output. The Trelis live and completed transcript belong to the same job. Recoveries update a canonical selection with a separate revision counter, so changing text does not depend on adding a new row. Replaced recognition is archived before selected rows change. Corrections to earlier text remain visible as references and are never silently applied to different recognition, including an open correction draft. Separate transcript versions each have their own job and workspace. Corrections, notes, and speaker assignments remain version-specific with their own history. Playback retains the related audio context.
 
 The optional project Vault stores verified terms, names, quantities, relationships, and sources. Quantity entries require context and units. It does not currently fine-tune models, train on calls, or automatically replace words in a transcript.
 

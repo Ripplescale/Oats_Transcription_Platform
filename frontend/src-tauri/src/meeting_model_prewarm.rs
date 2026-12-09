@@ -54,7 +54,7 @@ impl Startup {
         let mut idle = IDLE.lock().map_err(|error| error.to_string())?;
         if idle.is_some() || CLOSING.load(Ordering::Acquire) { return Ok(()); }
         let handoff_path = self.directory.path().join("handoff.json");
-        let mut command = worker_command(WorkerKind::Transcription, &self.config, &self.config_path)?;
+        let mut command = worker_command(WorkerKind::Transcription, &self.config, &self.config_path, Some("trelis"))?;
         command.arg("--prewarm-and-wait").arg(&handoff_path)
             .stdout(Stdio::null()).stderr(Stdio::null());
         let mut child = WorkerProcess::spawn(&mut command).map_err(|error| error.to_string())?;

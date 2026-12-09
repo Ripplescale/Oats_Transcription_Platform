@@ -11,7 +11,7 @@ You only need **Oats-Setup.exe**. It downloads the app and everything needed for
 
 Allow microphone access if Windows asks. You do not need to install Python, use a terminal, or create an account.
 
-The first download is about **11 GB**. Keep about **30 GB free** for the download and installation. Setup needs internet for this first download. Once installed, recording and speech recognition work without internet.
+Setup displays the download and installed sizes for the selected release. Allow space for both. Setup needs internet for this first download. Once installed, recording and speech recognition work without internet.
 
 If the download stops, reopen setup and choose the **same download folder**. It can continue from the files already there.
 
@@ -34,7 +34,7 @@ Open **About → Check for updates**, then choose to download and install the up
 
 Record a short test, click **Finish recording**, and check that you can play the audio and read the transcript. Then try dictation into a text box in another app.
 
-The updated setup also tests both speech engines using a short generated audio clip. If the GPU test fails, it asks whether to try CPU mode. CPU mode can be slower, particularly for live dictation. This check does not test your microphone or guarantee transcription accuracy.
+Setup tests the configured models using a short generated audio clip. English, Hindi and Hinglish use Trelis. Nemotron covers 26 languages including German, French, Japanese and Spanish. The other 21 supported Indian languages use IndicConformer. If the GPU test fails, it asks whether to try CPU mode. CPU mode can be slower, particularly for live dictation. This check does not test your microphone or guarantee transcription accuracy.
 
 ## What kind of PC do I need
 
@@ -51,5 +51,11 @@ Optional speaker identification is separate. You do not need it for recording, n
 3. Retry the transcription. You do not need to record the meeting again.
 
 For an older complete installation where both models fail, **[Oats-Repair.exe](https://github.com/Ripplescale/Oats_Transcription_Platform/releases/download/setup-d1acc751d82e46e9b8e0/Oats-Repair.exe)** can repair missing working folders. Click **Check / repair folders**, then retry the meeting. If it still fails, use **Copy report** to share the error details.
+
+## Auto language
+
+Open **Settings ? Recording** and set up **Auto language** to download AmberNet once (about 117 MB). Audio is processed on the PC. Once installed, the detector runs offline during recording. The download uses the pinned [AmberNet ONNX export](https://huggingface.co/surogate/ambernet-langid/tree/3b7b3fbfcc51753745f1d9abd107c9530c391d5b) under the upstream NVIDIA model terms. It uses the first clear speech to select an installed transcription model for the recording.
+
+You can select any installed language manually. See the [developer setup guide](DEVELOPER_SETUP.md) for installing additional local transcription models. If Auto cannot identify a supported language, open the saved note and pick a language to transcribe the saved audio. Choose **Hinglish** manually for mixed Hindi and English.
 
 Building oats from source? Use the separate [developer guide](DEVELOPER_SETUP.md).

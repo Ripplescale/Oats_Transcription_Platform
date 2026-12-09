@@ -12,12 +12,15 @@ license/NOTICE metadata are retained alongside each Python distribution.
   models/trelis/source/README.md. Includes the original safetensors and an FP16
   OpenVINO conversion. Conversion receipts bind source and exported hashes;
   the source location in export metadata is rebased to its public model identity.
-- Oriserve/Whisper-Hindi2Hinglish-Apex, revision
-  f3214eed20b4e4d4144e739982d911f87b9cb223: Apache-2.0. Model card in
-  setup/Apex-model-card.md. The included model is a q5_0 whisper.cpp conversion.
-- whisper.cpp b5130, revision 927cfce34f31707e17f2bff35c349632fb9e2c3a:
-  MIT, included tools/whisper-cpu/LICENSE. Official Windows x64 CPU binaries
-  select an appropriate available CPU backend at runtime.
+- NVIDIA Nemotron 3.5 ASR 0.6B uses the OpenMDW 1.1 license (included in
+  setup/OpenMDW-1.1.txt). The 560 ms INT8 transducer was exported by sherpa-onnx.
+  Its source URL and component checksums are in the runtime template.
+- AI4Bharat IndicConformer uses the MIT license. The language-specific
+  Sherpa INT8 conversions are distributed by Parismita Global Solutions under
+  Apache 2.0. The export repository's notice is included in
+  setup/IndicConformer-model-card.md.
+- The isolated CPU runtime includes CPython, Sherpa-ONNX, SciPy and NumPy.
+  Package notices and license metadata are retained under sherpa-venv/Lib/site-packages.
 - Silero VAD 6.2.3: MIT, copyright Silero Team. Public package provenance and
   pinned ONNX hash appear in setup/runtime-template.json. Its license is
   included at setup/Silero-LICENSE.

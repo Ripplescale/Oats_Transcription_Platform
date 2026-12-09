@@ -25,10 +25,8 @@ from sttbench.runtime import transcribe
 from sttbench.runtime.api import warmup
 from sttbench.speech_gate import assess_window
 
-PROFILES = {'apex-15': ('apex', 15), 'apex-20': ('apex', 20), 'apex-30': ('apex', 30),
-            'trelis-5': ('trelis', 5), 'trelis-10': ('trelis', 10),
-            'trelis-15': ('trelis', 15), 'trelis-20': ('trelis', 20),
-            'trelis-auto': ('trelis', 10)}
+PROFILES = {f'trelis-{seconds}': ('trelis', seconds) for seconds in (5, 10, 15, 20)}
+PROFILES.update({'trelis-auto': ('trelis', 10), 'nemotron-20': ('nemotron', 20), 'indicconformer-20': ('indicconformer', 20)})
 TRACKS = ('microphone', 'system')
 
 
@@ -188,7 +186,7 @@ def repetition_details(text: str) -> dict | None:
     return None
 
 
-def review_flags(text: str, audio: dict, duration: float) -> list[str]:
+def review_flags(text: str, audio: dict, duration: float, language=None) -> list[str]:
     words = basic_tokens(text)
     flags = []
     if audio['uncovered_seconds'] > .1:
@@ -201,7 +199,10 @@ def review_flags(text: str, audio: dict, duration: float) -> list[str]:
         flags.append('very_quiet_audio')
     if audio.get('volume_gate', {}).get('decision') == 'omit':
         flags.append('quiet_microphone_omitted')
-    if duration >= 10 and audio['active_energy_seconds'] >= 8 and len(words) < audio['active_energy_seconds'] * .4:
+    # A Japanese sentence often contains no word separators.
+    if (duration >= 10 and audio['active_energy_seconds'] >= 8
+            and (language not in ('ja', 'zh') or not words)
+            and len(words) < audio['active_energy_seconds'] * .4):
         flags.append('suspiciously_sparse_text')
     if repetition_details(text):
         flags.append('repeated_phrase')
@@ -258,7 +259,7 @@ def _recognize_window(spec, config, session, rows, start, end, target, infer, sp
 
 
 def recognition_flags(result, audio, duration):
-    flags = review_flags(result.get('text', ''), audio, duration)
+    flags = review_flags(result.get('text', ''), audio, duration, result.get('provenance', {}).get('language'))
     if result.get('status') != 'ok':
         flags.append('recognition_failed')
     if result.get('decoding_diagnostics', {}).get('token_cap_reached') is True:
@@ -658,18 +659,35 @@ def prewarm_then_run(config_path: Path, handoff_path: Path):
     return 0
 
 
+def job_model(config, request):
+    model, _ = PROFILES[request['profile']]
+    language = request['language_mode']
+    registry = read_json(Path(config['registry_path']))
+    spec = copy.deepcopy(next(m for m in registry['models'] if m['id'] == model))
+    if language not in spec['language_modes']:
+        raise ValueError(f'{model} does not serve language {language}')
+    runtime = copy.deepcopy(config['models'][model])
+    if model == 'trelis':
+        spec['decoding'].update(language='en' if language == 'english' else 'hi',
+                                mixed_code=language == 'hinglish')
+    else:
+        entry = runtime.pop('languages').get(language)
+        if not entry:
+            raise ValueError(f'{model} assets for {language} are not installed')
+        runtime.update(entry)
+        if runtime['backend'] != 'sherpa_onnx':
+            raise ValueError(f'{model} requires the local Sherpa recognizer')
+        spec['decoding'] = {'task': 'transcribe', 'language': language}
+    return spec, runtime
+
+
 def run_locked(config_path: Path, request_path: Path):
     config = read_json(config_path)
     request = read_json(request_path)
     session = Path(request['session_dir']).resolve(strict=True)
     job = request_path.parent.resolve()
     model, seconds = PROFILES[request['profile']]
-    registry = read_json(Path(config['registry_path']))
-    spec = copy.deepcopy(next(m for m in registry['models'] if m['id'] == model))
-    runtime = copy.deepcopy(config['models'][model])
-    if model == 'trelis':
-        spec['decoding'].update(language='en' if request['language_mode'] == 'english' else 'hi',
-                                mixed_code=request['language_mode'] != 'english')
+    spec, runtime = job_model(config, request)
     identity = {'request_sha256': file_digest(request_path), 'session_sha256': file_digest(session/'session.json'),
                 'spec': spec, 'runtime': runtime, 'worker_sha256': file_digest(Path(__file__))}
     if model == 'trelis':
@@ -704,7 +722,7 @@ def run_locked(config_path: Path, request_path: Path):
     last_idle_publication = None
     speakers = None
     from sttbench.call_names import CallNames
-    call_names = CallNames(session) if model == 'trelis' else None
+    call_names = CallNames(session)
     try:
         if model == 'trelis' and config.get('callhome_model') and not stop.exists():
             status.pop('live_speaker_error', None)
@@ -713,7 +731,7 @@ def run_locked(config_path: Path, request_path: Path):
                 speakers = MeetingSpeakers(config['callhome_model'], session, window_pcm)
             except (ImportError, OSError, RuntimeError) as exc:
                 status['live_speaker_error'] = str(exc)
-        if runtime.get('backend') == 'openvino' and not stop.exists() and parent_alive():
+        if runtime.get('backend') in ('openvino','sherpa_onnx') and not stop.exists() and parent_alive():
             # Compile while the independent recorder accumulates its first window.
             # No dummy inference or fabricated transcript enters the checkpoint.
             status.update(state='running', phase='loading_model')
@@ -736,8 +754,7 @@ def run_locked(config_path: Path, request_path: Path):
             if speakers is not None:
                 speakers.offer(rows['system'], available['system'], finalized)
                 speakers.annotate(status)
-            if call_names is not None:
-                call_names.annotate(status)
+            call_names.annotate(status)
             status['available_audio_seconds'] = max(available.values())
             status['capture_finalized'] = finalized
             status['capture_event_count'] = len(events)
@@ -774,8 +791,7 @@ def run_locked(config_path: Path, request_path: Path):
                     status['cursors'][track] = end
                     _selection_changed(status)
                 # Publish the complete canonical change before further work.
-                if call_names is not None:
-                    call_names.annotate(status)
+                call_names.annotate(status)
                 if speakers is not None:
                     speakers.annotate(status)
                 write_json(status_path, status)
@@ -810,8 +826,7 @@ def run_locked(config_path: Path, request_path: Path):
     finally:
         if speakers is not None:
             speakers.close(status)
-        if call_names is not None:
-            call_names.annotate(status)
+        call_names.annotate(status)
         status['updated_at'] = datetime.now(timezone.utc).isoformat()
         write_json(status_path, status)
     return status

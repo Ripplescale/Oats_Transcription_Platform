@@ -1,4 +1,4 @@
-"""Run local checkpoints on the tiny publisher example; never score accuracy.
+"""Smoke-test the local Trelis checkpoint using a supplied mono 16 kHz recording.
 
 Requires the isolated Whisper environment and explicit model downloads first.
 Python socket connections are blocked for the duration of inference. This is a
@@ -22,7 +22,8 @@ from sttbench.runtime import reset_runtime_cache, transcribe
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--models", nargs="+", choices=("apex", "trelis"), default=["apex", "trelis"])
+    parser.add_argument("--models", nargs="+", choices=("trelis",), default=["trelis"])
+    parser.add_argument("--audio", type=Path, required=True, help="Local mono 16 kHz WAV, up to 30 seconds")
     parser.add_argument("--threads", type=int, default=4)
     args = parser.parse_args()
     if args.threads < 1:
@@ -33,17 +34,16 @@ def main() -> int:
     private = Path(os.environ["LOCALAPPDATA"]) / "STTApp" / "lab"
     registry = json.loads((LAB / "models.json").read_text(encoding="utf-8"))
     models = {m["id"]: m for m in registry["models"]}
-    apex = private / "models" / "apex" / models["apex"]["source_revision"]
-    source = apex / "audios" / "f5e0178c-354c-40c9-b3a7-687c86240a77_1_1152496_1175488.wav"
+    source = args.audio.resolve(strict=True)
     samples, rate = sf.read(source, dtype="float32")
     if rate != 16000 or samples.ndim != 1 or not np.all(np.isfinite(samples)):
-        raise ValueError("Expected the mono 16 kHz publisher example; no implicit resampling is performed.")
+        raise ValueError("Expected finite mono 16 kHz audio.")
     if np.max(np.abs(samples)) > 1:
-        raise ValueError("Publisher audio requires clipping; review the input before testing.")
+        raise ValueError("Input audio requires clipping.")
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     output = private / "smoke" / stamp
     output.mkdir(parents=True, exist_ok=False)
-    audio = output / "publisher-example-pcm16.wav"
+    audio = output / "smoke-input-pcm16.wav"
     sf.write(audio, samples, rate, subtype="PCM_16")
     report = {
         "version": 1, "created_at": stamp, "purpose": "local_inference_smoke_only",

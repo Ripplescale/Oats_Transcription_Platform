@@ -71,6 +71,20 @@ def isolated(python, arguments, cwd, timeout=600):
     return completed.stdout
 
 
+def prepare_sherpa_environment(bundle):
+    environment = bundle / "sherpa-venv"
+    venv.EnvBuilder(with_pip=False, symlinks=False).create(environment)
+    expected = read(bundle / "setup/sherpa-packages.json")
+    code = ("import json,sys,scipy.signal,numpy,sherpa_onnx,importlib.metadata as m;"
+            "print(json.dumps({'prefix':sys.prefix,'base_prefix':sys.base_prefix,"
+            "'packages':{n:m.version(n) for n in " + repr(list(expected)) + "}}))")
+    info = json.loads(isolated(environment / "Scripts/python.exe", ["-c", code], bundle).strip().splitlines()[-1])
+    if (Path(info["prefix"]).resolve() != environment.resolve()
+            or Path(info["base_prefix"]).resolve() != (bundle / "python").resolve()
+            or info["packages"] != expected):
+        raise ValueError("Packaged Sherpa environment differs")
+
+
 def probe(bundle):
     environment = bundle / "env"
     python = environment / "Scripts/python.exe"
@@ -88,12 +102,7 @@ def probe(bundle):
         raise ValueError("Packaged Python identity differs")
     if Path(info["base_prefix"]).resolve() != (bundle / "python").resolve() or info["packages"] != expected:
         raise ValueError("Packaged dependencies differ")
-    cli = bundle / "tools/whisper-cpu/whisper-cli.exe"
-    process = subprocess.run([str(cli), "--help"], cwd=cli.parent, capture_output=True, timeout=60,
-                             env=private_environment(bundle),
-                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    if process.returncode not in (0, 1) or b"usage" not in (process.stdout + process.stderr).lower():
-        raise RuntimeError("The portable Apex engine could not start on this PC")
+    prepare_sherpa_environment(bundle)
     result = {"gpu_available": any(d == "GPU" or d.startswith("GPU.") for d in info["devices"]), **info}
     path = bundle / "probe.json"
     if path.exists():
@@ -118,12 +127,12 @@ def prepare(bundle, device):
     encoded = json.dumps(config, ensure_ascii=False)
     code = (
         "import sys,json;sys.path.insert(0," + repr(str(worker)) + ");"
-        "from sttbench.runtime.assets import verify_model_assets,verify_openvino_assets,verify_conversion_provenance;"
+        "from sttbench.runtime.assets import verify_model_assets,verify_openvino_assets;"
         "c=json.loads(" + repr(encoded) + ");"
         "r=json.load(open(c['registry_path'],encoding='utf-8'));"
         "c['models']={m['id']:{**m,**c['models'][m['id']]} for m in r['models']};"
-        "a=verify_model_assets(c['models']['apex'],'whisper_cpp');assert a['ok'],a;"
-        "p=verify_conversion_provenance(c['models']['apex']);assert p['ok'],p;"
+        "from sttbench.runtime.sherpa import verify_assets;"
+        "[verify_assets(f,entry) for f in ('nemotron','indicconformer') for entry in c['models'][f]['languages'].values()];"
         "s=verify_model_assets(c['models']['trelis']);assert s['ok'],s;"
         "e=verify_openvino_assets(c['models']['trelis'],c['models']['trelis']['export_path'],s) if 'export_path' in c['models']['trelis'] else {'ok':True};"
         "assert e['ok'],e;print('verified')"
@@ -186,7 +195,7 @@ def write_check_audio(path):
 
 
 def smoke(bundle, setup_worker=None):
-    """Actually run both packaged engines on disposable synthetic audio offline."""
+    """Run the three packaged engines on disposable synthetic audio offline."""
     candidate = bundle / "candidate-runtime.json"
     config = read(candidate)
     report_path = bundle / "speech-check.json"
@@ -200,7 +209,7 @@ def smoke(bundle, setup_worker=None):
     with tempfile.TemporaryDirectory(prefix=".oats-speech-check-", dir=cache) as temporary:
         audio = Path(temporary) / "check.wav"
         write_check_audio(audio)
-        checks = ["apex", "trelis"]
+        checks = ["nemotron", "trelis", "indicconformer"]
         if gpu_trelis(config):
             checks.append("trelis_meeting")
         for check in checks:
@@ -209,6 +218,7 @@ def smoke(bundle, setup_worker=None):
             worker = setup_worker if direct else bundle / "worker"
             registry = ("r=json.loads(ZipFile(sys.path[0]).read('models.json'));" if direct else
                         "r=json.load(open(c['registry_path'],encoding='utf-8'));")
+            language = {"nemotron": "ja", "indicconformer": "ta", "trelis": "hinglish"}[model]
             direct_option = "options['meeting_direct_openvino']=True;" if direct else ""
             code = (
                 "import sys,json;from pathlib import Path;from zipfile import ZipFile;"
@@ -217,9 +227,11 @@ def smoke(bundle, setup_worker=None):
                 "c=json.load(open(" + repr(str(candidate)) + ",encoding='utf-8'));"
                 + registry +
                 "name=" + repr(model) + ";m=next(m for m in r['models'] if m['id']==name);"
-                "options={**c['models'][name],'max_new_tokens':8,'num_beams':1,'timeout_seconds':90,'timestamps':False};"
+                "language=" + repr(language) + ";settings=dict(c['models'][name]);entry=settings.pop('languages',{}).get(language,{});"
+                "options={**settings,**entry,'max_new_tokens':8,'num_beams':1,'timeout_seconds':90,'timestamps':False};"
+                + ("m['decoding']={'task':'transcribe','language':language};" if model != "trelis" else "")
                 + direct_option +
-                "result=transcribe({**m,**c['models'][name]},Path(" + repr(str(audio)) + "),options);"
+                "result=transcribe({**m,**settings},Path(" + repr(str(audio)) + "),options);"
                 "p=result.get('provenance') or {};"
                 "conversion=p.get('conversion') or {};"
                 "print(json.dumps({'status':result['status'],'error':result.get('error'),'device':options.get('device'),'timing':result.get('timing'),"
@@ -231,7 +243,8 @@ def smoke(bundle, setup_worker=None):
             try:
                 if direct and (worker is None or not Path(worker).is_file()):
                     raise ValueError("Setup is missing its direct meeting speech worker")
-                result = json.loads(isolated(bundle / "env/Scripts/python.exe", ["-c", code], bundle, timeout=300).strip().splitlines()[-1])
+                python = config["models"][model].get("python_executable", bundle / "env/Scripts/python.exe")
+                result = json.loads(isolated(python, ["-c", code], bundle, timeout=300).strip().splitlines()[-1])
             except (subprocess.TimeoutExpired, RuntimeError, ValueError, IndexError) as error:
                 write_new(failure_path, {**failure, "error": str(error)})
                 raise RuntimeError(f"{model.title()} could not complete its speech test on this PC: {error}") from error
@@ -256,7 +269,7 @@ def smoke(bundle, setup_worker=None):
 def ensure_working_directories(config, bundle):
     """Provision transient outputs, not model assets or existing checkpoints."""
     paths = []
-    for model, key, leaf in (("trelis", "cache_dir", "openvino"), ("apex", "work_dir", "apex")):
+    for model, key, leaf in (("trelis", "cache_dir", "openvino"),):
         value = config["models"][model].get(key)
         if value is None and model == "trelis" and config["models"][model].get("backend") != "openvino":
             continue

@@ -4,11 +4,17 @@ const fs = require('node:fs');
 const path = require('node:path');
 const ts = require('typescript');
 const vm = require('node:vm');
-const source = fs.readFileSync(path.join(__dirname, '../../src/lib/local-transcription-workflow.ts'), 'utf8');
-const compiled = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS } });
-const context = { exports: {}, require };
-vm.runInNewContext(compiled.outputText, context);
-const { LocalWorkflow, readPreferences, pathKey, profileLabel } = context.exports;
+function loadSource(filename, load = require) {
+  const source = fs.readFileSync(path.join(__dirname, '../../src/lib', filename), 'utf8');
+  const compiled = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS } });
+  const context = { exports: {}, require: load };
+  vm.runInNewContext(compiled.outputText, context);
+  return context.exports;
+}
+const languages = loadSource('local-transcription-languages.ts');
+const workflowExports = loadSource('local-transcription-workflow.ts', name =>
+  name === './local-transcription-languages' ? languages : require(name));
+const { LocalWorkflow, readPreferences, pathKey, profileLabel } = workflowExports;
 const clone = value => JSON.parse(JSON.stringify(value));
 const capture = { session_id: 'session-one', session_dir: 'C:\\STTApp\\recordings\\one' };
 const second = { session_id: 'session-two', session_dir: 'C:\\STTApp\\recordings\\two' };
@@ -42,13 +48,20 @@ test('same-count context recovery revision reimports the selected text and survi
 function fixture(previous) {
   const calls = [], imports = [], stops = [], jobs = new Map(), speakers = new Map(), meetings = new Map(), bindings = new Map();
   const importFailures = new Set(), startFailures = new Set();
-  let nextJob = 0, stopFailures = 0, startGate, deletionGate, deletionError, profileGate, runtimeTiming='during-recording';
+  let nextJob = 0, stopFailures = 0, startGate, deletionGate, deletionError, profileGate, detection, runtimeTiming='during-recording';
   const dependencies = {
     invoke: async (command, args = {}) => {
       calls.push({ command, args: clone(args) });
       if (command === 'get_local_stt_profiles') {
         if (profileGate) await profileGate;
-        return ['trelis-5','trelis-10','trelis-20'].map(id=>({id,recommended_timing:runtimeTiming}));
+        return [
+          ...['trelis-5', 'trelis-10', 'trelis-20'].map(id => ({ id, available: true, recommended_timing: runtimeTiming })),
+          { id: 'trelis-auto', available: runtimeTiming === 'during-recording', recommended_timing: runtimeTiming },
+          { id: 'nemotron-20', available: true, recommended_timing: 'during-recording', live_replay_supported: true,
+            available_language_modes: ['ar', 'bg', 'cs', 'da', 'de', 'es', 'et', 'fi', 'fr', 'hr', 'hu', 'it', 'ja', 'ko', 'nb', 'nl', 'pl', 'pt', 'ro', 'ru', 'sk', 'sv', 'tr', 'uk', 'vi', 'zh'] },
+          { id: 'indicconformer-20', available: true, recommended_timing: 'after-recording', live_replay_supported: false, available_language_modes: ['ta', 'ur'] },
+          { id: 'apex-20', available: true },
+        ];
       }
       if (command === 'api_delete_meeting') {
         if (deletionGate) await deletionGate;
@@ -69,6 +82,7 @@ function fixture(previous) {
         if (!meetings.has(key)) meetings.set(key, `meeting-${meetings.size + 1}`);
         return { meeting_id: meetings.get(key) };
       }
+      if (command === 'detect_local_recording_language') return detection(args.sessionDir);
       if (command === 'start_local_transcription') {
         if (startFailures.has(args.workflowRole)) throw new Error('synthetic model unavailable');
         let job = args.workflowRole && [...jobs.values()].find(item => item.session_dir === args.sessionDir && item.workflow_role === args.workflowRole);
@@ -107,12 +121,28 @@ function fixture(previous) {
   };
   const result = {
     workflow: new LocalWorkflow(dependencies, previous), calls, imports, stops, jobs, speakers, meetings, bindings,
-    startLegacyCapture: async (session) => {
-      if (!result.runs(session).length) for (const role of ['live-draft', 'final']) result.workflow.state.runs.push({
-        capture: session, role, primary: role === 'final', recording: false,
-        preferences: { profile: role === 'final' ? 'trelis-20' : 'apex-20', timing: role === 'final' ? 'after-recording' : 'during-recording', languageMode: 'hinglish' },
-      });
+    startLegacyCapture: async (session, withDraft = true) => {
+      if (!result.runs(session).length) {
+        const job = withDraft ? { job_id: `historical-draft-${session.session_id}`, session_dir: session.session_dir, profile: 'apex-20',
+          workflow_role: 'live-draft', state: 'running', segments: [] } : undefined;
+        if (job) jobs.set(job.job_id, job);
+        result.workflow.state.runs.push(
+          { capture: session, role: 'live-draft', primary: false, recording: false, job: job && clone(job),
+            preferences: { profile: 'apex-20', timing: 'during-recording', languageMode: 'hinglish' } },
+          { capture: session, role: 'final', primary: true, recording: false,
+            preferences: { profile: 'trelis-20', timing: 'after-recording', languageMode: 'hinglish' } },
+        );
+      }
       return result.workflow.captureStarted(session);
+    },
+    seedHistoricalFallback: async (state = 'running') => {
+      const live = result.live();
+      live.pausedByUser = true;
+      live.fallbackRequested = true;
+      const job = { job_id: 'historical-fallback', session_dir: capture.session_dir, capture_session_id: capture.session_id,
+        profile: 'apex-20', final_profile: live.preferences.profile, workflow_role: 'fallback', state, segments: [] };
+      jobs.set(job.job_id, job);
+      await result.workflow.adopt(clone(job), live.meetingId);
     },
     live: (session = capture) => result.runs(session).find(run => run.role === 'live-final'),
     fallback: (session = capture) => result.runs(session).find(run => run.role === 'fallback'),
@@ -127,6 +157,7 @@ function fixture(previous) {
     gateDeletion: promise => { deletionGate = promise; },
     failDeletion: error => { deletionError = error; },
     gateProfiles: (promise,timing='after-recording') => {profileGate=promise;runtimeTiming=timing;},
+    detect: implementation => { detection = implementation; },
     reload: () => {
       const saved = clone(result.workflow.state);
       for (const run of saved.runs) if (run.job) delete run.job.segments;
@@ -307,14 +338,14 @@ test('new recording defaults migrate profile/timing while preserving language an
   assert.equal(f.workflow.state.runs[0].preferences.profile, 'trelis-20'); assert.equal(f.workflow.state.runs[0].role, undefined);
 });
 
-test('existing dual-pass capture keeps one base meeting and distinct draft/final records', async () => {
+test('existing dual-pass capture keeps one base meeting and distinct saved draft/final records', async () => {
   const f = fixture(); await f.startLegacyCapture(capture);
-  assert.equal(f.runs().length, 2); assert.equal(f.count('ensure_capture_meeting'), 1); assert.equal(f.count('start_local_transcription'), 1);
+  assert.equal(f.runs().length, 2); assert.equal(f.count('ensure_capture_meeting'), 1); assert.equal(f.count('start_local_transcription'), 0);
   assert.equal(f.draft().preferences.profile, 'apex-20'); assert.equal(f.draft().primary, false);
   assert.equal(f.final().preferences.profile, 'trelis-20'); assert.equal(f.final().primary, true);
   assert.equal(f.final().job, undefined); assert.equal(f.final().recording, true);
   assert.equal(f.draft().meetingId, f.final().meetingId);
-  assert.equal(f.calls.find(call => call.command === 'start_local_transcription').args.workflowRole, 'live-draft');
+  assert.equal(f.draft().job.job_id, 'historical-draft-session-one');
 });
 
 test('duplicate events request one graceful handoff, import the final draft checkpoint, then start distinct Final', async () => {
@@ -322,11 +353,11 @@ test('duplicate events request one graceful handoff, import the final draft chec
   const raw = segment(); f.status(f.draft(), { segments: [raw] }); await f.workflow.tick();
   const draftId = f.draft().job.job_id, childId = f.draft().transcriptMeetingId;
   await Promise.all([f.workflow.captureStopped(capture), f.workflow.captureStopped(capture)]);
-  assert.equal(f.count('stop_local_transcription'), 1); assert.equal(f.count('start_local_transcription'), 1);
+  assert.equal(f.count('stop_local_transcription'), 1); assert.equal(f.count('start_local_transcription'), 0);
   assert.equal(f.stops.length, 1); assert.equal(f.stops[0].id, f.final().meetingId); assert.notEqual(f.stops[0].id, childId);
   assert.equal(f.draft().job.state, 'running'); assert.equal(f.draft().recording, false); assert.equal(f.final().recording, false);
   await finishDraft(f, { segments: [raw, segment('synthetic-tail', 'The workshop is ready.')] });
-  assert.equal(f.count('start_local_transcription'), 2); assert.equal(f.final().job.profile, 'trelis-20');
+  assert.equal(f.count('start_local_transcription'), 1); assert.equal(f.final().job.profile, 'trelis-20');
   assert.notEqual(f.final().job.job_id, draftId); assert.equal(f.draft().job.job_id, draftId); assert.equal(f.draft().job.segments[0].text, raw.text);
   const importAt = f.calls.findLastIndex(call => call.command === 'import_local_transcription' && call.args.jobId === draftId);
   const finalAt = f.calls.findIndex(call => call.command === 'start_local_transcription' && call.args.workflowRole === 'final');
@@ -334,7 +365,7 @@ test('duplicate events request one graceful handoff, import the final draft chec
   f.status(f.final(), { segments: [segment('final-own-id', 'मीरा ने सात notebooks कहे')] }); await f.workflow.tick();
   assert.equal(f.final().transcriptMeetingId, f.final().meetingId); assert.notEqual(f.final().transcriptMeetingId, childId);
   await f.startLegacyCapture(capture); await f.workflow.captureStopped(capture);
-  assert.equal(f.runs().length, 2); assert.equal(f.count('start_local_transcription'), 2); assert.equal(f.stops.length, 1);
+  assert.equal(f.runs().length, 2); assert.equal(f.count('start_local_transcription'), 1); assert.equal(f.stops.length, 1);
 });
 
 test('a terminal checkpoint masked as running does not release the model slot early', async () => {
@@ -353,9 +384,9 @@ test('failed draft import blocks handoff and explicit retry repairs import witho
   assert.ok(f.final().job); assert.equal(f.count('resume_local_transcription'), 0);
 });
 
-test('Apex start failure never blocks saved capture or the Final stage', async () => {
-  const f = fixture(); f.failStart('live-draft'); await f.startLegacyCapture(capture);
-  assert.equal(f.draft().recording, true); assert.match(f.draft().error, /unavailable/);
+test('Unstarted historical Apex draft never blocks saved capture or the Final stage', async () => {
+  const f = fixture(); await f.startLegacyCapture(capture, false);
+  assert.equal(f.draft().recording, true); assert.equal(f.draft().job, undefined); assert.equal(f.count('start_local_transcription'), 0);
   await f.workflow.captureStopped(capture);
   assert.equal(f.draft().draftSkipped, true); assert.equal(f.draft().job, undefined); assert.ok(f.final().job);
   assert.equal(f.final().job.profile, 'trelis-20'); assert.equal(f.stops.length, 1);
@@ -368,18 +399,18 @@ test('failed Apex with an empty saved checkpoint can hand off to Final', async (
   assert.equal(f.draft().importedState, 'failed'); assert.equal(f.draft().importedCount, 0); assert.ok(f.final().job);
 });
 
-test('an eligible Final gets the free worker before another unstarted live Draft', async () => {
+test('an eligible Final gets the free worker while another historical live Draft stays unstarted', async () => {
   const f = fixture(); await f.startLegacyCapture(capture); await f.workflow.captureStopped(capture);
-  await f.startLegacyCapture(second); assert.equal(f.draft(second).job, undefined);
+  await f.startLegacyCapture(second, false); assert.equal(f.draft(second).job, undefined);
   await finishDraft(f);
   assert.ok(f.final().job); assert.equal(f.draft(second).job, undefined);
-  assert.equal(f.calls.filter(call => call.command === 'start_local_transcription')[1].args.workflowRole, 'final');
+  assert.equal(f.calls.filter(call => call.command === 'start_local_transcription')[0].args.workflowRole, 'final');
 });
 
 test('missed live Draft stays visibly skipped after stop and is never backfilled', async () => {
-  const f = fixture(); await startFinal(f); await f.startLegacyCapture(second); await f.workflow.captureStopped(second);
+  const f = fixture(); await startFinal(f); await f.startLegacyCapture(second, false); await f.workflow.captureStopped(second);
   assert.equal(f.draft(second).draftSkipped, true); assert.equal(f.draft(second).job, undefined);
-  await f.startLegacyCapture(third);
+  await f.startLegacyCapture(third, false);
   f.status(f.final(), { state: 'complete' }); await f.workflow.tick();
   assert.ok(f.final(second).job); assert.equal(f.draft(second).job, undefined); assert.equal(f.draft(third).job, undefined);
   assert.ok(!f.calls.some(call => call.command === 'start_local_transcription' && call.args.sessionDir === second.session_dir && call.args.workflowRole === 'live-draft'));
@@ -428,9 +459,9 @@ test('a duplicate stop cannot clear a failed Final start and silently retry it',
 test('reload during handoff hydrates saved text and does not repeat stop or start', async () => {
   const f = fixture(); await f.startLegacyCapture(capture); await f.workflow.captureStopped(capture);
   f.status(f.draft(), { state: 'stopped', segments: [segment()] }); f.reload(); await f.workflow.refreshAfterReload(null);
-  assert.equal(f.count('stop_local_transcription'), 1); assert.equal(f.count('start_local_transcription'), 2);
+  assert.equal(f.count('stop_local_transcription'), 1); assert.equal(f.count('start_local_transcription'), 1);
   assert.equal(f.draft().job.segments.length, 1); assert.ok(f.final().job);
-  await f.workflow.captureStopped(capture); assert.equal(f.stops.length, 1); assert.equal(f.count('start_local_transcription'), 2);
+  await f.workflow.captureStopped(capture); assert.equal(f.stops.length, 1); assert.equal(f.count('start_local_transcription'), 1);
 });
 
 test('interrupted capture requires audio recovery before automatic Final', async () => {
@@ -447,7 +478,7 @@ test('missing browser pointers rediscover native role jobs without starting or r
   f.status(f.draft(), { state: 'stopped', segments: [segment()] });
   f.workflow.state.runs = []; await f.workflow.refreshAfterReload(capture);
   assert.equal(f.runs().length, 2); assert.equal(f.draft().job.job_id, id);
-  assert.equal(f.count('start_local_transcription'), 1); assert.equal(f.count('resume_local_transcription'), 0);
+  assert.equal(f.count('start_local_transcription'), 0); assert.equal(f.count('resume_local_transcription'), 0);
   assert.equal(f.final().job, undefined);
 });
 
@@ -480,24 +511,12 @@ test('finishing a transcript skips retired speaker setup and processing', async 
   assert.ok(f.calls.every(call => !call.command.includes('speaker')));
 });
 
-test('stopping while native start is in flight never mistakes the started Draft for skipped', async () => {
-  const f = fixture(); let release; f.gateStarts(new Promise(resolve => { release = resolve; }));
-  const started = f.startLegacyCapture(capture);
-  for (let i = 0; i < 20 && !f.count('start_local_transcription'); i++) await Promise.resolve();
-  assert.equal(f.count('start_local_transcription'), 1);
-  await f.workflow.captureStopped(capture); assert.notEqual(f.draft().draftSkipped, true); assert.equal(f.final().job, undefined);
-  release(); await started; f.gateStarts(undefined); await f.workflow.tick();
-  assert.ok(f.draft().job); assert.equal(f.count('stop_local_transcription'), 1); assert.equal(f.final().job, undefined);
-  await finishDraft(f); assert.ok(f.final().job);
-});
-
 test('legacy roleless captures remain single-model and never gain an automatic Final', async () => {
   const oldPreferences = { profile: 'apex-20', languageMode: 'english', timing: 'during-recording' };
   const legacy = { capture, meetingId: 'legacy-meeting', recording: true, primary: true, preferences: oldPreferences };
   const f = fixture({ runs: [legacy] }); await f.startLegacyCapture(capture); await f.workflow.captureStopped(capture);
   assert.equal(f.runs().length, 1); assert.equal(f.runs()[0].role, undefined); assert.equal(f.runs()[0].preferences.languageMode, 'english');
-  assert.equal(f.count('start_local_transcription'), 1); assert.equal(f.count('stop_local_transcription'), 0);
-  assert.equal(f.calls.find(call => call.command === 'start_local_transcription').args.workflowRole, undefined);
+  assert.equal(f.count('start_local_transcription'), 0); assert.equal(f.count('stop_local_transcription'), 0);
 });
 
 test('manual reruns retain the selected model and separate workspace without creating a pair', async () => {
@@ -516,7 +535,7 @@ test('manual versions cannot hijack a paired capture when a duplicate stop arriv
     profile: 'apex-20', state: 'complete', segments: [segment('manual-segment')] };
   f.jobs.set(manual.job_id, manual); await f.workflow.adopt(manual, f.final().meetingId, false);
   await f.workflow.captureStopped(capture);
-  assert.equal(f.count('start_local_transcription'), 2); assert.equal(f.stops.length, 1);
+  assert.equal(f.count('start_local_transcription'), 1); assert.equal(f.stops.length, 1);
   assert.equal(f.draft().captureEnded, true); assert.equal(f.final().captureEnded, true);
   assert.equal(f.workflow.state.runs.find(run => run.job?.job_id === manual.job_id).role, undefined);
 });
@@ -543,82 +562,54 @@ test('a missed start event still creates only Trelis and processes saved audio o
   assert.equal(f.live().job.workflow_role, 'live-final'); assert.equal(f.count('stop_local_transcription'), 0);
 });
 
-test('fallback waits for actual Trelis exit and final checkpoint import, then creates a child version', async () => {
-  const f = fixture(); await f.workflow.captureStarted(capture); const live = f.live();
-  f.status(live, { segments: [segment()] }); await f.workflow.tick();
-  const primaryId = live.transcriptMeetingId;
-  await Promise.all([f.workflow.useApexFallback(live), f.workflow.useApexFallback(live)]);
-  assert.equal(f.runs().length, 2); assert.equal(f.count('stop_local_transcription'), 1);
-  assert.equal(f.fallback().job, undefined); assert.equal(live.pausedByUser, true);
-  f.status(live, { state: 'running', checkpoint_state: 'stopped', segments: [segment(), segment('tail')] }); await f.workflow.tick();
+test('an unstarted historical fallback never dispatches Apex', async () => {
+  const f = fixture();
+  await f.workflow.captureStarted(capture);
+  const live = f.live();
+  f.status(live, { state: 'stopped', segments: [segment()] });
+  await f.workflow.tick();
+  live.pausedByUser = true;
+  live.fallbackRequested = true;
+  f.workflow.state.runs.push({ capture, meetingId: live.meetingId, role: 'fallback', primary: false, recording: true,
+    preferences: { profile: 'apex-20', timing: 'during-recording', languageMode: 'hinglish' } });
+  f.reload();
+  await f.workflow.refreshAfterReload(capture);
   assert.equal(f.fallback().job, undefined);
-  f.failImport(live); f.status(live, { state: 'stopped' }); await f.workflow.tick();
-  assert.equal(f.fallback().job, undefined); f.failImport(live, false); await f.workflow.tick();
-  assert.equal(f.fallback().job.workflow_role, 'fallback'); assert.equal(f.fallback().primary, false);
-  f.status(f.fallback(), { segments: [segment('apex-own-id', 'Mira said seven notebooks.')] }); await f.workflow.tick();
-  assert.notEqual(f.fallback().transcriptMeetingId, primaryId);
-  assert.equal(live.transcriptMeetingId, primaryId); assert.equal(live.job.segments[0].text, segment().text);
-  assert.equal(f.bindings.get(primaryId), live.job.job_id);
-  const imported = f.calls.findLastIndex(call => call.command === 'import_local_transcription' && call.args.jobId === live.job.job_id);
-  const started = f.calls.findIndex(call => call.command === 'start_local_transcription' && call.args.workflowRole === 'fallback');
-  assert.ok(imported < started);
+  await f.workflow.retry(f.live());
+  assert.equal(f.count('start_local_transcription'), 1);
+  assert.equal(f.count('resume_local_transcription'), 1);
+  assert.equal(f.fallback().job, undefined);
 });
 
-test('Trelis start failure leaves recording intact and permits explicit fallback without a Trelis job', async () => {
-  const f = fixture(); f.failStart('live-final'); await f.workflow.captureStarted(capture);
-  assert.equal(f.live().job, undefined); assert.equal(f.live().recording, true);
-  await f.workflow.tick(); assert.equal(f.count('start_local_transcription'), 1);
-  await f.workflow.useApexFallback(f.live()); assert.ok(f.fallback().job);
-  assert.equal(f.count('stop_local_transcription'), 0);
-  await f.workflow.captureStopped(capture); assert.equal(f.fallback().recording, false);
-  assert.equal(f.count('stop_local_transcription'), 0); assert.equal(f.count('start_local_transcription'), 2);
-});
-
-test('fallback during an in-flight Trelis start waits and pauses the eventual job', async () => {
-  const f = fixture(); let release; f.gateStarts(new Promise(resolve => { release = resolve; }));
-  const started = f.workflow.captureStarted(capture);
-  for (let i = 0; i < 30 && !f.count('start_local_transcription'); i++) await Promise.resolve();
-  await f.workflow.useApexFallback(f.live()); await f.workflow.captureStopped(capture);
-  assert.equal(f.fallback().job, undefined); release(); await started; f.gateStarts(undefined); await f.workflow.tick();
-  assert.equal(f.count('stop_local_transcription'), 1); assert.equal(f.fallback().job, undefined);
-  f.status(f.live(), { state: 'stopped' }); await f.workflow.tick();
-  assert.ok(f.fallback().job); assert.equal(f.fallback().captureEnded, true);
-});
-
-test('fallback stop failures are visible, bounded, and repaired by an explicit fallback action', async () => {
-  const f = fixture(); await f.workflow.captureStarted(capture); f.failStops(1);
-  await f.workflow.useApexFallback(f.live()); await f.workflow.tick(); await f.workflow.tick();
-  assert.equal(f.count('stop_local_transcription'), 1); assert.match(f.live().stopError, /stop request failed/);
-  assert.equal(f.fallback().job, undefined); await f.workflow.useApexFallback(f.live());
-  assert.equal(f.count('stop_local_transcription'), 2);
-  f.status(f.live(), { state: 'stopped' }); await f.workflow.tick(); assert.ok(f.fallback().job);
-});
-
-test('reload preserves fallback choice, rehydrates checkpoints, and never resumes Trelis automatically', async () => {
-  const f = fixture(); await f.workflow.captureStarted(capture); await f.workflow.useApexFallback(f.live());
-  f.status(f.live(), { state: 'stopped', segments: [segment()] }); f.reload(); await f.workflow.refreshAfterReload(capture);
-  assert.equal(f.count('stop_local_transcription'), 1); assert.equal(f.count('start_local_transcription'), 2);
-  assert.equal(f.live().pausedByUser, true); assert.equal(f.live().importedCount, 1); assert.ok(f.fallback().job);
-  await f.workflow.captureStopped(capture); f.status(f.fallback(), { state: 'complete' }); await f.workflow.tick();
-  f.reload(); await f.workflow.refreshAfterReload(null); await f.workflow.tick();
-  assert.equal(f.count('resume_local_transcription'), 0); assert.equal(f.count('start_local_transcription'), 2);
+test('Trelis start failure preserves the recording and explicit retry uses the same route', async () => {
+  const f = fixture();
+  f.failStart('live-final');
+  await f.workflow.captureStarted(capture);
+  assert.equal(f.live().job, undefined);
+  assert.equal(f.live().recording, true);
+  await f.workflow.captureStopped(capture);
+  assert.equal(f.count('start_local_transcription'), 1);
+  f.failStart('live-final', false);
+  await f.workflow.retry(f.live());
+  assert.equal(f.live().job.profile, 'trelis-auto');
+  assert.equal(f.count('start_local_transcription'), 2);
 });
 
 test('native fallback rediscovery preserves roles and identities when browser pointers are missing', async () => {
-  const f = fixture(); await f.workflow.captureStarted(capture); await f.workflow.useApexFallback(f.live());
+  const f = fixture(); await f.workflow.captureStarted(capture); await f.seedHistoricalFallback();
   f.status(f.live(), { state: 'stopped' }); await f.workflow.tick();
   const id = f.fallback().job.job_id; f.workflow.state.runs = []; await f.workflow.refreshAfterReload(capture);
   assert.equal(f.runs().length, 2); assert.equal(f.live().pausedByUser, true); assert.equal(f.live().fallbackRequested, true);
   assert.equal(f.fallback().job.job_id, id); assert.equal(f.fallback().primary, false);
-  assert.equal(f.count('start_local_transcription'), 2); assert.equal(f.count('resume_local_transcription'), 0);
+  assert.equal(f.count('start_local_transcription'), 1); assert.equal(f.count('resume_local_transcription'), 0);
 });
 
 test('explicit Trelis retry waits for fallback checkpoint and resumes its original primary job', async () => {
   const f = fixture(); await f.workflow.captureStarted(capture); const id = f.live().job.job_id;
-  await f.workflow.useApexFallback(f.live()); f.status(f.live(), { state: 'stopped' }); await f.workflow.tick();
-  await assert.rejects(f.workflow.retry(f.live()), /Pause Apex/);
+  await f.seedHistoricalFallback(); f.status(f.live(), { state: 'stopped' }); await f.workflow.tick();
+  await assert.rejects(f.workflow.retry(f.live()), /Pause the historical Apex run/);
   assert.equal(f.live().pausedByUser, true); assert.equal(f.live().fallbackRequested, true);
-  await f.workflow.stopWorker(f.fallback()); await assert.rejects(f.workflow.retry(f.live()), /Pause Apex/);
+  await f.workflow.stopWorker(f.fallback()); await assert.rejects(f.workflow.retry(f.live()), /Pause the historical Apex run/);
   f.status(f.fallback(), { state: 'stopped', segments: [segment('fallback-tail')] }); await f.workflow.tick();
   await f.workflow.retry(f.live()); assert.equal(f.live().job.job_id, id);
   assert.equal(f.count('resume_local_transcription'), 1); assert.equal(f.fallback().pausedByUser, true);
@@ -646,7 +637,6 @@ test('interrupted Trelis capture requires recovery and never silently resumes a 
   const f = fixture(); await f.workflow.captureStarted(capture);
   f.status(f.live(), { state: 'failed', segments: [segment()], error: 'synthetic interrupted process' });
   f.reload(); await f.workflow.refreshAfterReload(null); assert.equal(f.live().needsRecovery, true);
-  await assert.rejects(f.workflow.useApexFallback(f.live()), /Recover/);
   await f.workflow.captureStopped(capture); assert.equal(f.live().needsRecovery, false);
   assert.equal(f.count('resume_local_transcription'), 0); await f.workflow.retry(f.live());
   assert.equal(f.count('resume_local_transcription'), 1); assert.equal(f.count('start_local_transcription'), 1);
@@ -722,18 +712,17 @@ test('rendered transcription controls respect running jobs and live profile avai
   await f.workflow.captureStarted(second); await f.workflow.captureStopped(second);
   f.status(f.live(second), { state: 'failed' }); await f.workflow.tick();
   const props = { sessionDir: second.session_dir, meetingId: f.live(second).meetingId };
-  const render = (panelProps = props, profiles = [{ id: 'trelis-10', available: true }]) => {
-    let hook = 0;
+  const render = (panelProps = props, profiles) => {
+    if (profiles) f.workflow.configureProfiles(profiles);
     const panel = { exports: {}, require: id => {
-      if (id === 'react') return { ...React, useEffect: () => {}, useState: initial => [
-        hook++ === 0 ? profiles : initial, () => {},
-      ] };
+      if (id === 'react') return { ...React, useEffect: () => {}, useState: initial => [initial, () => {}] };
       if (id === '@tauri-apps/api/core') return { invoke: () => { throw new Error('render must not invoke native commands'); } };
       if (id === 'next/navigation') return { useRouter: () => ({ push: () => {} }) };
       if (id === '@/components/ui/button') return { Button: buttonProps => React.createElement('button', buttonProps) };
       if (id === '@/contexts/LocalWorkflowContext') return { useLocalWorkflow: () => ({ state: f.workflow.state, workflow: f.workflow }) };
       if (id === '@/contexts/RecordingStateContext') return { useRecordingState: () => ({ isRecording: false }) };
-      if (id === '@/lib/local-transcription-workflow') return context.exports;
+      if (id === '@/lib/local-transcription-workflow') return workflowExports;
+      if (id === '@/lib/local-transcription-languages') return languages;
       return require(id);
     } };
     vm.runInNewContext(panelCompiled.outputText, panel);
@@ -745,13 +734,13 @@ test('rendered transcription controls respect running jobs and live profile avai
     return !/\bdisabled=/.test(match[0]);
   };
   let html = render();
-  assert.equal(enabled(html, 'Retry Trelis'), true);
+  assert.equal(enabled(html, 'Retry transcription'), true);
   assert.equal(enabled(html, 'Create another version'), true);
   const pending = f.live(second).job; delete f.live(second).job;
   html = render(); assert.match(html, /Audio is saved\. Preparing transcription\./);
   f.live(second).job = pending;
   await f.workflow.captureStarted(third);
-  html = render(); assert.equal(enabled(html, 'Retry Trelis'), false);
+  html = render(); assert.equal(enabled(html, 'Retry transcription'), false);
   assert.equal(enabled(html, 'Create another version'), false);
   delete f.live(second).job;
   assert.match(render(), /Waiting for another transcription to finish/);
@@ -776,14 +765,14 @@ test('adopting a durable fallback cannot bind it as the primary transcript', asy
 });
 
 test('rediscovery does not pause Trelis that was explicitly resumed after fallback', async () => {
-  const f = fixture(); await f.workflow.captureStarted(capture); await f.workflow.useApexFallback(f.live());
+  const f = fixture(); await f.workflow.captureStarted(capture); await f.seedHistoricalFallback();
   f.status(f.live(), { state: 'stopped' }); await f.workflow.tick();
   f.status(f.fallback(), { state: 'complete' }); await f.workflow.tick(); await f.workflow.retry(f.live());
   const stopCount = f.count('stop_local_transcription'); f.workflow.state.runs = [];
   await f.workflow.refreshAfterReload(capture);
   assert.equal(f.live().job.state, 'running'); assert.notEqual(f.live().fallbackRequested, true);
   assert.notEqual(f.live().pausedByUser, true); assert.equal(f.count('stop_local_transcription'), stopCount);
-  assert.equal(f.count('start_local_transcription'), 2); assert.equal(f.count('resume_local_transcription'), 1);
+  assert.equal(f.count('start_local_transcription'), 1); assert.equal(f.count('resume_local_transcription'), 1);
 });
 
 test('chunk preferences default to 10 and persist each valid Trelis duration', () => {
@@ -804,10 +793,8 @@ test('new live calls use automatic windows despite fixed saved replay preference
     const id = f.live().job.job_id; assert.equal(f.live().job.profile, 'trelis-auto');
     assert.equal(f.workflow.state.preferences.profile, profile);
     f.workflow.setPreferences({ profile: 'trelis-20', languageMode: 'hinglish', timing: 'during-recording' });
-    await f.workflow.useApexFallback(f.live()); f.status(f.live(), { state: 'stopped' }); await f.workflow.tick();
-    assert.equal(f.fallback().job.profile, 'apex-20'); assert.equal(f.fallback().job.final_profile, 'trelis-auto');
-    assert.equal(f.calls.find(call => call.args.workflowRole === 'fallback').args.finalProfile, 'trelis-auto');
-    f.status(f.fallback(), { state: 'complete' }); await f.workflow.tick();
+    await f.workflow.stopWorker(f.live()); f.status(f.live(), { state: 'stopped' }); await f.workflow.tick();
+    assert.equal(f.count('start_local_transcription'), 1);
     await f.workflow.retry(f.live()); await f.workflow.captureStopped(capture);
     assert.equal(f.live().job.job_id, id); assert.equal(f.live().job.profile, 'trelis-auto');
   }
@@ -874,11 +861,12 @@ test('manual versions preserve all chosen Trelis durations without rewriting his
 
 test('fallback-only native recovery restores selected final duration while old fallback remains20', async () => {
   for (const finalProfile of ['trelis-auto', 'trelis-5', 'trelis-10', 'trelis-20', undefined]) {
-    const f = fixture({ preferences: { profile: 'trelis-10' } });
+    const f = fixture({ preferences: { profile: 'trelis-10', languageMode: 'ja' } });
     const job = { job_id: 'fallback-only', session_dir: capture.session_dir, capture_session_id: capture.session_id,
       profile: 'apex-20', final_profile: finalProfile, workflow_role: 'fallback', state: 'complete', segments: [] };
     f.jobs.set(job.job_id, job); await f.workflow.refreshAfterReload(capture);
     assert.equal(f.live().preferences.profile, finalProfile ?? 'trelis-20');
+    assert.equal(f.live().preferences.languageMode, 'hinglish');
     assert.equal(f.live().pausedByUser, true); assert.equal(f.count('start_local_transcription'), 0);
     await f.workflow.retry(f.live()); assert.equal(f.live().job.profile, finalProfile ?? 'trelis-20');
   }
@@ -889,5 +877,257 @@ test('legacy dual-pass creation keeps a saved Trelis final duration and Apex dra
     preferences: { profile: 'apex-20', languageMode: 'hinglish', timing: 'during-recording' }, finalProfile: 'trelis-10' }] });
   await f.workflow.captureStarted(capture);
   assert.equal(f.draft().preferences.profile, 'apex-20'); assert.equal(f.final().preferences.profile, 'trelis-10');
-  await f.workflow.captureStopped(capture); await finishDraft(f); assert.equal(f.final().job.profile, 'trelis-10');
+  await f.workflow.captureStopped(capture);
+  assert.equal(f.draft().job, undefined); assert.equal(f.final().job.profile, 'trelis-10');
+});
+
+test('explicit language choices route to Trelis, Nemotron, and each supported non-Hindi Indic language', () => {
+  const expectedLanguages = {
+    'trelis-10': ['hinglish', 'english', 'hindi'],
+    'nemotron-20': ['ar', 'bg', 'cs', 'da', 'de', 'es', 'et', 'fi', 'fr', 'hr', 'hu', 'it', 'ja', 'ko', 'nb', 'nl', 'pl', 'pt', 'ro', 'ru', 'sk', 'sv', 'tr', 'uk', 'vi', 'zh'],
+    'indicconformer-20': ['as', 'bn', 'brx', 'doi', 'gu', 'kn', 'ks', 'kok', 'mai', 'ml', 'mni', 'mr', 'ne', 'or', 'pa', 'sa', 'sat', 'sd', 'ta', 'te', 'ur'],
+  };
+  assert.deepEqual(Object.keys(languages.LOCAL_TRANSCRIPTION_LANGUAGES).sort(), Object.values(expectedLanguages).flat().sort());
+  for (const [profile, modes] of Object.entries(expectedLanguages)) {
+    for (const languageMode of modes) assert.equal(readPreferences({ languageMode }).profile, profile);
+  }
+});
+
+test('IndicConformer waits for capture to finish and keeps the language chosen at start', async () => {
+  const f = fixture();
+  f.workflow.setPreferences({ languageMode: 'ur' });
+  await f.workflow.captureStarted(capture);
+  assert.equal(f.final().recording, true);
+  assert.equal(f.count('start_local_transcription'), 0);
+  f.workflow.setPreferences({ languageMode: 'hindi' });
+  await Promise.all([f.workflow.captureStopped(capture), f.workflow.captureStopped(capture)]);
+  const result = f.calls.find(call => call.command === 'start_local_transcription').args;
+  assert.equal(result.workflowRole, 'final');
+  assert.equal(result.profile, 'indicconformer-20');
+  assert.equal(result.languageMode, 'ur');
+  assert.equal(f.count('start_local_transcription'), 1);
+  assert.equal(f.runs().length, 1);
+});
+
+test('switching language preserves the configured Trelis chunk length', async () => {
+  const f = fixture({ preferences: { profile: 'trelis-5', languageMode: 'english' } });
+  const choose = languageMode => f.workflow.setPreferences({ ...f.workflow.state.preferences, languageMode });
+  choose('es');
+  assert.equal(f.workflow.state.preferences.profile, 'nemotron-20');
+  f.reload();
+  choose('hindi');
+  assert.equal(f.workflow.state.preferences.profile, 'trelis-5');
+  await f.workflow.captureStarted(capture);
+  const start = f.calls.find(call => call.command === 'start_local_transcription').args;
+  assert.equal(start.profile, 'trelis-auto');
+  assert.equal(f.workflow.state.preferences.trelisChunkProfile, 'trelis-5');
+  assert.equal(start.languageMode, 'hindi');
+});
+
+test('Nemotron starts and drains one live job for Japanese, German, and French', async () => {
+  for (const languageMode of ['ja', 'de', 'fr']) {
+    const f = fixture();
+    f.workflow.setPreferences({ ...f.workflow.state.preferences, languageMode });
+    await f.workflow.captureStarted(capture);
+    const live = f.live();
+    assert.equal(live.job.profile, 'nemotron-20');
+    const start = f.calls.find(call => call.command === 'start_local_transcription').args;
+    assert.equal(start.languageMode, languageMode);
+    assert.equal(start.finalProfile, undefined);
+    await f.workflow.captureStopped(capture);
+    assert.equal(f.live().job.job_id, live.job.job_id);
+    assert.equal(f.count('start_local_transcription'), 1);
+    assert.equal(f.count('stop_local_transcription'), 0);
+    assert.ok(!f.workflow.state.profiles.some(profile => profile.id === 'apex-20'));
+  }
+});
+
+test('a failed setup refresh keeps the last reported adaptive Trelis cadence', async () => {
+  const f = fixture();
+  await f.workflow.prepareProfiles();
+  f.gateProfiles(Promise.reject(new Error('temporary runtime read failure')));
+  await f.workflow.prepareProfiles(true);
+  await f.workflow.captureStarted(capture);
+  assert.equal(f.live().job.profile, 'trelis-auto');
+  assert.match(f.workflow.state.profileError, /temporary runtime read failure/);
+});
+
+test('missing Nemotron language assets defer the selected route until recording finishes', async () => {
+  const f = fixture();
+  f.workflow.configureProfiles([
+    { id: 'nemotron-20', available: true, recommended_timing: 'during-recording',
+      live_replay_supported: true, available_language_modes: ['ja'] },
+  ]);
+  f.workflow.setPreferences({ ...f.workflow.state.preferences, languageMode: 'de' });
+  await f.workflow.captureStarted(capture);
+  assert.equal(f.final().preferences.profile, 'nemotron-20');
+  assert.equal(f.count('start_local_transcription'), 0);
+  await f.workflow.captureStopped(capture);
+  const start = f.calls.find(call => call.command === 'start_local_transcription').args;
+  assert.equal(start.profile, 'nemotron-20');
+  assert.equal(start.languageMode, 'de');
+  assert.equal(start.workflowRole, 'final');
+});
+
+const settleDetection = async workflow => {
+  await new Promise(resolve => setImmediate(resolve));
+  await workflow.tick();
+};
+
+test('Auto is opt-in, persists independently of the manual language, and joins duplicate capture events', async () => {
+  const f = fixture();
+  assert.equal(f.workflow.state.preferences.detectLanguage, undefined);
+  f.workflow.setPreferences({ detectLanguage: true, languageMode: 'ja', trelisChunkProfile: 'trelis-5' });
+  f.reload();
+  assert.equal(f.workflow.state.preferences.detectLanguage, true);
+  assert.equal(f.workflow.state.preferences.languageMode, 'ja');
+  let resolveDetection;
+  const pending = new Promise(resolve => { resolveDetection = resolve; });
+  f.detect(() => pending);
+  await Promise.all([f.workflow.captureStarted(capture), f.workflow.captureStarted(capture), f.workflow.tick()]);
+  const run = f.runs()[0];
+  assert.equal(run.languageDetection.state, 'detecting');
+  assert.equal(f.count('detect_local_recording_language'), 1);
+  assert.equal(f.count('start_local_transcription'), 0);
+  assert.ok(run.meetingId, 'notes open while the asynchronous detector waits');
+
+  f.workflow.setPreferences({ detectLanguage: false, languageMode: 'de' });
+  resolveDetection({ state: 'detected', language: 'en' });
+  await settleDetection(f.workflow);
+  assert.equal(run.languageDetection.language, 'english');
+  assert.equal(run.job.profile, 'trelis-auto');
+  assert.equal(run.preferences.trelisChunkProfile, 'trelis-5');
+  assert.equal(f.workflow.state.preferences.languageMode, 'de');
+  assert.equal(f.calls.find(call => call.command === 'start_local_transcription').args.languageMode, 'english');
+  await f.workflow.captureStopped(capture);
+  f.reload();
+  await f.workflow.refreshAfterReload(null);
+  assert.equal(f.count('detect_local_recording_language'), 1);
+  assert.equal(f.count('start_local_transcription'), 1);
+});
+
+test('Auto lets Finish save the note before detection resolves and routes Hindi and Indic explicitly', async () => {
+  for (const [detected, language, profile] of [['hi', 'hindi', 'trelis-auto'], ['ta', 'ta', 'indicconformer-20']]) {
+    const f = fixture({ preferences: { detectLanguage: true } });
+    let resolveDetection;
+    const pending = new Promise(resolve => { resolveDetection = resolve; });
+    f.detect(() => pending);
+    await f.workflow.captureStarted(capture);
+    await Promise.all([f.workflow.captureStopped(capture), f.workflow.captureStopped(capture)]);
+    assert.equal(f.stops.length, 1);
+    assert.equal(f.runs()[0].recording, false);
+    assert.equal(f.count('start_local_transcription'), 0);
+    resolveDetection({ state: 'detected', language: detected });
+    await settleDetection(f.workflow);
+    const start = f.calls.find(call => call.command === 'start_local_transcription').args;
+    assert.equal(start.profile, profile);
+    assert.equal(start.languageMode, language);
+    assert.equal(f.count('start_local_transcription'), 1);
+  }
+});
+
+test('Auto rejoins a saved pending capture after reload and nominates the live Nemotron route', async () => {
+  const pendingRun = { capture, meetingId: 'meeting-1', primary: true, recording: true, role: 'live-final',
+    languageDetection: { state: 'detecting' }, preferences: readPreferences({ detectLanguage: true }) };
+  const f = fixture({ preferences: { detectLanguage: true }, runs: [pendingRun], currentSession: capture.session_id });
+  f.detect(async sessionDir => {
+    assert.equal(sessionDir, capture.session_dir);
+    return { state: 'detected', language: 'fr' };
+  });
+  await f.workflow.refreshAfterReload(capture);
+  await settleDetection(f.workflow);
+  assert.equal(f.count('detect_local_recording_language'), 1);
+  assert.equal(f.count('start_local_transcription'), 1);
+  assert.equal(f.live().job.profile, 'nemotron-20');
+  assert.equal(f.live().preferences.languageMode, 'fr');
+  assert.equal(f.live().meetingId, 'meeting-1');
+});
+
+test('Auto preserves an unresolved recording for one pinned recovery, without guessing or changing the default', async () => {
+  for (const detection of [
+    async () => ({ state: 'unresolved', reason: 'insufficient_speech' }),
+    async () => ({ state: 'detected', language: 'af' }),
+    async () => ({ state: 'detected', language: 'hinglish' }),
+    async () => { throw Error('Detector executable could not run at C:\\private\\runtime'); },
+  ]) {
+    const f = fixture({ preferences: { detectLanguage: true, languageMode: 'ja' } });
+    f.detect(detection);
+    await f.workflow.captureStarted(capture);
+    await f.workflow.captureStopped(capture);
+    await settleDetection(f.workflow);
+    f.reload();
+    await f.workflow.refreshAfterReload(null);
+    const run = f.runs()[0];
+    assert.equal(run.languageDetection.state, 'unresolved');
+    assert.doesNotMatch(run.languageDetection.reason, /private/);
+    assert.equal(f.count('detect_local_recording_language'), 1);
+    assert.equal(f.count('start_local_transcription'), 0);
+    assert.ok(run.meetingId);
+    await assert.rejects(f.workflow.chooseRecordingLanguage(run, 'bn'), /Bengali needs setup/);
+    await f.workflow.chooseRecordingLanguage(run, 'hindi');
+    assert.equal(run.languageDetection.state, 'manual');
+    assert.equal(f.workflow.state.preferences.detectLanguage, true);
+    assert.equal(f.workflow.state.preferences.languageMode, 'ja');
+    assert.equal(f.calls.find(call => call.command === 'start_local_transcription').args.languageMode, 'hindi');
+    assert.equal(f.count('start_local_transcription'), 1);
+  }
+});
+
+test('Auto reports the detected language when its model is missing and keeps other sessions pinned', async () => {
+  const f = fixture({ preferences: { detectLanguage: true } });
+  f.detect(async () => ({ state: 'detected', language: 'bn' }));
+  await f.workflow.captureStarted(capture);
+  await f.workflow.captureStopped(capture);
+  await settleDetection(f.workflow);
+  assert.equal(f.runs()[0].languageDetection.suggestedLanguage, 'bn');
+  assert.match(f.runs()[0].languageDetection.reason, /Bengali needs setup/);
+  assert.equal(f.count('start_local_transcription'), 0);
+
+  f.workflow.setPreferences({ languageMode: 'de' });
+  await f.workflow.captureStarted(second);
+  assert.equal(f.live(second).job.profile, 'nemotron-20');
+  assert.equal(f.count('detect_local_recording_language'), 1);
+  assert.equal(f.calls.find(call => call.command === 'start_local_transcription').args.languageMode, 'de');
+});
+
+test('Auto waits for saved-audio recovery after an interruption and discards the stale detector result', async () => {
+  const f = fixture({ preferences: { detectLanguage: true } });
+  let resolveOld;
+  const firstDetection = new Promise(resolve => { resolveOld = resolve; });
+  f.detect(() => firstDetection);
+  await f.workflow.captureStarted(capture);
+  await f.workflow.captureInterrupted(capture, 'test capture interruption');
+  resolveOld({ state: 'detected', language: 'en' });
+  await settleDetection(f.workflow);
+  assert.equal(f.runs()[0].needsRecovery, true);
+  assert.equal(f.runs()[0].languageDetection.state, 'detecting');
+  assert.equal(f.count('start_local_transcription'), 0);
+
+  f.detect(async () => ({ state: 'detected', language: 'de' }));
+  await f.workflow.captureStopped(capture);
+  await settleDetection(f.workflow);
+  assert.equal(f.runs()[0].needsRecovery, false);
+  assert.equal(f.count('detect_local_recording_language'), 2);
+  assert.equal(f.count('start_local_transcription'), 1);
+  assert.equal(f.calls.find(call => call.command === 'start_local_transcription').args.languageMode, 'de');
+});
+
+test('native capture recovery is required before Auto can retry detection or start transcription', async () => {
+  const f = fixture({ preferences: { detectLanguage: true } });
+  f.detect(async () => ({ state: 'unresolved', reason: 'capture_needs_recovery' }));
+  await f.workflow.captureStopped(capture);
+  await settleDetection(f.workflow);
+  const run = f.runs()[0];
+  assert.equal(run.needsRecovery, true);
+  assert.match(run.error, /Saved audio recovery/);
+  assert.equal(f.count('start_local_transcription'), 0);
+  await assert.rejects(f.workflow.chooseRecordingLanguage(run, 'english'), /no longer waiting/);
+  await f.workflow.tick();
+  assert.equal(f.count('detect_local_recording_language'), 1);
+
+  f.detect(async () => ({ state: 'detected', language: 'en' }));
+  await f.workflow.captureStopped(capture);
+  await settleDetection(f.workflow);
+  assert.equal(f.count('detect_local_recording_language'), 2);
+  assert.equal(f.count('start_local_transcription'), 1);
 });

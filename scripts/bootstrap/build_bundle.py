@@ -26,16 +26,17 @@ REPO = Path(__file__).resolve().parents[2]
 MAX_PART = 1500 * 1024 * 1024
 MAX_INSTALLER = 512 * 1024 * 1024
 MAX_SETUP_WORKER = 1024 * 1024
+SHERPA_PYTHON = "@PACKAGE@/sherpa-venv/Scripts/python.exe"
 SETUP_WORKER_FILES = (
     "models.json",
     "sttbench/__init__.py",
     "sttbench/runtime/__init__.py",
     "sttbench/runtime/api.py",
     "sttbench/runtime/assets.py",
+    "sttbench/runtime/sherpa.py",
     "sttbench/runtime/direct_openvino.py",
     "sttbench/runtime/direct_openvino_assets.py",
 )
-CPU_SHA = "f9ec6c52a2e949b62ab51fa21d0d497958f9e41c3010c157c4e42932d5316f3c"
 APP_SHA = "15de3ba739bafe69a370f7d4a7e98458ca23716a07c7b5540915bf224bed4644"
 
 
@@ -50,6 +51,10 @@ def read(path):
 def digest(path):
     with Path(path).open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def registry_sha256():
+    return digest(REPO / "stt_lab/models.json")
 
 
 def safe_name(name):
@@ -216,6 +221,80 @@ def archive(sources, folder, identity, limit=MAX_PART):
     return manifest
 
 
+def add_sherpa_runtime(sources, executable):
+    """Package the tested CPU wheels for the private CPython 3.12 x64 venv."""
+    python = Path(executable).resolve(strict=True)
+    code = ("import json,sys,struct,sherpa_onnx,numpy,scipy,importlib.metadata as m;"
+            "print(json.dumps({'version':list(sys.version_info[:2]),'platform':sys.platform,"
+            "'bits':struct.calcsize('P')*8,'site':str(m.distribution('sherpa-onnx').locate_file('')),"
+            "'packages':{n:m.version(n) for n in ('sherpa-onnx','sherpa-onnx-core','scipy','numpy')}}))")
+    info = json.loads(subprocess.check_output([str(python), "-I", "-B", "-c", code], text=True))
+    expected = {"sherpa-onnx":"1.13.5", "sherpa-onnx-core":"1.13.5", "numpy":"2.2.6", "scipy":"1.15.3"}
+    if (info["version"] != [3, 12] or info["platform"] != "win32" or info["bits"] != 64
+            or info["packages"] != expected):
+        raise ValueError("Use the tested Windows x64 CPython 3.12 Sherpa environment")
+    site = Path(info["site"]).resolve(strict=True)
+    sources.add("setup/sherpa-packages.json", data=encoded(expected))
+    package_prefix = "sherpa-venv/Lib/site-packages/"
+    components = ["sherpa_onnx", "numpy", "numpy.libs", "scipy", "scipy.libs"]
+    components.extend(name.replace("-", "_") + "-" + version + ".dist-info" for name, version in expected.items())
+    for component in components:
+        folder = site / component
+        if not folder.is_dir():
+            raise ValueError("Missing Sherpa runtime component: " + component)
+        sources.tree(folder, package_prefix + component, skip=("__pycache__",))
+    core_data = site / "sherpa_onnx_core-1.13.5.data"
+    if core_data.is_dir():
+        sources.tree(core_data, package_prefix + core_data.name)
+    for entry in list(sources):
+        if entry.startswith(package_prefix) and entry.endswith("/direct_url.json"):
+            del sources[entry]
+    return SHERPA_PYTHON
+
+
+def collect_language_models(sources, runtime, registry):
+    """One copy per checked model file, including shared tokens and multilingual weights."""
+    families = ("nemotron", "indicconformer")
+    interpreters = {runtime["models"][family]["python_executable"] for family in families}
+    if len(interpreters) != 1:
+        raise ValueError("Use one shared CPU Sherpa environment for both model families")
+    interpreter = add_sherpa_runtime(sources, interpreters.pop())
+    configs = {}
+    for model in families:
+        family = runtime["models"][model]
+        supported = next(spec["language_modes"] for spec in registry["models"] if spec["id"] == model)
+        if set(family["languages"]) != set(supported):
+            raise ValueError("Complete setup requires all language receipts for " + model)
+        config = {"backend":"sherpa_onnx", "python_executable":interpreter, "languages":{}}
+        if "threads" in family:
+            config["threads"] = family["threads"]
+        for code in supported:
+            entry = family["languages"][code]
+            root = Path(entry["artifact_path"]).resolve(strict=True)
+            roles = ("tokens", "encoder", "decoder", "joiner") if model == "nemotron" else ("tokens", "model")
+            if set(entry["files"]) != set(roles) or set(entry["sha256"]) != set(roles):
+                raise ValueError("Invalid model receipt for " + code)
+            files = {}
+            for role in roles:
+                path = (root / entry["files"][role]).resolve(strict=True)
+                if not path.is_relative_to(root):
+                    raise ValueError("Model receipt leaves its directory")
+                relative = safe_name(path.relative_to(root).as_posix())
+                target = "models/" + model + "/" + relative
+                sha = entry["sha256"][role]
+                if not re.fullmatch(r"[0-9a-f]{64}", sha):
+                    raise ValueError("Invalid model checksum")
+                if target not in sources:
+                    sources.add(target, path, expected=sha)
+                elif sources[target].expected != sha or sources[target].path != path:
+                    raise ValueError("Conflicting model receipts for " + target)
+                files[role] = relative
+            config["languages"][code] = {key:entry[key] for key in ("sha256", "source_url", "source_revision") if key in entry}
+            config["languages"][code].update(artifact_path="@PACKAGE@/models/" + model, files=files)
+        configs[model] = config
+    return configs
+
+
 def collect(runtime, base, inputs):
     """Explicit component allowlist. Never recurse over the user's data root."""
     sources = Sources()
@@ -246,7 +325,8 @@ def collect(runtime, base, inputs):
     versions = json.loads(subprocess.check_output([runtime["python_executable"], "-I", "-B", "-c", code], text=True))
     sources.add("setup/packages.json", data=encoded(versions))
     registry = read(REPO / "stt_lab/models.json")
-    trelis, apex = runtime["models"]["trelis"], runtime["models"]["apex"]
+    trelis = runtime["models"]["trelis"]
+    multilingual = collect_language_models(sources, runtime, registry)
     original = Path(trelis["artifact_path"])
     manifest = read(original / "artifact-manifest.json")
     selected = next(m for m in registry["models"] if m["id"] == "trelis")
@@ -267,36 +347,10 @@ def collect(runtime, base, inputs):
     receipt["export_manifest_sha256"] = hashlib.sha256(sanitized_export).hexdigest()
     sources.add("models/trelis/openvino/export-complete.json", data=sanitized_export)
     sources.add("models/trelis/openvino/conversion-provenance.json", data=encoded(receipt))
-    binary = Path(apex["artifact_path"])
-    provenance = read(str(binary) + ".provenance.json")
-    public_provenance = {k: provenance[k] for k in ("source_repo_id", "source_revision", "source_sha256", "output_sha256")}
-    public_provenance["converter"] = {k: provenance["converter"][k] for k in ("name", "revision", "sha256")}
-    if "quantization" in provenance:
-        # Retain public conversion metadata, never the original command paths.
-        q = provenance["quantization"]
-        public_provenance["quantization"] = {k: v for k, v in q.items() if k in ("type", "format", "revision", "sha256")} if isinstance(q, dict) else q
-    sources.add("models/apex/model.bin", binary, expected=provenance["output_sha256"])
-    sources.add("models/apex/model.bin.provenance.json", data=encoded(public_provenance))
     sources.add("models/silero/silero_vad.onnx", runtime["speech_gate"]["model_path"], expected=runtime["speech_gate"]["model_sha256"])
     sources.tree(REPO / "stt_lab/sttbench", "worker/sttbench", skip=("__pycache__",))
     sources.add("worker/models.json", REPO / "stt_lab/models.json")
-    sources.add("worker/worker.py", data=b"import runpy\nrunpy.run_module('sttbench.local_worker', run_name='__main__')\n")
-    if digest(inputs / "whisper-bin-x64.zip") != CPU_SHA:
-        raise ValueError("Portable Apex archive differs from pinned official release")
-    with zipfile.ZipFile(inputs / "whisper-bin-x64.zip") as zipped:
-        for entry in zipped.infolist():
-            if entry.is_dir():
-                continue
-            name = PurePosixPath(entry.filename).name
-            if name.lower() == "whisper-cli.exe" or name.lower().endswith(".dll"):
-                sources.add("tools/whisper-cpu/" + name, data=zipped.read(entry))
-    if "tools/whisper-cpu/whisper-cli.exe" not in sources:
-        raise ValueError("Portable Apex binary missing")
-    sources.add("tools/whisper-cpu/LICENSE", inputs / "whisper-LICENSE")
-    for name in ("vcruntime140.dll", "vcruntime140_1.dll"):
-        if "tools/whisper-cpu/" + name not in sources:
-            sources.add("tools/whisper-cpu/" + name, base / name)
-    sources.add("tools/whisper-cpu/msvcp140.dll", inputs / "msvcp140.dll")
+    sources.add("worker/worker.py", data=b"import runpy, sys\nfrom pathlib import Path\nsys.path.insert(0,str(Path(__file__).resolve().parent))\nrunpy.run_module('sttbench.local_worker', run_name='__main__')\n")
     sources.add("python/msvcp140.dll", inputs / "msvcp140.dll")
     # App, Microsoft runtime and licenses have an explicit acquisition/verification
     # step in prepare-inputs.ps1. Recheck their identity before archiving.
@@ -315,15 +369,15 @@ def collect(runtime, base, inputs):
     sources.add("setup/Silero-LICENSE", inputs / "Silero-LICENSE")
     sources.add("setup/THIRD-PARTY.md", Path(__file__).with_name("THIRD-PARTY.md"))
     sources.add("setup/LICENSE.md", REPO / "LICENSE.md")
-    sources.add("setup/Apex-model-card.md", inputs / "Apex-model-card.md")
+    for name in ("OpenMDW-1.1.txt", "IndicConformer-model-card.md"):
+        sources.add("setup/" + name, inputs / name)
     config = {"version": 1, "python_executable": "@PACKAGE@/env/Scripts/python.exe", "worker_script": "@PACKAGE@/worker/worker.py",
-              "registry_path": "@PACKAGE@/worker/models.json", "worker_source_id": "bundled-0.8.8",
+              "registry_path": "@PACKAGE@/worker/models.json", "worker_source_id": "bundled-" + source_app_version(),
               "summaries_enabled": False, "network_inference": False, "models": {}}
     allowed = ("threads", "timestamps", "timeout_seconds", "backend", "dtype", "device", "num_beams", "max_new_tokens")
-    for name, spec in (("trelis", trelis), ("apex", apex)):
-        config["models"][name] = {k: spec[k] for k in allowed if k in spec}
+    config["models"].update(multilingual)
+    config["models"]["trelis"] = {k: trelis[k] for k in allowed if k in trelis}
     config["models"]["trelis"].update(artifact_path="@PACKAGE@/models/trelis/source", export_path="@PACKAGE@/models/trelis/openvino", cache_dir="@PACKAGE@/cache/openvino")
-    config["models"]["apex"].update(artifact_path="@PACKAGE@/models/apex/model.bin", executable="@PACKAGE@/tools/whisper-cpu/whisper-cli.exe", work_dir="@PACKAGE@/cache/apex", device="cpu")
     config["speech_gate"] = {**runtime["speech_gate"], "model_path": "@PACKAGE@/models/silero/silero_vad.onnx"}
     sources.add("setup/runtime-template.json", data=encoded(config))
     return sources
@@ -346,10 +400,9 @@ def embed_msvc(manifest, folder, inputs):
             sha = digest(dll)
             if verified["msvc/" + dll.name]["sha256"] != sha:
                 raise ValueError("Microsoft redistributable changed: " + dll.name)
-            for prefix in ("python/", "tools/whisper-cpu/"):
-                name = prefix + safe_name(dll.name)
-                zipped.write(dll, name)
-                files.append({"path": name, "size": dll.stat().st_size, "sha256": sha})
+            name = "python/" + safe_name(dll.name)
+            zipped.write(dll, name)
+            files.append({"path": name, "size": dll.stat().st_size, "sha256": sha})
         if len(files) < 20 or not any(f['path'] == 'python/msvcp140_1.dll' for f in files):
             raise ValueError("Complete Microsoft CRT redistributable is missing")
         payload = encoded({"schema": 1, "files": files})
@@ -469,6 +522,9 @@ def main():
         raise ValueError("Build output already exists; choose a new identity")
     if args.reuse_bundle:
         manifest = read(args.reuse_bundle)
+        if (manifest.get("speech_registry_sha256") != registry_sha256()
+                or manifest.get("sherpa_python") != SHERPA_PYTHON):
+            raise ValueError("A multilingual setup needs fresh payload parts or a verified multilingual bundle")
         manifest["payload_id"] = manifest.get("payload_id", manifest["id"])
         manifest["id"] = identity
         folder.mkdir(parents=True)
@@ -476,6 +532,9 @@ def main():
     else:
         sources = collect(read(args.runtime), args.python_base, args.inputs)
         manifest = archive(sources, folder, identity)
+        manifest["speech_families"] = ["trelis", "nemotron", "indicconformer"]
+        manifest["speech_registry_sha256"] = registry_sha256()
+        manifest["sherpa_python"] = SHERPA_PYTHON
         file_count = len(sources)
     embed_msvc(manifest, folder, args.inputs)
     compile_setup(manifest, folder, app_installer=args.app_installer, update_feed=args.update_feed,

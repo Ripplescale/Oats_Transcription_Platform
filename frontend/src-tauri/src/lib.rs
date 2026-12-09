@@ -42,6 +42,7 @@ pub mod config;
 pub mod local_workspace;
 pub mod local_transcription;
 mod bundled_asr_runtime;
+mod language_id_assets;
 mod storage_retention;
 pub mod console_utils;
 pub mod database;
@@ -633,6 +634,9 @@ pub fn run() {
             audio::recording_commands::delete_recoverable_capture,
             audio::recording_commands::restart_after_capture_failure,
             local_transcription::get_local_stt_profiles,
+            local_transcription::detect_local_recording_language,
+            language_id_assets::get_local_language_detection_ready,
+            language_id_assets::prepare_local_language_detection,
             local_transcription::ensure_capture_meeting,
             local_transcription::get_speaker_job_status,
             audio::recording_commands::get_active_capture,
@@ -861,6 +865,7 @@ pub fn run() {
                     tray::focus_main_window(_app_handle);
                 }
                 tauri::RunEvent::Exit => {
+                    local_transcription::shutdown_language_detection();
                     #[cfg(windows)]
                     local_transcription::shutdown_meeting_model_prewarm();
                     dictation::shutdown(_app_handle);

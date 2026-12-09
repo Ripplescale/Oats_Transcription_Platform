@@ -1,20 +1,23 @@
 {
-  "version": 1,
+  "version": 2,
   "policy": {
     "stt_licenses": [
       "apache-2.0",
-      "mit"
+      "mit",
+      "openmdw-1.1"
     ],
     "offline_inference": true,
-    "max_shipped_stt_models": 2,
+    "max_shipped_stt_models": 3,
     "release_requires_representative_test_evidence": true,
     "selected_stt_models": [
-      "apex",
-      "trelis"
+      "trelis",
+      "nemotron",
+      "indicconformer"
     ],
     "display_scripts": {
-      "apex": "native_roman",
-      "trelis": "original_devanagari_and_latin_no_transliteration"
+      "trelis": "original_devanagari_and_latin_no_transliteration",
+      "nemotron": "original",
+      "indicconformer": "original"
     }
   },
   "upstream": {
@@ -24,28 +27,16 @@
   },
   "models": [
     {
-      "id": "apex",
-      "model_id": "apex",
-      "repo_id": "Oriserve/Whisper-Hindi2Hinglish-Apex",
-      "source_revision": "f3214eed20b4e4d4144e739982d911f87b9cb223",
-      "family": "whisper",
-      "license": "apache-2.0",
-      "role": "live_candidate",
-      "output_script": "roman",
-      "decoding": {
-        "task": "transcribe",
-        "language": "en",
-        "num_beams": 5,
-        "max_new_tokens": 256
-      },
-      "status": "unqualified"
-    },
-    {
       "id": "trelis",
       "model_id": "trelis",
       "repo_id": "Trelis/whisper-hinglish-preview",
       "source_revision": "eab1188fd2d0e91f2584229b32b3bfe1901c896c",
       "family": "whisper",
+      "language_modes": [
+        "english",
+        "hindi",
+        "hinglish"
+      ],
       "license": "apache-2.0",
       "role": "quality_candidate",
       "output_script": "mixed",
@@ -55,6 +46,107 @@
         "mixed_code_token": "<|mixedcode|>",
         "max_new_tokens": 440
       },
+      "status": "unqualified"
+    },
+    {
+      "id": "nemotron",
+      "model_id": "nemotron",
+      "repo_id": "nvidia/nemotron-3.5-asr-streaming-0.6b",
+      "export_id": "sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-560ms-int8-2026-06-11",
+      "family": "transducer",
+      "license": "openmdw-1.1",
+      "language_modes": [
+        "ar",
+        "bg",
+        "cs",
+        "da",
+        "de",
+        "es",
+        "et",
+        "fi",
+        "fr",
+        "hr",
+        "hu",
+        "it",
+        "ja",
+        "ko",
+        "nb",
+        "nl",
+        "pl",
+        "pt",
+        "ro",
+        "ru",
+        "sk",
+        "sv",
+        "tr",
+        "uk",
+        "vi",
+        "zh"
+      ],
+      "output_script": "original",
+      "status": "benchmark_only",
+      "language_prompts": {
+        "ar": "ar-AR",
+        "bg": "bg-BG",
+        "cs": "cs-CZ",
+        "da": "da-DK",
+        "de": "de-DE",
+        "es": "es-US",
+        "et": "et-EE",
+        "fi": "fi-FI",
+        "fr": "fr-FR",
+        "hr": "hr-HR",
+        "hu": "hu-HU",
+        "it": "it-IT",
+        "ja": "ja-JP",
+        "ko": "ko-KR",
+        "nb": "nb-NO",
+        "nl": "nl-NL",
+        "pl": "pl-PL",
+        "pt": "pt-PT",
+        "ro": "ro-RO",
+        "ru": "ru-RU",
+        "sk": "sk-SK",
+        "sv": "sv-SE",
+        "tr": "tr-TR",
+        "uk": "uk-UA",
+        "vi": "vi-VN",
+        "zh": "zh-CN"
+      }
+    },
+    {
+      "id": "indicconformer",
+      "model_id": "indicconformer",
+      "repo_id": "parismitaglobalsolutions/indicconformer-sherpa-onnx",
+      "source_revision": "9721eb71eea141fae0982cfcdb9dd2e3d4953c4a",
+      "upstream_repo_id": "ai4bharat/indic-conformer-600m-multilingual",
+      "upstream_license": "mit",
+      "family": "nemo_ctc",
+      "license": "apache-2.0",
+      "language_modes": [
+        "as",
+        "bn",
+        "brx",
+        "doi",
+        "gu",
+        "kn",
+        "ks",
+        "kok",
+        "mai",
+        "ml",
+        "mni",
+        "mr",
+        "ne",
+        "or",
+        "pa",
+        "sa",
+        "sat",
+        "sd",
+        "ta",
+        "te",
+        "ur"
+      ],
+      "output_script": "original",
       "status": "unqualified"
     }
   ],
@@ -79,7 +171,16 @@
     "automatic_send": false
   },
   "application_profiles": {
-    "apex": [15, 20, 30],
-    "trelis": [5, 10, 20]
+    "trelis": [
+      5,
+      10,
+      20
+    ],
+    "nemotron": [
+      20
+    ],
+    "indicconformer": [
+      20
+    ]
   }
 }

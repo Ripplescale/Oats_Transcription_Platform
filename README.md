@@ -1,6 +1,6 @@
 # oats
 
-**Local meeting transcription and dictation for Hindi–English conversations.**
+**Local multilingual meeting transcription and Hindi–English dictation.**
 
 Record a call and take notes, or speak into the app where you are already writing. oats runs speech recognition on your Windows PC and keeps your recordings, notes and transcripts locally.
 
@@ -22,7 +22,7 @@ Record a call and take notes, or speak into the app where you are already writin
 | Audio input | Your microphone and computer audio, saved as separate tracks | Your default Windows microphone |
 | Text destination | A saved transcript alongside your notes and recording | The focused text field in another app |
 | Start | **New note**, or accept a Zoom/Teams recording prompt | **Ctrl + Alt + Shift + D**, or a supported Copilot key |
-| Model | Trelis, with an optional separate Apex fallback | Trelis |
+| Model | Trelis, Nemotron, or IndicConformer, based on the selected or detected language | Trelis |
 | What is kept | Audio, notes, transcript versions and corrections | The last result remains available in Settings; no meeting is created |
 
 ## Meeting transcription
@@ -31,8 +31,9 @@ Record a call and take notes, or speak into the app where you are already writin
 
 - **Capture both sides of a call.** Microphone and computer audio are recorded separately, with timing information for playback and recovery.
 - **Write while recording.** Notes autosave independently of transcription. You can return to Home and browse other notes while a meeting continues recording.
-- **Choose when to transcribe.** A compatible Intel GPU supports Trelis updates during recording. CPU mode prepares the Trelis transcript after you finish recording; deferred processing is also available.
+- **Choose when to transcribe.** A compatible Intel GPU supports Trelis updates during recording. Nemotron offers 20-second recording windows for 26 languages, including Japanese, Spanish, German, and French. CPU Trelis, IndicConformer, and deferred sessions run once the recording is saved.
 - **Get the first transcript sooner.** On a compatible Windows Intel GPU, oats starts loading Trelis in the background when the app opens. The first meeting can use that worker even if loading is still in progress.
+- **Choose how to set the spoken language.** Pick a language in **Settings → Transcription**, or set up **Auto language** so AmberNet can identify it from the first clear speech. English, Hindi, and Hinglish use Trelis. Nemotron handles Japanese, Spanish, German, French, and 22 other languages. IndicConformer handles the 21 other supported Indian languages.
 - **See the opening words sooner.** Live Trelis transcription processes the first ten seconds of each meeting in two five-second windows, then switches to ten-second windows. When you stop, it processes the remaining audio. Older runtimes that lack either window length keep their supported fixed setting. For deferred transcription and saved-audio replays, you can choose a fixed window of 5, 10 or 20 seconds.
 - **Start from a call prompt.** Supported Zoom and Teams desktop activity can show **Record call / Dismiss**. You decide whether to record; oats does not automatically join or record a meeting. [Detection coverage](docs/MEETING_DETECTION.md).
 
@@ -41,7 +42,7 @@ Record a call and take notes, or speak into the app where you are already writin
 - **Read Hindi and English together.** Trelis preserves mixed Hindi/English scripts. Microphone and computer-audio bubbles identify recording sources, not individual people.
 - **Listen and correct.** Keep playback, original recognition and your corrections together. A correction does not erase the original model output.
 - **Retry saved audio.** If recognition fails, retry the saved recording without asking everyone to repeat the call. Suspicious repetition and length-limited output can trigger bounded retries using surrounding audio or shorter pieces.
-- **Compare a fallback version.** Choose **Apex fallback** to reprocess saved audio into a separate Roman Hinglish transcript. Trelis output and its corrections remain available.
+- **Create another transcript version.** Under **Tools → Transcription & versions**, choose the spoken language and reprocess the recording. Each version retains its notes and corrections.
 - **Export or hand off.** Export TXT, Markdown or JSON, or prepare a transcript for Claude. You choose when to copy, attach and send it; oats does not automatically submit a summary request.
 - **See who is speaking.** On Windows, Oats reads the active-speaker indicator in supported Teams and Zoom desktop meeting windows. When one name covers most of a Trelis transcript window, it appears on that window. Oats also estimates numbered speakers from computer audio. Expand a speaker label to see turn times and overlap. Quiet voices and interruptions can be missed.
 
@@ -50,14 +51,12 @@ Record a call and take notes, or speak into the app where you are already writin
 ```mermaid
 flowchart TD
     A["Record audio<br/>and take notes"] --> B["Save microphone<br/>and computer audio"]
-    B --> C["Trelis transcript<br/>Speech checks + retries"]
-    B -->|"Optional"| D["Apex fallback<br/>Separate version"]
+    B --> C["Selected local model<br/>Trelis, Nemotron, or IndicConformer"]
     C --> E["Review and correct<br/>Notes + audio playback"]
-    D --> E
     E --> F["Export or send to Claude<br/>You choose what to share"]
 ```
 
-**Timing:** supported GPU/live mode transcribes during recording; CPU or deferred mode starts after **Finish recording**. In live mode, the same Trelis job finishes its remaining audio after capture stops; it does not start a second full pass.
+Loading, inference, and queued work add delay after a recording window. In live mode, the same job finishes any remaining saved audio once capture stops.
 
 **Audio is saved before recognition.** Recording continues independently of model loading or transcription. Other transcription work can queue.
 

@@ -83,22 +83,21 @@ public static class CoreChecks {
     static void WorkingDirectories(string folder) {
         string root=Path.Combine(folder,"installed"), package=Path.Combine(root,"packages",new string('e',20)); Directory.CreateDirectory(package);
         var models=new System.Collections.Generic.Dictionary<string,object> {
-            {"trelis",new System.Collections.Generic.Dictionary<string,object>{{"cache_dir",Path.Combine(package,@"cache\openvino")}}},
-            {"apex",new System.Collections.Generic.Dictionary<string,object>{{"work_dir",Path.Combine(package,@"cache\apex")}}}};
+            {"trelis",new System.Collections.Generic.Dictionary<string,object>{{"cache_dir",Path.Combine(package,@"cache\openvino")}}}};
         var config=new System.Collections.Generic.Dictionary<string,object>{{"models",models}};
         string document=Path.Combine(root,"runtime.json"); File.WriteAllText(document,PackageCore.Json.Serialize(config)); string before=PackageCore.HashFile(document);
         Check(RuntimeDirectories.PackageFromConfig(root,config)==package,"repair finds package from installed configuration");
         string[] ready=RuntimeDirectories.Ensure(package);
-        Check(ready.All(Directory.Exists),"fresh install provisions both backend directories");
+        Check(ready.All(Directory.Exists),"fresh install provisions the Trelis cache");
         Check(ready.All(p=>Directory.GetFileSystemEntries(p).Length==0),"writability probes leave no files");
         string preserved=Path.Combine(ready[0],"existing-cache"); File.WriteAllText(preserved,"keep compiled cache");
         RuntimeDirectories.Ensure(package);
         Check(File.ReadAllText(preserved)=="keep compiled cache" && PackageCore.HashFile(document)==before,"repair preserves cache contents and exact runtime bytes");
-        var apex=(System.Collections.Generic.Dictionary<string,object>)models["apex"]; apex["work_dir"]=Path.Combine(root,"recordings");
+        var trelis=(System.Collections.Generic.Dictionary<string,object>)models["trelis"]; trelis["cache_dir"]=Path.Combine(root,"recordings");
         Reject(()=>RuntimeDirectories.PackageFromConfig(root,config),"working path outside package cache");
-        string blocked=Path.Combine(root,"packages",new string('d',20)); Directory.CreateDirectory(Path.Combine(blocked,"cache")); File.WriteAllText(Path.Combine(blocked,@"cache\apex"),"preserve conflicting file");
+        string blocked=Path.Combine(root,"packages",new string('d',20)); Directory.CreateDirectory(Path.Combine(blocked,"cache")); File.WriteAllText(Path.Combine(blocked,@"cache\openvino"),"preserve conflicting file");
         Reject(()=>RuntimeDirectories.Ensure(blocked),"conflicting work-directory file");
-        Check(!Directory.Exists(Path.Combine(blocked,@"cache\openvino")) && File.ReadAllText(Path.Combine(blocked,@"cache\apex"))=="preserve conflicting file","repair checks both paths before writing");
+        Check(!Directory.Exists(Path.Combine(blocked,@"cache\openvino")) && File.ReadAllText(Path.Combine(blocked,@"cache\openvino"))=="preserve conflicting file","repair preserves conflicting file");
     }
     static void InstallerOverlay(string folder) {
         byte[] bytes = Encoding.UTF8.GetBytes("MZ synthetic signed-app fixture; never execute");

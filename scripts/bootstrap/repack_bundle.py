@@ -5,7 +5,7 @@ import io
 from pathlib import Path
 import zipfile
 
-from build_bundle import archive, compile_setup, digest, embed_msvc, read, runtime_file, add_installer_arguments, verify_app_installer
+from build_bundle import SHERPA_PYTHON, registry_sha256, archive, compile_setup, digest, embed_msvc, read, runtime_file, add_installer_arguments, verify_app_installer
 
 
 class JoinedReader(io.RawIOBase):
@@ -71,6 +71,9 @@ def main():
     args = parser.parse_args()
     verify_app_installer(args.app_installer, args.update_feed, args.public_key, args.node)
     original = read(args.source / "bundle.json")
+    if (original.get("speech_registry_sha256") != registry_sha256()
+            or original.get("sherpa_python") != SHERPA_PYTHON):
+        raise ValueError("Build fresh payload parts for this multilingual release")
     paths = [args.source / part["name"] for part in original["parts"]]
     for path, part in zip(paths, original["parts"]):
         if path.stat().st_size != part["size"] or digest(path) != part["sha256"]:
@@ -87,6 +90,9 @@ def main():
         files = json.loads(raw)["files"]
         sources = {f["path"]: ZipSource(zipped, f) for f in files if runtime_file(f["path"])}
         result = archive(sources, target, original["id"])
+    result["speech_families"] = original["speech_families"]
+    result["speech_registry_sha256"] = original["speech_registry_sha256"]
+    result["sherpa_python"] = SHERPA_PYTHON
     embed_msvc(result, target, args.inputs)
     compile_setup(result, target, app_installer=args.app_installer, update_feed=args.update_feed,
                   public_key=args.public_key, node=args.node)

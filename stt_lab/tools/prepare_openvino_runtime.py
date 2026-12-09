@@ -138,8 +138,7 @@ def prepare(root: Path, export_source: Path, python: Path | None=None, *, activa
     candidate['models']['trelis'].update(backend='openvino',export_path=str(target),cache_dir=str(cache),
                                         device='GPU',dtype='float16',threads=4,num_beams=1,
                                         max_new_tokens=440,timestamps=False)
-    if candidate['models']['apex']!=current['models']['apex']:
-        raise ValueError('Candidate unexpectedly changes the Apex configuration')
+    candidate['models'].pop('apex', None)
     path=root/'runtime'/f'candidate-openvino-{digest(candidate)[:16]}.json'
     if path.exists():
         if read_json(path)!=candidate:raise ValueError('Candidate runtime collision')

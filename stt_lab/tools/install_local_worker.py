@@ -20,6 +20,8 @@ from datetime import datetime, timezone
 
 LAB=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(LAB))
+from sttbench.local_worker import job_model
+from sttbench.runtime.sherpa import ROLES, verify_assets
 from sttbench.manifest import read_json, write_json, file_digest, digest
 
 SILERO_VERSION='6.2.3'
@@ -105,7 +107,9 @@ def install_worker_source(root: Path):
     source=LAB/'sttbench'
     files={str(p.relative_to(source)):file_digest(p) for p in source.rglob('*.py')}
     registry_sha=file_digest(LAB/'models.json')
-    wrapper="import runpy\nrunpy.run_module('sttbench.local_worker', run_name='__main__')\n"
+    wrapper=("import runpy, sys\nfrom pathlib import Path\n"
+             "sys.path.insert(0, str(Path(__file__).resolve().parent))\n"
+             "runpy.run_module('sttbench.local_worker', run_name='__main__')\n")
     wrapper_sha=hashlib.sha256(wrapper.encode('utf-8')).hexdigest()
     identity=digest({'files':files,'registry_sha256':registry_sha,'worker_sha256':wrapper_sha})[:16]
     target=root/'runtime'/identity
@@ -153,14 +157,34 @@ def _worker_hash(runtime):
 
 def _job_model(runtime, request):
     model=request['profile'].split('-',1)[0]
+    registry=read_json(Path(runtime['registry_path']))
+    if registry.get('version', 1) >= 2:
+        return job_model(runtime, request)
+    # Reconstruct the original job identity for pre-multilingual snapshots.
     if model not in ('apex','trelis'):
         raise ValueError(f'Unsupported historical job profile: {request["profile"]}')
-    registry=read_json(Path(runtime['registry_path']))
     spec=copy.deepcopy(next(item for item in registry['models'] if item['id']==model))
     if model=='trelis':
         spec['decoding'].update(language='en' if request['language_mode']=='english' else 'hi',
                                 mixed_code=request['language_mode']!='english')
     return spec,runtime['models'][model]
+
+
+def _verify_language_assets(runtime):
+    registry = read_json(Path(runtime['registry_path']))
+    for model in ROLES:
+        family = runtime['models'].get(model)
+        if family is None:
+            continue
+        if family.get('backend') != 'sherpa_onnx' or not isinstance(family.get('languages'), dict):
+            raise ValueError(f'Invalid local runtime configuration for {model}')
+        if 'python_executable' in family and not Path(family['python_executable']).is_file():
+            raise ValueError(f'The {model} Python executable is missing')
+        supported = next(spec['language_modes'] for spec in registry['models'] if spec['id'] == model)
+        for language, entry in family['languages'].items():
+            if language not in supported:
+                raise ValueError(f'Unsupported language {language} in {model} configuration')
+            verify_assets(model, entry)
 
 
 def _validate_runtime_files(runtime):
@@ -240,6 +264,7 @@ def activate_runtime(root: Path, candidate_path: Path):
     root=root.resolve();candidate_path=candidate_path.resolve(strict=True)
     candidate=read_json(candidate_path)
     _validate_runtime_files(candidate)
+    _verify_language_assets(candidate)
     active=root/'runtime.json'
     previous_sha=file_digest(active) if active.exists() else None
     previous=read_json(active) if active.exists() else None
@@ -277,8 +302,10 @@ def update_existing(root: Path, *, activate=False, speech_gate_model: Path | Non
     original_sha=file_digest(active)
     value=copy.deepcopy(read_json(active))
     value.update(install_worker_source(root))
+    value['models'].pop('apex', None)
     gate_missing=not (root/'lab/models/silero'/SILERO_SHA256/'silero_vad.onnx').is_file()
-    value['speech_gate']=install_speech_gate(root,speech_gate_model,download=download_speech_gate)
+    if speech_gate_model or download_speech_gate or not value.get('speech_gate'):
+        value['speech_gate']=install_speech_gate(root,speech_gate_model,download=download_speech_gate)
     _validate_runtime_files(value)
     candidate=root/'runtime'/f'candidate-worker-{digest(value)[:16]}.json'
     if not candidate.exists():_write_new_json(candidate,value)
@@ -296,13 +323,25 @@ def install(root: Path, study: Path, python: Path, *, activate=True, speech_gate
             download_speech_gate=False):
     root=root.resolve();study=study.resolve();python=python.resolve(strict=True)
     worker=install_worker_source(root)
-    configs={m:read_json(study/'configs'/f'{m}.json') for m in ('apex','trelis')}
-    for config in configs.values():
-        if not Path(config['artifact_path']).exists():raise ValueError('Local model unavailable')
+    active = read_json(root/'runtime.json') if (root/'runtime.json').is_file() else {}
+    trelis = active.get('models', {}).get('trelis') or read_json(study/'configs'/'trelis.json')
+    if not Path(trelis['artifact_path']).exists():
+        raise ValueError('Trelis model files unavailable')
+    configs = {'trelis': trelis}
+    for model in ROLES:
+        receipt = study/'configs'/f'{model}.json'
+        if receipt.is_file():
+            configs[model] = read_json(receipt)
+        elif model in active.get('models', {}):
+            configs[model] = active['models'][model]
     gate_missing=not (root/'lab/models/silero'/SILERO_SHA256/'silero_vad.onnx').is_file()
-    value={'version':1,'python_executable':str(python),**worker,'models':configs,
-           'speech_gate':install_speech_gate(root,speech_gate_model,download=download_speech_gate),
+    gate=active.get('speech_gate')
+    if speech_gate_model or download_speech_gate or not gate:
+        gate=install_speech_gate(root,speech_gate_model,download=download_speech_gate)
+    value={**active,'version':1,'python_executable':str(python),**worker,'models':configs,
+           'speech_gate':gate,
            'summaries_enabled':False,'network_inference':False}
+    _verify_language_assets(value)
     candidate=root/'runtime'/f'candidate-{digest(value)[:16]}.json'
     if not candidate.exists():_write_new_json(candidate,value)
     elif read_json(candidate)!=value:raise ValueError('Candidate runtime collision')

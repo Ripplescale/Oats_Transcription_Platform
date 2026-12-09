@@ -15,7 +15,7 @@ namespace OatsSetup {
             Text="oats transcription repair"; ClientSize=new Size(690,500); MinimumSize=new Size(600,460); StartPosition=FormStartPosition.CenterScreen;
             Font=new Font("Segoe UI",10); BackColor=Color.FromArgb(255,252,248);
             Label heading=new Label {Text="Repair transcription working folders",Font=new Font("Segoe UI",16,FontStyle.Bold)}; heading.SetBounds(20,18,650,35);
-            Label info=new Label {Text="Creates the missing Trelis cache and Apex workspace. No model download or app reinstallation is needed."}; info.SetBounds(20,62,650,48);
+            Label info=new Label {Text="Creates the missing Trelis cache. No model download or app reinstallation is needed."}; info.SetBounds(20,62,650,48);
             status.SetBounds(20,117,650,45); status.Text="You can leave oats open. After repairing, retry the saved transcription in oats.";
             report.SetBounds(20,170,650,255); report.Multiline=true; report.ReadOnly=true; report.ScrollBars=ScrollBars.Both; report.Anchor=AnchorStyles.Top|AnchorStyles.Bottom|AnchorStyles.Left|AnchorStyles.Right;
             Button repair=new Button {Text="Check / repair folders"}; repair.SetBounds(20,444,190,36); repair.Anchor=AnchorStyles.Bottom|AnchorStyles.Left;

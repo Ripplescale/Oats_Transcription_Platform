@@ -1,0 +1,143 @@
+use serde_json::{json, Value};
+use std::path::Path;
+
+pub(super) struct Profile {
+    pub id: &'static str,
+    pub model: &'static str,
+    pub languages: &'static [&'static str],
+}
+
+pub(super) const PROFILES: &[Profile] = &[
+    Profile { id: "trelis-20", model: "trelis", languages: &["english", "hindi", "hinglish"] },
+    Profile { id: "nemotron-20", model: "nemotron", languages: &["ar", "bg", "cs", "da", "de", "es", "et", "fi", "fr", "hr", "hu", "it", "ja", "ko", "nb", "nl", "pl", "pt", "ro", "ru", "sk", "sv", "tr", "uk", "vi", "zh"] },
+    Profile {
+        id: "indicconformer-20",
+        model: "indicconformer",
+        languages: &["as", "bn", "brx", "doi", "gu", "kn", "ks", "kok", "mai", "ml", "mni",
+            "mr", "ne", "or", "pa", "sa", "sat", "sd", "ta", "te", "ur"],
+    },
+];
+
+pub(super) fn profile_for(id: &str) -> Result<&'static Profile, String> {
+    let canonical = match id { "trelis-auto" | "trelis-5" | "trelis-10" => "trelis-20", _ => id };
+    PROFILES.iter().find(|profile| profile.id == canonical)
+        .ok_or_else(|| format!("Transcription profile {id} is unavailable for new or resumed jobs"))
+}
+
+impl Profile {
+    pub fn validate_language(&self, language: &str) -> Result<(), String> {
+        if self.languages.contains(&language) { Ok(()) }
+        else { Err(format!("{} does not support the selected language {language}", self.id)) }
+    }
+
+    pub fn python<'a>(&self, config: &'a Value) -> Option<&'a str> {
+        config["models"][self.model].get("python_executable")
+            .unwrap_or(&config["python_executable"]).as_str()
+    }
+
+    pub fn language_available(&self, config: &Value, language: &str) -> bool {
+        let model = &config["models"][self.model];
+        let runtime_ready = [self.python(config), config["python_executable"].as_str(), config["worker_script"].as_str(), config["registry_path"].as_str()]
+            .into_iter().all(|path| path.is_some_and(|p| Path::new(p).is_absolute() && Path::new(p).is_file()));
+        if !runtime_ready || !self.languages.contains(&language) { return false; }
+        if self.model == "trelis" {
+            return model["artifact_path"].as_str().is_some_and(|p| Path::new(p).exists());
+        }
+        if model["backend"] != "sherpa_onnx" { return false; }
+        let pack = &model["languages"][language];
+        let Some(root) = pack["artifact_path"].as_str().map(Path::new).filter(|p| p.is_absolute()) else { return false; };
+        let Ok(root) = root.canonicalize() else { return false; };
+        let keys: &[&str] = if self.model == "nemotron" { &["encoder", "decoder", "joiner", "tokens"] } else { &["model", "tokens"] };
+        keys.iter().all(|&key| {
+            let digest = pack["sha256"][key].as_str().unwrap_or("");
+            digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()) &&
+                pack["files"][key].as_str().and_then(|file| root.join(file).canonicalize().ok())
+                    .is_some_and(|file| file.starts_with(&root) && file.is_file())
+        })
+    }
+
+    pub fn supports_live(&self, config: &Value) -> bool {
+        let model = &config["models"][self.model];
+        match self.model {
+            "nemotron" => true,
+            "trelis" => model["backend"] == "openvino" && model["device"] == "GPU" &&
+                model["export_path"].as_str().is_some_and(|p| Path::new(p).join("conversion-provenance.json").is_file()),
+            _ => false,
+        }
+    }
+
+    pub fn description(&self, config: &Value, id: &str, seconds: u32, supported: bool) -> Value {
+        let automatic = id == "trelis-auto";
+        let can_preview = self.supports_live(config);
+        let installed: Vec<_> = self.languages.iter().copied()
+            .filter(|language| supported && (!automatic || can_preview) && self.language_available(config, language)).collect();
+        let available = !installed.is_empty();
+        let live = available && can_preview;
+        let reason = if !supported { "Install or update the local STT runtime for this window length".to_owned() }
+            else if automatic && !can_preview { "Automatic live Trelis requires a configured OpenVINO GPU runtime.".to_owned() }
+            else if !available { "Install the local runtime and selected language model".to_owned() }
+            else if automatic { "Live Trelis uses two 5-second windows, then 10-second windows.".to_owned() }
+            else if live { format!("Buffered previews use {seconds}-second audio windows plus processing time") }
+            else if self.model == "trelis" { "Post-recording transcription is available. Live previews require the local GPU runtime.".to_owned() }
+            else { "Transcribes the finalized recording in the selected language".to_owned() };
+        json!({"id":id,"model":self.model,"chunk_seconds":seconds,"available":available,
+            "reason":reason,"language_modes":self.languages,"available_language_modes":installed,
+            "live_qualified":false,"backend":config["models"][self.model]["backend"],
+            "live_replay_supported":live,"recommended_timing":if live {"during-recording"} else {"after-recording"}})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn each_manual_language_has_one_profile() {
+        let mut languages = std::collections::HashSet::new();
+        for profile in PROFILES {
+            assert!(profile.validate_language("auto").is_err());
+            for language in profile.languages {
+                assert!(languages.insert(*language));
+                assert!(profile.validate_language(language).is_ok());
+            }
+        }
+        assert_eq!(languages.len(), 50);
+        assert!(profile_for("trelis-20").unwrap().validate_language("hindi").is_ok());
+        assert!(profile_for("indicconformer-20").unwrap().validate_language("hindi").is_err());
+        assert_eq!(profile_for("nemotron-20").unwrap().languages.len(), 26);
+        for language in ["ja","es","fr","de","nb","zh"] {
+            assert!(profile_for("nemotron-20").unwrap().validate_language(language).is_ok());
+        }
+        assert!(profile_for("apex-20").is_err());
+    }
+
+    #[test]
+    fn catalog_requires_files_for_each_language_and_honors_python_override() {
+        let root = tempfile::tempdir().unwrap();
+        let pack = root.path().join("ja");
+        fs::create_dir(&pack).unwrap();
+        let python = root.path().join("python");
+        fs::write(&python, b"fixture").unwrap();
+        let mut config = json!({"python_executable":python,"worker_script":python,"registry_path":python,
+            "models":{"nemotron":{"backend":"sherpa_onnx","languages":{"ja":{"artifact_path":pack}}}}});
+        let profile = profile_for("nemotron-20").unwrap();
+        for key in ["encoder","decoder","joiner","tokens"] {
+            fs::write(pack.join(key), b"fixture").unwrap();
+            let entry = &mut config["models"]["nemotron"]["languages"]["ja"];
+            entry["files"][key] = json!(key);
+            entry["sha256"][key] = json!("a".repeat(64));
+        }
+        let info = profile.description(&config, "nemotron-20", 20, true);
+        assert_eq!(info["available_language_modes"], json!(["ja"]));
+        assert_eq!(info["live_replay_supported"], true);
+        assert_eq!(info["recommended_timing"], "during-recording");
+        config["models"]["nemotron"]["python_executable"] = json!(root.path().join("missing"));
+        assert!(!profile.language_available(&config, "ja"));
+        config["models"]["nemotron"]["python_executable"] = json!(python);
+        config["models"]["nemotron"]["languages"]["ja"]["files"]["tokens"] = json!(python);
+        assert!(!profile.language_available(&config, "ja"));
+        let indic = profile_for("indicconformer-20").unwrap().description(&config, "indicconformer-20", 20, true);
+        assert_eq!(indic["recommended_timing"], "after-recording");
+    }
+}

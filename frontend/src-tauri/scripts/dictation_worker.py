@@ -255,7 +255,7 @@ class StreamCache:
 
 
 def model_configuration(config, model, language):
-    if model not in ("trelis", "apex") or language not in ("hinglish", "english"):
+    if model != "trelis" or language not in ("hinglish", "english"):
         raise ValueError("Choose an available dictation model and language mode")
     registry_path = Path(config["registry_path"])
     if not registry_path.is_absolute():
@@ -269,8 +269,7 @@ def model_configuration(config, model, language):
     if runtime.get("backend", "transformers") not in ("transformers", "openvino"):
         raise ValueError("Dictation requires the configured Transformers or OpenVINO local runtime")
     runtime.update(timestamps=False, reuse_model=True)
-    if model == "trelis":
-        spec.setdefault("decoding", {}).update(language="en" if language == "english" else "hi", mixed_code=language != "english")
+    spec.setdefault("decoding", {}).update(language="en" if language == "english" else "hi", mixed_code=language != "english")
     return spec, runtime
 
 
