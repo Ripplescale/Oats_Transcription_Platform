@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import closing, contextmanager
 import json
 import os
+import re
 from pathlib import Path
 import runpy
 import shutil
@@ -132,11 +133,14 @@ def test_worker(root: Path, scratch: Path, audio: Path, ui) -> None:
         raise RuntimeError(result.get("error") or "Incomplete generated meeting")
     assert set(words) == {"microphone", "system"} and max(words.values()) < len(events)
     assert not result.get("live_speaker_error")
-    for track in ("microphone", "system"):
+    assert result["live_engine"] == "zipformer"
+    for track, targets in zip(bench["TRACKS"], bench["KEYWORDS"]):
         rows = [s for s in result["segments"] if s["source_track"] == track]
         assert rows and rows[-1]["end_seconds"] == len(events)
         assert all(s["model_id"] == "zipformer" for s in rows)
-        assert any(s["text"].strip() for s in rows)
+        text = " ".join(row["text"] for row in rows).lower()
+        if len(targets.intersection(re.findall("[a-z]+", text))) < 3:
+            raise RuntimeError(f"The independent {track} worker missed its own test sentence")
         labelled = any(s.get("live_speakers", {}).get("slots") for s in rows)
         assert labelled == (track == "system")
     print("Independent worker", json.dumps(dict(first_observed_s=words, duration=len(events),
@@ -153,6 +157,7 @@ def main():
     scratch.mkdir()
     root = local / "OatsEnglishPreview" / os.environ["GITHUB_SHA"][:12]
     assert not root.exists() and not (local / "STTApp/runtime.json").exists()
+    assert not (local / 'OatsLivePreview' / os.environ['GITHUB_SHA'][:12]).exists()
     with open_preview(root, scratch, True) as ui:
         origin = (root / "runtime.json").read_bytes()
         marker = root / "check-reopen.txt"
@@ -171,6 +176,7 @@ def main():
         assert marker.read_text(encoding="utf-8") == "workspace check"
         assert (root / "runtime.json").read_bytes() == origin
         assert not (local / "STTApp/runtime.json").exists()
+        assert not (local / "OatsLivePreview" / os.environ["GITHUB_SHA"][:12]).exists()
         print("Isolated English workspace survived reopen", flush=True)
 
 

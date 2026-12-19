@@ -852,11 +852,12 @@ test('rendered transcription controls respect running jobs and live profile avai
   await f.workflow.captureStarted(second); await f.workflow.captureStopped(second);
   f.status(f.live(second), { state: 'failed' }); await f.workflow.tick();
   const props = { sessionDir: second.session_dir, meetingId: f.live(second).meetingId };
-  const render = (panelProps = props, profiles) => {
+  const render = (panelProps = props, profiles, macBuild = false) => {
     if (profiles) f.workflow.configureProfiles(profiles);
     const panel = { exports: {}, require: id => {
       if (id === 'react') return { ...React, useEffect: () => {}, useState: initial => [initial, () => {}] };
       if (id === '@tauri-apps/api/core') return { invoke: () => { throw new Error('render must not invoke native commands'); } };
+      if (id === '@/components/MacSpeechSetup') return { macBuild };
       if (id === 'next/navigation') return { useRouter: () => ({ push: () => {} }) };
       if (id === '@/components/ui/button') return { Button: buttonProps => React.createElement('button', buttonProps) };
       if (id === '@/contexts/LocalWorkflowContext') return { useLocalWorkflow: () => ({ state: f.workflow.state, workflow: f.workflow }) };
@@ -894,6 +895,22 @@ test('rendered transcription controls respect running jobs and live profile avai
   html = render({}, [fixed, auto]);
   assert.doesNotMatch(html, /aria-label="Trelis chunk length"/);
   assert.match(html, /Trelis uses two 5-second windows, then 10-second windows/);
+
+  const englishOnly = [{ ...streaming, preview_english: true, available_language_modes: [],
+    streaming_language_modes: ['english'] }];
+  html = render({}, englishOnly);
+  assert.match(html, /Use English/);
+  assert.doesNotMatch(html, /Set up Auto|117 MB|Trelis chunk length|full speech setup/);
+  f.workflow.setPreferences({ languageMode: 'english' });
+  html = render({}, englishOnly, true);
+  assert.match(html, /English live transcription/);
+  assert.match(html, /download full speech setup/);
+  assert.doesNotMatch(html, /Use English|Set up Auto|Recording language/);
+  html = render(props, englishOnly);
+  assert.doesNotMatch(html, /Create another version|Setup needed/);
+  assert.match(html, /Retry transcription/);
+  html = render({}, [{ ...streaming, preview_english: true, available_language_modes: ['ja'] }]);
+  assert.match(html, /Recording language/);
 });
 
 test('adopting a durable fallback cannot bind it as the primary transcript', async () => {
