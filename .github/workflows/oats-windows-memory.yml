@@ -1,0 +1,92 @@
+name: Windows preview memory check
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/oats-mac-low-memory]
+    paths:
+      - .github/workflows/oats-windows-memory.yml
+      - scripts/windows-memory-source.json
+      - scripts/measure-windows-memory.ps1
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  measure:
+    if: github.ref == 'refs/heads/codex/oats-mac-low-memory'
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Verify the original preview archive and source revision
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import hashlib, json, os, subprocess, zipfile
+          from pathlib import Path
+          source = json.loads(Path("scripts/windows-memory-source.json").read_text())
+          api = f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/artifacts/{int(source['artifact'])}"
+          info = json.loads(subprocess.check_output(["gh", "api", api]))
+          assert info["name"] == "Oats-Windows-x64-Live-Preview" and not info["expired"]
+          assert info["workflow_run"]["head_branch"] == "codex/oats-mac-low-memory"
+          assert info["workflow_run"]["head_sha"] == source["revision"]
+          assert info["workflow_run"]["id"] == source["run"]
+          path = Path(os.environ["RUNNER_TEMP"]) / "oats-test.zip"
+          with path.open("xb") as target:
+              subprocess.run(["gh", "api", api + "/zip"], stdout=target, check=True)
+          with path.open("rb") as data:
+              assert hashlib.file_digest(data, "sha256").hexdigest() == source["sha256"]
+          with zipfile.ZipFile(path) as archive:
+              assert archive.read("SOURCE-COMMIT.txt").decode("ascii").strip() == source["revision"]
+              archive.extractall("verified-preview")
+      - name: Measure the app and WebView2 in a new empty workspace
+        shell: python
+        run: |
+          from contextlib import closing
+          from pathlib import Path
+          import json, os, sqlite3, statistics, subprocess, time
+
+          if os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
+              raise RuntimeError("Run only on a disposable GitHub worker.")
+          app = Path("verified-preview/Oats Live Preview.exe").resolve(strict=True)
+          revision = (app.parent / "SOURCE-COMMIT.txt").read_text().strip()
+          data = Path(os.environ["LOCALAPPDATA"]) / "OatsLivePreview" / revision[:12]
+          data.mkdir(parents=True, exist_ok=False)
+          (data / "preview-version").write_text(revision, encoding="ascii")
+          (data / "runtime.json").write_text(json.dumps({"version": 1, "models": {}, "network_inference": False}))
+          database = data / "meeting_minutes.sqlite"
+          with closing(sqlite3.connect(database)) as conn:
+              conn.execute("VACUUM")
+          ui = subprocess.Popen([str(app)], cwd=app.parent, creationflags=subprocess.CREATE_NO_WINDOW)
+          try:
+              time.sleep(25)
+              if ui.poll() is not None:
+                  raise RuntimeError("The test app closed before sampling.")
+              with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as conn:
+                  rows = conn.execute("SELECT success FROM _sqlx_migrations").fetchall()
+                  assert rows and all(row[0] for row in rows)
+              command = ("$ErrorActionPreference='Stop'; "
+                         f"& ./scripts/measure-windows-memory.ps1 -AppId {ui.pid} "
+                         "-RequireWebView -Samples 10 -IntervalSeconds 3 | ConvertTo-Json -Compress")
+              raw = subprocess.check_output(["pwsh", "-NoProfile", "-NonInteractive", "-Command", command])
+              samples = json.loads(raw)
+              assert len(samples) == 10 and ui.poll() is None
+              for sample in samples:
+                  print("App sample", json.dumps(sample))
+              fields = ("app_mib", "webview_mib", "python_mib", "other_mib",
+                        "private_resident_mib", "private_commit_mib")
+              summary = {k: round(statistics.median(r[k] for r in samples), 1) for k in fields}
+              summary["min_mib"] = min(r["private_resident_mib"] for r in samples)
+              summary["max_mib"] = max(r["private_resident_mib"] for r in samples)
+              print("Empty workspace", json.dumps(summary))
+          finally:
+              if ui.poll() is None:
+                  ui.terminate()
+                  ui.wait(timeout=15)
