@@ -188,7 +188,7 @@ async function main() {
     const transcript = page.getByRole('region', { name: 'Transcript', exact: true });
     await transcript.getByText('Yes.', { exact: true }).waitFor();
     assert.equal(await transcript.getByText('Processing checks', { exact: true }).count(), 0);
-    assert.equal(await transcript.locator('.xx-transcript-source-label').count(), 0);
+    await transcript.getByText('You', { exact: true }).first().waitFor();
     const first = transcript.locator('.xx-transcript-message').first();
     const second = transcript.locator('.xx-transcript-message').nth(1);
     assert.ok((await first.boundingBox()).width < (await second.boundingBox()).width * .8, 'Short transcript text must use a narrower bubble');

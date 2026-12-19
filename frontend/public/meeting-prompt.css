@@ -1,7 +1,66 @@
-:root { font-family: "Segoe UI", sans-serif; color: #482a23; background: #fffaf6; color-scheme: light; }
-* { box-sizing: border-box; } body { margin: 0; } main { padding: 20px; }
-.brand { display: flex; align-items: center; gap: 10px; } .brand img { object-fit: contain; }
-.eyebrow { font-size: 10px; letter-spacing: 1.2px; color: #71574d; } h1 { font-size: 21px; margin: 10px 0 8px; font-weight: 650; }
-p { font-size: 13px; line-height: 1.5; margin: 0; color: #71574d; } .actions { display: flex; gap: 9px; margin: 16px 0 12px; }
-button { border: 1px solid #ead6cb; border-radius: 12px; padding: 9px 15px; font: 600 13px "Segoe UI",sans-serif; background: #fffdfb; color: #482a23; cursor: pointer; }
-#record { background: #ffb69e; border-color: #ffb69e; color: #482a23; } #record:hover { background: #ffa98d; } #dismiss:hover { background: #fff0e8; } button:focus-visible { outline: 3px solid #915746; outline-offset: 2px; } button:disabled { opacity: .55; cursor: default; } #status { font-size: 11px; }
+:root {
+  font-family: "Segoe UI", sans-serif;
+  color: #482a23;
+  background: #fffaf6;
+  color-scheme: light;
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; }
+
+main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 100vh;
+  padding: 11px;
+  border: 1px solid #ead6cb;
+}
+
+.brand {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  min-width: 0;
+  gap: 6px;
+}
+
+.brand img { flex: none; object-fit: contain; }
+h1 { margin: 0; font-size: 14px; font-weight: 650; line-height: 1.12; white-space: nowrap; }
+#status { margin: 4px 0 0; color: #71574d; font-size: 12px; font-weight: 450; line-height: 1.12; }
+.actions { display: flex; flex-shrink: 0; gap: 6px; }
+
+button {
+  height: 36px;
+  border: 1px solid #ead6cb;
+  border-radius: 10px;
+  background: #fffdfb;
+  color: #482a23;
+  font: 600 13px "Segoe UI", sans-serif;
+  cursor: pointer;
+}
+
+#record { width: 66px; background: #ffb69e; border-color: #ffb69e; }
+#record:hover { background: #ffa98d; }
+#dismiss { width: 67px; }
+#dismiss:hover { background: #fff0e8; }
+button:focus-visible, #error:focus-visible { outline: 2px solid #915746; outline-offset: 2px; }
+button:disabled { opacity: .55; cursor: default; }
+
+main.has-error {
+  flex-wrap: wrap;
+  align-content: center;
+  padding-block: 4px;
+  row-gap: 3px;
+}
+
+#error {
+  flex: 1 0 100%;
+  max-height: 15px;
+  margin: 0;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  font-size: 11px;
+  line-height: 1.2;
+  color: #794638;
+}

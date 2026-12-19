@@ -33,6 +33,8 @@ async function main() {
       const original = window.__TAURI_INTERNALS__.invoke;
       window.qaClipboard = '';
       window.qaBubbleRows = [];
+      window.qaRetryRevision = 1;
+      window.qaSegmentRetries = [];
       Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async text => { window.qaClipboard = String(text); } } });
       const extra = [
         { id: 'legacy-source', text: 'An older combined recording keeps a neutral source label.', timestamp: '15:05', audio_start_time: 100, audio_end_time: 120, source_track: 'mixed' },
@@ -40,6 +42,22 @@ async function main() {
         { id: 'short-source', text: 'Yes.', timestamp: '15:07', audio_start_time: 140, audio_end_time: 142, source_track: 'system' },
       ];
       window.__TAURI_INTERNALS__.invoke = async (command, args = {}) => {
+        if (command === 'preview_local_segment_retry') {
+          window.qaCalls.push({ command, args });
+          const row = window.qaBubbleRows.find(item => item.id === args.segmentId);
+          if (args.meetingId !== 'qa-meeting' || !row) throw Error('Unknown fictional retry source');
+          return new Promise(resolve => window.qaSegmentRetries.push((previewText, overrides = {}) => resolve({
+            state: 'preview', meeting_id: args.meetingId, job_id: 'qa-job', segment_id: row.id,
+            original_text: row.text, preview_text: previewText, source_track: row.source_track,
+            start_seconds: row.audio_start_time, end_seconds: row.audio_end_time, ...overrides,
+          })));
+        }
+        if (command === 'load_transcript_workspace' && args.meetingId === 'qa-meeting') {
+          const workspace = await original(command, args);
+          return { ...workspace, segments_revision: window.qaRetryRevision, segment_metadata: { ...workspace.segment_metadata, fifth: {
+            source_track: 'system', call_speakers: [{ app: 'Zoom', name: 'Priya', start: 80, end: 98 }],
+          } } };
+        }
         if (command === 'api_get_meeting_transcripts') {
           const result = await original(command, { ...args, limit: 500, offset: 0 });
           const rows = [...result.transcripts, ...extra];
@@ -60,7 +78,12 @@ async function main() {
       await page.getByRole('group', { name: 'Display mode', exact: true }).getByRole('button', { name: mode, exact: true }).click();
       await page.keyboard.press('Escape');
     };
-    assert.equal(await transcript.locator('.xx-transcript-source-label').count(), 0);
+    const label = id => transcript.locator(`article[data-segment-id="${id}"] .xx-transcript-source-label`);
+    assert.equal(await label('first').innerText(), 'Maya');
+    assert.equal(await label('second').innerText(), 'You');
+    assert.equal(await label('fifth').innerText(), 'Priya (Zoom)');
+    assert.equal(await label('short-source').innerText(), 'Them');
+    assert.equal(await label('missing-source').count(), 0);
     assert.equal(await transcript.getByText('Processing checks', { exact: true }).count(), 0);
     assert.equal(await transcript.getByText('Review suggested', { exact: true }).count(), 0);
     const short = transcript.locator('article[data-segment-id="short-source"]');
@@ -70,9 +93,9 @@ async function main() {
     await short.scrollIntoViewIfNeeded();
     await page.screenshot({ path: path.join(output, 'user-short-bubble.png') }); report.screenshots.push('user-short-bubble.png');
     await setMode('Dev');
-    await transcript.getByText('Computer audio appears on the left and microphone audio on the right. Speaker numbers are estimates for this meeting.', { exact: true }).waitFor();
+    await transcript.getByText('Them marks computer audio on the left. You marks microphone audio on the right. Speaker numbers are estimates.', { exact: true }).waitFor();
     assert.ok((await short.boundingBox()).width < (await long.boundingBox()).width, 'Dev metadata uses natural width without a forced column-wide bubble');
-    report.checks.push('User defaults to text and timestamps; Dev restores diagnostics and source labels without changing chronology');
+    report.checks.push('User shows saved and observed speaker names plus You and Them; Dev adds diagnostics and keeps chronology');
 
     for (const [width, height] of [[600, 560], [600, 820], [680, 820], [920, 740]]) {
       await page.setViewportSize({ width, height });
@@ -109,7 +132,7 @@ async function main() {
     }
 
     const microphone = transcript.locator('article[data-segment-id="second"]');
-    await microphone.getByText('Microphone', { exact: true }).waitFor();
+    await microphone.getByText('You', { exact: true }).waitFor();
     await microphone.getByRole('button', { name: 'Edit', exact: true }).click();
     const corrected = 'Checked microphone line. हिंदी and English remain together.';
     await microphone.getByRole('textbox', { name: 'Correct transcript text', exact: true }).fill(corrected);
@@ -117,7 +140,7 @@ async function main() {
     await setMode('User');
     assert.equal(await microphone.getByRole('textbox', { name: 'Correct transcript text', exact: true }).inputValue(), corrected);
     assert.equal(await page.evaluate(() => window.qaDraftElement === document.querySelector('textarea[aria-label="Correct transcript text"]') && window.qaAudioElement === document.querySelector('audio')), true);
-    assert.equal(await microphone.getByText('Microphone', { exact: true }).count(), 0);
+    await microphone.getByText('You', { exact: true }).waitFor();
     await setMode('Dev');
     await microphone.getByRole('button', { name: 'Apply correction', exact: true }).click();
     await page.waitForFunction(() => window.qaWorkspace().corrections.some(item => item.segment_id === 'second'));
@@ -143,13 +166,93 @@ async function main() {
     }
     assert.ok(evidence.copied.includes('LongReferenceToken'.repeat(40)), 'Copy keeps the full unbroken long token');
     assert.ok(!evidence.calls.some(call => /start_.*(recording|transcription|identification)|open_claude|plugin:dialog/.test(call.command)));
+
+    await setMode('User');
+    const retryDialog = page.getByRole('dialog', { name: 'Fix this part', exact: true });
+    const micRetry = microphone.getByRole('button', { name: 'Fix this part', exact: true });
+    const systemRetry = long.getByRole('button', { name: 'Fix this part', exact: true });
+    assert.equal(await transcript.locator('[data-segment-id="missing-source"]').getByRole('button', { name: 'Fix this part', exact: true }).count(), 0);
+    const replyToRetry = async (index, text, state = 'preview') => {
+      await page.waitForFunction(value => window.qaSegmentRetries.length > value, index);
+      await page.evaluate(({ index, text, state }) => window.qaSegmentRetries[index](text, { state }), { index, text, state });
+    };
+
+    await micRetry.click();
+    await retryDialog.getByRole('region', { name: 'Original text' }).getByText(corrected, { exact: true }).waitFor();
+    await retryDialog.getByText('Transcribing this part…', { exact: true }).waitFor();
+    assert.equal(await retryDialog.getByRole('button', { name: 'Apply', exact: true }).isDisabled(), true);
+    await page.keyboard.press('Escape');
+    await retryDialog.waitFor({ state: 'hidden' });
+    await page.waitForFunction(() => document.activeElement === document.querySelector('[data-segment-id="second"] [title="Retry this part using the saved audio"]'));
+    assert.equal(await systemRetry.isDisabled(), true);
+    await replyToRetry(0, 'A result from a closed comparison.');
+    await page.waitForFunction(() => document.querySelector('[data-segment-id="first"] [title="Retry this part using the saved audio"]').getAttribute('aria-disabled') === 'false');
+    assert.equal(await retryDialog.count(), 0);
+    assert.equal(await page.evaluate(() => window.qaWorkspace().corrections.find(item => item.segment_id === 'second').text), corrected);
+
+    await micRetry.click();
+    const unchosen = 'The retry is ready for comparison.';
+    await replyToRetry(1, unchosen);
+    await retryDialog.getByRole('region', { name: 'Retried text' }).getByText(unchosen, { exact: true }).waitFor();
+    const originalPanel = retryDialog.getByRole('region', { name: 'Original text' });
+    const retriedPanel = retryDialog.getByRole('region', { name: 'Retried text' });
+    assert.ok((await retriedPanel.boundingBox()).x > (await originalPanel.boundingBox()).x, 'Wide comparison uses two columns');
+    await page.setViewportSize({ width: 600, height: 560 });
+    assert.ok((await retriedPanel.boundingBox()).y > (await originalPanel.boundingBox()).y, 'Narrow comparison stacks both texts');
+    await page.setViewportSize({ width: 920, height: 740 });
+    assert.equal(await page.evaluate(() => window.qaWorkspace().corrections.find(item => item.segment_id === 'second').text), corrected);
+    await retryDialog.getByRole('button', { name: 'Keep original', exact: true }).click();
+    await retryDialog.waitFor({ state: 'hidden' });
+    assert.equal(await page.evaluate(() => window.qaWorkspace().corrections.find(item => item.segment_id === 'second').text), corrected);
+
+    await systemRetry.click();
+    await replyToRetry(2, 'This candidate belongs to the earlier revision.');
+    await retryDialog.getByText('This candidate belongs to the earlier revision.', { exact: true }).waitFor();
+    await page.evaluate(() => {
+      window.qaRetryRevision++;
+      window.dispatchEvent(new CustomEvent('local-transcript-updated', { detail: { meetingId: 'qa-meeting' } }));
+    });
+    await retryDialog.getByText('This part changed while the comparison was open. Open it again to retry the current text.', { exact: true }).waitFor();
+    assert.equal(await retryDialog.getByRole('button', { name: 'Apply', exact: true }).isDisabled(), true);
+    await retryDialog.getByRole('button', { name: 'Keep original', exact: true }).click();
+
+    await systemRetry.click();
+    const retried = 'This is the replacement chosen after comparing the saved window.';
+    await replyToRetry(3, retried);
+    await retryDialog.getByText(retried, { exact: true }).waitFor();
+    await retryDialog.getByRole('button', { name: 'Play saved audio', exact: true }).click();
+    await retryDialog.getByRole('button', { name: 'Pause saved audio', exact: true }).click();
+    await retryDialog.getByRole('button', { name: 'Apply', exact: true }).click();
+    await long.getByText(retried, { exact: true }).waitFor();
+    await page.waitForFunction(text => window.qaWorkspace().corrections.some(item => item.segment_id === 'first' && item.text === text), retried);
+    assert.ok(await page.evaluate(() => {
+      const correction = window.qaWorkspace().corrections.find(item => item.segment_id === 'first');
+      return correction.original_text === window.qaBubbleRows.find(item => item.id === 'first').text;
+    }));
+    await micRetry.click();
+    await replyToRetry(4, raw, 'unchanged');
+    await retryDialog.getByRole('region', { name: 'Original text' }).getByText(corrected, { exact: true }).waitFor();
+    await retryDialog.getByRole('region', { name: 'Retried text' }).getByText(raw, { exact: true }).waitFor();
+    assert.equal(await retryDialog.getByRole('button', { name: 'Apply', exact: true }).isDisabled(), true);
+    await retryDialog.getByRole('button', { name: 'Keep original', exact: true }).click();
+    await micRetry.click();
+    await replyToRetry(5, '', 'no_speech');
+    await retryDialog.getByText('The retry found no speech to use.', { exact: true }).waitFor();
+    assert.equal(await retryDialog.getByRole('button', { name: 'Apply', exact: true }).isDisabled(), true);
+    await retryDialog.getByRole('button', { name: 'Keep original', exact: true }).click();
+    report.checks.push('Fix this part compares both texts in User mode, plays the saved clip and applies only an explicit current result');
+    report.checks.push('Keeping the original, closing during a retry and a changed transcript revision preserve existing edits and raw recognition');
+    report.checks.push('Unchanged recognition can be compared with a manual correction and offers no Apply, as with an empty retry');
+
+    await setMode('Dev');
     await page.reload({ waitUntil: 'domcontentloaded' });
     await page.getByRole('button', { name: 'Show transcript', exact: true }).click();
-    await transcript.getByText('Computer audio appears on the left and microphone audio on the right. Speaker numbers are estimates for this meeting.', { exact: true }).waitFor();
+    await transcript.getByText('Them marks computer audio on the left. You marks microphone audio on the right. Speaker numbers are estimates.', { exact: true }).waitFor();
     await setMode('User'); await page.reload({ waitUntil: 'domcontentloaded' });
     await page.getByRole('button', { name: 'Show transcript', exact: true }).click();
     await transcript.locator('article[data-segment-id="first"]').waitFor({ state: 'attached' });
-    assert.equal(await transcript.locator('.xx-transcript-source-label').count(), 0);
+    assert.equal(await label('first').innerText(), 'Maya');
+    assert.equal(await label('short-source').innerText(), 'Them');
     report.checks.push('Mode changes keep the exact correction editor and audio element mounted; both mode choices persist across reloads');
     assert.deepEqual(report.page_errors, []);
     report.checks.push('Copy uses every complete segment in unchanged order, including correction, unknown sources and the untruncated long token');

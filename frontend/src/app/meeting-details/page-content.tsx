@@ -214,6 +214,10 @@ export default function PageContent({ meeting, summaryData, onMeetingUpdated, ha
         {!transcriptionError && !transcriptOpen && run?.languageDetection?.state === 'detecting'
           && <p role="status" className="mx-5 mb-2 text-xs text-[var(--xx-muted)]">Detecting the recording language…</p>}
         {!transcriptOpen && run?.importedFile && !transcriptionError && !run.job && !run.pausedByUser && <p role="status" className="mx-5 mb-2 text-xs text-[var(--xx-muted)]">Recording saved. Waiting for the transcription worker…</p>}
+        {!transcriptionError && !transcriptOpen && !run?.job?.live_auto && run?.languageDetection?.state === 'background' && run.languageDetection.suggestedLanguage
+          && <p role="status" className="mx-5 mb-2 text-xs text-[var(--xx-muted)]">
+            Another language may be spoken. <button type="button" className="underline underline-offset-2" onClick={() => setTranscriptOpen(true)}>Review language</button>
+          </p>}
         <div className={`xx-saved-note-body${transcriptOpen ? ' has-transcript' : ''}`}>
           <div className="xx-saved-note-canvas"><RichNotesEditor key={meeting.id} notes={review.workspace.notes} document={review.workspace.notes_document} onChange={review.updateNotes} disabled={!review.loaded} ariaLabel="Meeting notes" placeholder="What would you like to remember?" /></div>
           <div id="saved-note-transcript" role="region" aria-label="Transcript" className="xx-saved-note-transcript" hidden={!transcriptOpen}>

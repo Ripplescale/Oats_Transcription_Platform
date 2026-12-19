@@ -80,21 +80,24 @@ test('User hides live diagnostics while keeping transcript, timestamps, and actu
   };
   await act(async () => { renderer = create(React.createElement(f.mode.DisplayModeProvider, null, React.createElement(f.Consumer), React.createElement(LiveTranscriptPanel))); });
   assert.match(texts(), /Keep this exact transcript/); assert.match(texts(), /00:12/);
+  assert.equal(renderer.root.findAllByProps({ className: 'xx-transcript-source-label' })[0].children[0], 'You');
   state.runs[0].job.segments.push({ id: 'remote', text: 'Two remote voices.', source_track: 'system',
     start_seconds: 20, live_speakers: { model: 'ls-eend-callhome', slots: [1, 2], overlap: true,
       turns: [{ start: 20.1, end: 20.8, slots: [1, 2] }] } });
   assert.match(texts(), /Transcription needs attention/); assert.doesNotMatch(texts(), /Review suggested|Processing checks|Microphone|Left: computer/);
   await act(async () => f.value.setMode('dev'));
-  assert.match(texts(), /Speakers 1, 2 · overlap/);
+  assert.equal(renderer.root.findByProps({ title: 'Show speaker times' }).children[0], 'Them · overlap');
+  assert.match(texts(), /Speakers 1, 2/);
   assert.match(texts(), /00:20\.1/);
   const remote = state.runs[0].job.segments[1];
   remote.end_seconds = 22;
   remote.call_speakers = [{ start: 20, end: 21.5, name: 'Priya', app: 'Teams' }];
   await act(async () => f.value.setMode('user'));
-  assert.match(texts(), /Priya \(Teams\) · overlap/);
+  assert.equal(renderer.root.findByProps({ title: 'Show speaker times' }).children[0], 'Priya (Teams) · overlap');
+  assert.match(texts(), /Priya \(Teams\)/);
   assert.match(texts(), /Speakers 1, 2/);
   await act(async () => f.value.setMode('dev'));
-  assert.match(texts(), /Review suggested/); assert.match(texts(), /Processing checks/); assert.match(texts(), /Microphone/);
+  assert.match(texts(), /Review suggested/); assert.match(texts(), /Processing checks/); assert.match(texts(), /You marks microphone audio/);
   assert.match(texts(), /Transcription needs attention/);
   assert.equal(state.runs[0].job.segments[0], segment); assert.equal(segment.text, 'Keep this exact transcript.');
   await act(async () => renderer.unmount());

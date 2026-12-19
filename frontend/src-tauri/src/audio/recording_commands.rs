@@ -113,6 +113,17 @@ pub fn get_active_capture() -> Result<Option<super::durable_capture::CaptureInfo
     Ok(RECORDING_MANAGER.lock().map_err(|e|e.to_string())?.as_ref().and_then(|manager|manager.capture_info()))
 }
 
+/// Read a small in-memory snapshot of the active recording's accepted source PCM.
+#[tauri::command]
+pub async fn recording_audio_health() -> Result<super::durable_capture::health::RecordingAudioHealth, String> {
+    use super::durable_capture::health::RecordingAudioHealth;
+    let manager = RECORDING_MANAGER.lock().map_err(|error| error.to_string())?;
+    if !recording_live() {
+        return Ok(RecordingAudioHealth::inactive());
+    }
+    Ok(manager.as_ref().map_or_else(RecordingAudioHealth::inactive, RecordingManager::audio_health))
+}
+
 // Listener ID for proper cleanup - prevents microphone from staying active after recording stops
 static TRANSCRIPT_LISTENER_ID: Mutex<Option<tauri::EventId>> = Mutex::new(None);
 

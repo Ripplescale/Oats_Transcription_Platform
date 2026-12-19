@@ -7,6 +7,22 @@ use crate::{local_workspace::{data_root, valid_id}, state::AppState};
 
 mod profiles;
 mod language_detection;
+mod segment_retry;
+
+#[tauri::command]
+pub async fn preview_local_segment_retry(state: tauri::State<'_, AppState>, meeting_id: String, segment_id: String) -> Result<Value, String> {
+    segment_retry::preview(state.db_manager.pool(), meeting_id, segment_id).await
+}
+
+#[tauri::command]
+pub fn configure_background_language_detection(enabled: bool) -> Result<(), String> {
+    language_detection::background::configure(enabled)
+}
+
+#[tauri::command]
+pub async fn get_background_language_detection(session_dir: String) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || language_detection::background::status(&session_dir)).await.map_err(|e| e.to_string())?
+}
 
 #[tauri::command]
 pub async fn detect_local_recording_language(session_dir: String) -> Result<Value, String> {
@@ -33,6 +49,7 @@ static RETENTION_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 static RETENTION_REQUESTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub(crate) fn shutdown_language_detection() {
+    let _ = segment_retry::interrupt(None);
     language_detection::shutdown();
 }
 
@@ -61,7 +78,7 @@ fn schedule_completed_retention(id: String, session: String, speaker: bool) {
             let Ok(_capture) = crate::audio::recording_commands::CAPTURE_START_LOCK.try_lock() else { return Ok(false); };
             if crate::audio::recording_commands::capture_in_progress() || crate::dictation::is_busy() { return Ok(false); }
             let Ok(mut children) = CHILDREN.try_lock() else { return Ok(false); };
-            if worker_activity(&mut children).map_err(|e|e.to_string())?.any_live() || language_detection::busy() { return Ok(false); }
+            if combined_worker_activity(&mut children).map_err(|e|e.to_string())?.any_live() || language_detection::busy() { return Ok(false); }
             RETENTION_BUSY.store(true, std::sync::atomic::Ordering::SeqCst);
             let _reservation = RetentionReservation;
             drop(children); // Status reads remain responsive during archive I/O.
@@ -289,6 +306,12 @@ fn ensure_job_runtime_snapshot(dir: &Path, current_config: &Path) -> Result<Path
     Ok(snapshot)
 }
 
+fn combined_worker_activity(children: &mut WorkerChildren) -> Result<WorkerActivity, std::io::Error> {
+    let mut activity = worker_activity(children)?;
+    activity.observe_exit(WorkerKind::Transcription, !segment_retry::busy());
+    Ok(activity)
+}
+
 fn worker_activity(children: &mut WorkerChildren) -> Result<WorkerActivity, std::io::Error> {
     let mut activity = WorkerActivity::default();
     for ((kind, _), child) in children.iter_mut() {
@@ -305,7 +328,7 @@ pub(crate) fn start_meeting_model_prewarm() {
             let _update_start = crate::updates::start_lease()?;
             let Ok(mut children) = CHILDREN.try_lock() else { return Ok(()); };
             if crate::audio::recording_commands::recovery_restart_requested() || crate::dictation::is_busy()
-                || worker_activity(&mut children).map_err(|error| error.to_string())?.any_live() {
+                || combined_worker_activity(&mut children).map_err(|error| error.to_string())?.any_live() {
                 return Ok(());
             }
             prepare_model_working_directory(&startup.config, "trelis")?;
@@ -338,12 +361,13 @@ fn worker_command(kind: WorkerKind, config: &Value, config_file: &Path, model: O
 }
 
 fn launch_process(kind: WorkerKind, id: &str, config_file: &Path, dir: &Path) -> Result<(),String> {
+    if kind == WorkerKind::Transcription { segment_retry::interrupt(None)?; }
     let _update_start = crate::updates::start_lease()?;
     let mut children = CHILDREN.lock().map_err(|e| e.to_string())?;
     if crate::audio::recording_commands::recovery_restart_requested() { return Err("oats is restarting to recover the recording. Wait for it to reopen before starting speech processing.".into()); }
     if RETENTION_BUSY.load(std::sync::atomic::Ordering::SeqCst) { return Err("Finishing recording storage cleanup. Try again in a moment.".into()); }
     if crate::dictation::is_busy() { return Err("Finish or cancel dictation before starting local transcription.".into()); }
-    if !worker_activity(&mut children).map_err(|e|e.to_string())?.admits(kind) {
+    if !combined_worker_activity(&mut children).map_err(|e|e.to_string())?.admits(kind) {
         return Err(match kind {
             WorkerKind::Transcription => "A transcription job is already running. Finish or stop it before starting another transcript.",
             WorkerKind::Speaker => "Speaker labeling is already running. Wait for it to finish before starting another speaker job.",
@@ -477,7 +501,7 @@ fn supervise_transcription(id: String, generation: uuid::Uuid, dir: PathBuf) {
 /// child, so a meeting job cannot race a dictation model into memory.
 pub(crate) fn reserve_for_dictation() -> Result<(), String> {
     let mut children = CHILDREN.lock().map_err(|e| e.to_string())?;
-    if worker_activity(&mut children).map_err(|e|e.to_string())?.any_live() {
+    if combined_worker_activity(&mut children).map_err(|e|e.to_string())?.any_live() {
         return Err("Wait for transcription and speaker labeling to finish before starting dictation.".into());
     }
     crate::dictation::try_claim()?;
@@ -491,7 +515,7 @@ pub(crate) fn reserve_for_dictation() -> Result<(), String> {
 pub(crate) fn update_work_active() -> Result<bool, String> {
     if RETENTION_BUSY.load(std::sync::atomic::Ordering::SeqCst) { return Ok(true); }
     let mut children = CHILDREN.try_lock().map_err(|_| "Local speech work is changing. Try installing again when it finishes.".to_owned())?;
-    worker_activity(&mut children).map(|activity| activity.any_live())
+    combined_worker_activity(&mut children).map(|activity| activity.any_live())
         .map_err(|_| "Could not verify that local speech work has stopped.".to_owned())
 }
 
@@ -502,7 +526,7 @@ pub(crate) fn prepare_idle_dictation(prepare: impl FnOnce() -> Result<(), String
     let _update_start = crate::updates::start_lease()?;
     let mut children = CHILDREN.try_lock().map_err(|_| "Local speech work is busy.".to_owned())?;
     if crate::dictation::is_busy() { return Err("Dictation is already active.".into()); }
-    if worker_activity(&mut children).map_err(|e|e.to_string())?.any_live() {
+    if combined_worker_activity(&mut children).map_err(|e|e.to_string())?.any_live() {
         return Err("Local transcription or speaker labeling is already active.".into());
     }
     #[cfg(windows)]
@@ -536,7 +560,7 @@ pub fn get_speaker_job_status(job_id: String) -> Result<Value,String> {
 }
 
 #[tauri::command]
-pub async fn start_local_transcription(session_dir: String, profile: String, language_mode: String, project_id: Option<String>, workflow_role: Option<String>, final_profile: Option<String>) -> Result<Value, String> {
+pub async fn start_local_transcription(live_auto: Option<bool>, session_dir: String, profile: String, language_mode: String, project_id: Option<String>, workflow_role: Option<String>, final_profile: Option<String>) -> Result<Value, String> {
     let _update_start = crate::updates::start_lease()?;
     prioritize_user_work();
     while RETENTION_BUSY.load(std::sync::atomic::Ordering::SeqCst) {
@@ -544,16 +568,20 @@ pub async fn start_local_transcription(session_dir: String, profile: String, lan
     }
     tokio::task::spawn_blocking(move || {
         let _update_start = _update_start;
-        start_local_transcription_inner(session_dir, profile, language_mode, project_id, workflow_role, final_profile)
+        start_local_transcription_inner(live_auto.unwrap_or(false), session_dir, profile, language_mode, project_id, workflow_role, final_profile)
     })
         .await.map_err(|e|e.to_string())?
 }
 
-fn start_local_transcription_inner(session_dir: String, profile: String, language_mode: String, project_id: Option<String>, workflow_role: Option<String>, final_profile: Option<String>) -> Result<Value, String> {
+fn start_local_transcription_inner(live_auto: bool, session_dir: String, profile: String, language_mode: String, project_id: Option<String>, workflow_role: Option<String>, final_profile: Option<String>) -> Result<Value, String> {
     let _start_guard = JOB_START_LOCK.lock().map_err(|e| e.to_string())?;
     let selected = profile_for(&profile)?;
     selected.validate_language(&language_mode)?;
     validate_workflow_role(workflow_role.as_deref(), &profile)?;
+    if live_auto && (workflow_role.as_deref() != Some("live-final")
+        || selected.model != "trelis" || language_mode != "hinglish") {
+        return Err("Live Auto must start with a primary Hinglish transcript.".into());
+    }
     validate_final_profile(final_profile.as_deref())?;
     if let Some(final_id) = final_profile.as_deref() { profile_for(final_id)?.validate_language(&language_mode)?; }
     if let Some(id) = &project_id { valid_id(id)?; }
@@ -582,7 +610,23 @@ fn start_local_transcription_inner(session_dir: String, profile: String, languag
     let job_id = uuid::Uuid::new_v4().to_string();
     let dir = job_dir(&job_id)?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    // Snapshot only installed, language-qualified routes. This is separate from
+    // the manual timing policy; the primary Trelis worker owns both tracks.
+    let mut routes = serde_json::Map::new();
+    if live_auto {
+        routes.insert("hinglish".to_owned(), json!(profile));
+        let registry = runtime_registry(&config);
+        for route in profiles::PROFILES.iter().filter(|p| p.model != "trelis") {
+            if !registry_supports_profile(registry.as_ref(), route.id) { continue; }
+            for &code in route.languages {
+                if route.language_available(&config, code) {
+                    routes.insert(code.to_owned(), json!(route.id));
+                }
+            }
+        }
+    }
     let request = json!({"version":1,"job_id":job_id,"session_dir":session.to_string_lossy(),"profile":profile,
+        "live_auto":live_auto,"live_routes":routes,
         "language_mode":language_mode,"project_id":project_id,"workflow_role":workflow_role,"final_profile":final_profile,
         "capture_session_id":capture["session_id"],"created_at":chrono::Utc::now().to_rfc3339()});
     fs::write(dir.join("request.json"),serde_json::to_vec_pretty(&request).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
@@ -791,6 +835,7 @@ async fn has_bindings_pool(pool: &sqlx::SqlitePool) -> Result<bool,String> {
 }
 
 fn stop_meeting_workers(lease: MeetingDeletionLease, ids: HashSet<String>) -> Result<MeetingDeletionLease,String> {
+    segment_retry::interrupt(Some(&lease.sessions))?;
     language_detection::cancel_for_removal(&lease.sessions)?;
     stop_meeting_workers_at(&data_root()?, lease, ids)
 }
@@ -855,7 +900,7 @@ fn stop_meeting_workers_at(root: &Path, mut lease: MeetingDeletionLease, ids: Ha
 }
 
 fn project_request_metadata(status: &mut Value, request: &Value) {
-    for key in ["workflow_role", "capture_session_id", "language_mode", "created_at", "final_profile"] {
+    for key in ["workflow_role", "capture_session_id", "language_mode", "created_at", "final_profile", "live_auto"] {
         status[key] = request[key].clone();
     }
 }

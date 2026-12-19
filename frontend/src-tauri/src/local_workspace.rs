@@ -289,6 +289,202 @@ pub struct Correction {
     pub updated_at: String,
 }
 
+// Never derive a job path by parsing an editor-provided segment ID. The caller
+// supplies the meeting's unique database binding, including for legacy IDs.
+fn ordinary_job_path(path: &Path, directory: bool) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !is_link_or_reparse(&meta)
+            && (if directory { meta.is_dir() } else { meta.is_file() }) => Ok(true),
+        Ok(_) => Err("Unsafe local transcription path".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn read_job_json(path: &Path) -> Result<serde_json::Value, String> {
+    if !ordinary_job_path(path, false)? { return Err("Missing live transcript state".into()); }
+    serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+}
+
+// The worker holds this same lock only while validating pins and publishing a
+// checkpoint. Kernel-managed handles release automatically even after a crash.
+fn correction_lock(job: &Path) -> Result<fs::File, String> {
+    let path = job.join("protected-segments.lock");
+    ordinary_job_path(&path, false)?;
+    let mut options = OpenOptions::new();
+    options.create(true).read(true).write(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(0);
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let result = options.open(&path);
+        #[cfg(unix)]
+        let result = result.and_then(|file| {
+            use std::os::fd::AsRawFd;
+            extern "C" { fn flock(fd: i32, operation: i32) -> i32; }
+            // SAFETY: file owns a live fd for this call. LOCK_EX | LOCK_NB
+            // matches fcntl.flock in the Python worker on macOS and Linux.
+            if unsafe { flock(file.as_raw_fd(), 2 | 4) } == 0 {
+                Ok(file)
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        });
+        match result {
+            Ok(file) => return Ok(file),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+                || (cfg!(windows) && e.raw_os_error() == Some(32)) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err("Transcript is updating. Please retry saving your edit.".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+fn protect_live_corrections(
+    root: &Path, bound_job: &str, previous: &serde_json::Value, corrections: &[Correction],
+) -> Result<(), String> {
+    let job = object_dir(root, "jobs", bound_job)?;
+    // Ordinary imported transcripts and old jobs may have no worker files.
+    for path in [root, job.parent().ok_or("Missing jobs directory")?, job.as_path()] {
+        if !ordinary_job_path(path, true)? { return Ok(()); }
+    }
+    let request_path = job.join("request.json");
+    if !ordinary_job_path(&request_path, false)? { return Ok(()); }
+    let request = read_job_json(&request_path)?;
+    if request["live_auto"] != true { return Ok(()); }
+    if request["job_id"] != bound_job { return Err("Live transcription job mismatch".into()); }
+
+    let _lock = correction_lock(&job)?;
+    let status = read_job_json(&job.join("status.json"))?;
+    if status["job_id"] != bound_job { return Err("Live transcription checkpoint mismatch".into()); }
+    let active = status["segments"].as_array().ok_or("Missing live segments")?.iter()
+        .filter_map(|s| Some((s["id"].as_str()?, s["text"].as_str()?)))
+        .collect::<std::collections::HashMap<_, _>>();
+    let saved = previous["corrections"].as_array().into_iter().flatten()
+        .filter_map(|s| Some((s["segment_id"].as_str()?, s["original_text"].as_str()?, s["text"].as_str()?)))
+        .collect::<HashSet<_>>();
+    let path = job.join("protected-segments.json");
+    let mut ids = std::collections::BTreeSet::<String>::new();
+    if ordinary_job_path(&path, false)? {
+        let pins = read_job_json(&path)?;
+        ids = serde_json::from_value(pins["ids"].clone()).map_err(|e| e.to_string())?;
+    }
+    let mut changed = false;
+    for correction in corrections {
+        let id = correction.segment_id.as_str();
+        let original = correction.original_text.as_str();
+        if active.get(id).copied() != Some(original) {
+            // A previously saved historical reference must survive another edit.
+            if saved.contains(&(id, original, correction.text.as_str())) { continue; }
+            return Err("The live transcript changed before the edit was saved. Reload and retry your correction.".into());
+        }
+        valid_id(id)?;
+        if !id.strip_prefix(bound_job).is_some_and(|suffix|
+            suffix.starts_with("-microphone-") || suffix.starts_with("-system-"))
+        {
+            return Err("Correction belongs to a different transcription job".into());
+        }
+        changed |= ids.insert(id.to_owned());
+    }
+    if changed {
+        // Publish before saving the revision. Pins are monotone, including after
+        // an edit is cleared, so the worker never rewrites a corrected source.
+        let mut temp = tempfile::NamedTempFile::new_in(&job).map_err(|e| e.to_string())?;
+        serde_json::to_writer(&mut temp, &serde_json::json!({"ids": ids})).map_err(|e| e.to_string())?;
+        temp.as_file().sync_all().map_err(|e| e.to_string())?;
+        temp.persist(path).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod correction_pin_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    fn edit(id: &str) -> Correction {
+        Correction {
+            segment_id: id.to_owned(), original_text: "source".into(),
+            text: "corrected".into(), updated_at: "then".into(),
+        }
+    }
+
+    fn fixture(root: &Path, live_auto: bool) -> PathBuf {
+        let job = root.join("jobs/job");
+        fs::create_dir_all(&job).unwrap();
+        fs::write(job.join("request.json"), json!({"job_id":"job","live_auto":live_auto}).to_string()).unwrap();
+        fs::write(job.join("status.json"), json!({"job_id":"job","segments":[
+            {"id":"job-system-0","text":"source"},
+            {"id":"job-microphone-c-1-1000","text":"source"},
+            {"id":"job-system-3000","text":"new version"}
+        ]}).to_string()).unwrap();
+        job
+    }
+
+    #[test]
+    fn pin_current_sources_before_editing_and_never_forget_a_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let job = fixture(root, true);
+        let mut first = edit("job-system-0");
+        protect_live_corrections(root,"job",&Value::Null,&[first.clone()]).unwrap();
+        let previous = json!({"corrections":[first]});
+        first.text = "changed correction".into();
+        protect_live_corrections(root,"job",&previous,&[first]).unwrap();
+        protect_live_corrections(root,"job",&previous,&[edit("job-microphone-c-1-1000")]).unwrap();
+        assert_eq!(read_job_json(&job.join("protected-segments.json")).unwrap(),
+            json!({"ids":["job-microphone-c-1-1000","job-system-0"]}));
+    }
+
+    #[test]
+    fn stale_raw_source_rejects_new_edits_but_preserves_previous_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let job = fixture(root, true);
+        let stale = edit("job-system-3000");
+        assert!(protect_live_corrections(root,"job",&Value::Null,&[stale.clone()]).is_err());
+        assert!(protect_live_corrections(root,"job",&Value::Null,&[edit("job-system-5000")]).is_err());
+        assert!(!job.join("protected-segments.json").exists());
+        let previous = json!({"corrections":[stale]});
+        protect_live_corrections(root,"job",&previous,&[stale, edit("job-system-0")]).unwrap();
+        assert_eq!(read_job_json(&job.join("protected-segments.json")).unwrap(),json!({"ids":["job-system-0"]}));
+    }
+
+    #[test]
+    fn manual_legacy_and_unrelated_jobs_cannot_receive_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let job = fixture(root, false);
+        let save = |bound, id| protect_live_corrections(root,bound,&Value::Null,&[edit(id)]);
+        save("job","job-system-0").unwrap();
+        save("missing","legacy").unwrap();
+        assert!(!job.join("protected-segments.lock").exists());
+        fixture(root, true);
+        assert!(save("../job","job-system-0").is_err());
+        assert!(save("job","other-system-0").is_err());
+        fs::write(job.join("request.json"), r#"{"job_id":"other","live_auto":true}"#).unwrap();
+        assert!(save("job","job-system-0").is_err());
+        assert!(!job.join("protected-segments.json").exists());
+    }
+
+    #[test]
+    fn unreadable_pins_are_never_silently_discarded() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = fixture(dir.path(), true);
+        let pins = job.join("protected-segments.json");
+        fs::write(&pins, "{").unwrap();
+        assert!(protect_live_corrections(dir.path(),"job",&Value::Null,&[edit("job-system-0")]).is_err());
+        assert_eq!(fs::read_to_string(pins).unwrap(), "{");
+    }
+}
+
 fn empty_workspace(id: &str) -> serde_json::Value {
     serde_json::json!({"version":1,"meeting_id":id,"revision":0,"notes":"","corrections":[],"project_id":null,"profile":null,"tags":[]})
 }
@@ -381,6 +577,14 @@ pub async fn save_transcript_workspace(
             return Err("A correction no longer matches a verified transcript source. Reload before saving.".into());
         }
     }
+    // Query before taking either lock. The binding table is created lazily on
+    // first local import. A meeting can own at most one bound job.
+    let bound_job: Option<String> = if !corrections.is_empty() && sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='local_transcription_bindings'"
+    ).fetch_one(state.db_manager.pool()).await.map_err(|e| e.to_string())? != 0 {
+        sqlx::query_scalar("SELECT job_id FROM local_transcription_bindings WHERE meeting_id=?")
+            .bind(&meeting_id).fetch_optional(state.db_manager.pool()).await.map_err(|e| e.to_string())?
+    } else { None };
     let _guard = STORE_LOCK.lock().map_err(|e| e.to_string())?;
     let root = data_root()?;
     // Historical workspaces can refer to an unavailable folder. Keep those
@@ -397,6 +601,12 @@ pub async fn save_transcript_workspace(
         if names.len()>100 || names.values().any(|name|name.len()>200) { return Err("Speaker names exceed local limits".into()); }
         for id in names.keys() { valid_id(id)?; }
         value["speaker_names"]=serde_json::to_value(names).map_err(|e|e.to_string())?;
+    }
+    if value["revision"].as_u64() != Some(expected_revision) {
+        return Err("This workspace changed in another window. Reload before saving.".into());
+    }
+    if let Some(job) = bound_job {
+        protect_live_corrections(&root, &job, &value, &corrections)?;
     }
     value["notes"] = notes.into(); value["corrections"] = serde_json::to_value(corrections).map_err(|e|e.to_string())?;
     value["project_id"] = serde_json::to_value(project_id).map_err(|e|e.to_string())?;

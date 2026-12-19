@@ -8,12 +8,13 @@ use sha2::{Digest, Sha256};
 pub(crate) static CALLHOME_MODEL: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 const FILES: &[(&str, &[u8])] = &[
-    ("worker.py", b"import runpy\nrunpy.run_module('sttbench.local_worker', run_name='__main__')\n"),
+    ("worker.py", b"import runpy\nrunpy.run_module('sttbench.local_worker', run_name='__main__', alter_sys=True)\n"),
     ("models.json", include_bytes!("../../../stt_lab/models.json")),
     ("sttbench/__init__.py", include_bytes!("../../../stt_lab/sttbench/__init__.py")),
     ("sttbench/__main__.py", include_bytes!("../../../stt_lab/sttbench/__main__.py")),
     ("sttbench/cli.py", include_bytes!("../../../stt_lab/sttbench/cli.py")),
     ("sttbench/execution.py", include_bytes!("../../../stt_lab/sttbench/execution.py")),
+    ("sttbench/live_auto.py", include_bytes!("../../../stt_lab/sttbench/live_auto.py")),
     ("sttbench/local_worker.py", include_bytes!("../../../stt_lab/sttbench/local_worker.py")),
     ("sttbench/live_speakers.py", include_bytes!("../../../stt_lab/sttbench/live_speakers.py")),
     ("sttbench/recording_language.py", include_bytes!("../../../stt_lab/sttbench/recording_language.py")),
@@ -26,6 +27,7 @@ const FILES: &[(&str, &[u8])] = &[
     ("sttbench/speaker_reconciliation.py", include_bytes!("../../../stt_lab/sttbench/speaker_reconciliation.py")),
     ("sttbench/speaker_supervision.py", include_bytes!("../../../stt_lab/sttbench/speaker_supervision.py")),
     ("sttbench/speaker_worker.py", include_bytes!("../../../stt_lab/sttbench/speaker_worker.py")),
+    ("sttbench/segment_retry.py", include_bytes!("../../../stt_lab/sttbench/segment_retry.py")),
     ("sttbench/speech_gate.py", include_bytes!("../../../stt_lab/sttbench/speech_gate.py")),
     ("sttbench/runtime/__init__.py", include_bytes!("../../../stt_lab/sttbench/runtime/__init__.py")),
     ("sttbench/runtime/api.py", include_bytes!("../../../stt_lab/sttbench/runtime/api.py")),

@@ -1,3 +1,27 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Call detected · oats</title><link rel="icon" href="oats-buddy.png"><link rel="stylesheet" href="meeting-prompt.css"><script src="meeting-prompt.js" defer></script></head>
-<body><main aria-labelledby="title"><div class="brand"><img src="oats-buddy.png" width="32" height="32" alt=""><div class="eyebrow">oats · HERE WHEN YOU NEED ME</div></div><h1 id="title">Call audio detected</h1><p id="description">Loading call details…</p><div class="actions"><button id="record" disabled>Record call</button><button id="dismiss" disabled>Dismiss</button></div><p id="status" role="status">Recording starts only when you choose.</p></main></body></html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Call detected · oats</title>
+  <link rel="icon" href="oats-buddy.png">
+  <link rel="stylesheet" href="meeting-prompt.css">
+  <script src="meeting-prompt.js" defer></script>
+</head>
+<body>
+  <main aria-labelledby="title">
+    <div class="brand">
+      <img src="oats-buddy.png" width="24" height="24" alt="">
+      <div>
+        <h1 id="title">Call</h1>
+        <p id="status" role="status">Checking…</p>
+      </div>
+    </div>
+    <div class="actions">
+      <button id="record" type="button" disabled>Record</button>
+      <button id="dismiss" type="button" disabled>Dismiss</button>
+    </div>
+    <p id="error" role="alert" tabindex="0" hidden></p>
+  </main>
+</body>
+</html>
