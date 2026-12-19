@@ -7,6 +7,12 @@ on:
       - 'scripts/recorder-check/**'
       - 'scripts/qualify-live-panel.cjs'
   workflow_dispatch:
+    inputs:
+      seconds:
+        description: Timed recording in seconds
+        type: choice
+        default: '120'
+        options: ['120', '3600']
 
 permissions:
   contents: read
@@ -26,9 +32,10 @@ jobs:
           - runner: macos-15-intel
             platform: x86_64
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 90
     env:
       PLATFORM: ${{ matrix.platform }}
+      OATS_CALL_SECONDS: ${{ inputs.seconds || '3600' }}
       NEXT_TELEMETRY_DISABLED: '1'
       PYTHONDONTWRITEBYTECODE: '1'
     steps:

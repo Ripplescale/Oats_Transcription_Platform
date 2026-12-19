@@ -36,17 +36,16 @@ function entry(i) {
 // Measure every phrase on its own track. A first-word error must not remove
 // a slow result. When needed, a later content word confirms the same phrase.
 // Keep the first word's timing and accuracy separately in the report.
-function checkTimings(frames, markers) {
+function checkTimings(frames, markers, rounds) {
   const delays = [];
   const wordDelays = [];
   const totals = {};
   for (const { word, confirm, start, track } of markers) {
     let seen = 0;
     const counts = frames.map(frame => ({
-      at: frame.at, count: frame[track].filter(w => w === word).length,
-      other: frame[track].filter(w => w === confirm).length,
+      at: frame.at, count: frame[track][word] ?? 0, other: frame[track][confirm] ?? 0,
     }));
-    for (let round = 0; round < 12; round++) {
+    for (let round = 0; round < rounds; round++) {
       const onset = start + round * 10;
       const current = counts.filter(frame => frame.at >= onset && frame.at < onset + 10);
       const match = current.find(frame => Math.max(frame.count, frame.other) > round);
@@ -69,9 +68,9 @@ function checkTimings(frames, markers) {
     first_words: measure(wordDelays), microphone: byTrack('microphone'), system: byTrack('system') };
   console.log('Panel timing', JSON.stringify(report));
   assert.equal(markers.length, 6);
-  assert.ok(Object.values(totals).every(([, first, other]) => Math.max(first, other) === 12));
-  assert.equal(report.microphone.found, 36);
-  assert.equal(report.system.found, 36);
+  assert.ok(Object.values(totals).every(([, first, other]) => Math.max(first, other) === rounds));
+  assert.equal(report.microphone.found, 3 * rounds);
+  assert.equal(report.system.found, 3 * rounds);
   assert.ok(report.microphone.p95 <= 4 && report.system.p95 <= 4);
 }
 
@@ -115,16 +114,40 @@ async function main() {
       const seen = new Set();
       const final = new Set();
       let labels = 0;
-      for (const { status, at } of frames) {
-        const frame = { at, microphone: [], system: [] };
+      let previous = [];
+      const committed = new Map();
+      const duration = Number(process.env.OATS_CALL_SECONDS ?? 120);
+      assert.ok([120, 3600].includes(duration));
+      const updates = [];
+      for (const { status, at, from } of frames) {
+        assert.ok(Number.isInteger(from) && from >= 0 && from <= previous.length);
+        status.segments = previous.slice(0, from).concat(status.segments);
+        previous = status.segments;
+        const frame = { at, microphone: Object.create(null), system: Object.create(null) };
+        const count = (track, tokens) => {
+          const values = frame[track];
+          for (const token of tokens) values[token] = (values[token] ?? 0) + 1;
+        };
         if (timed) words.push(frame);
         assert.equal(status.live_engine, 'zipformer');
         run.job = status;
         run.recording = status.state === 'running';
+        const before = performance.now();
         await update();
-        const visible = [...status.segments, ...(status.live_partials ?? [])]
+        if (run.recording) updates.push(performance.now() - before);
+        const history = [...status.segments, ...(status.live_partials ?? [])]
           .filter(row => row.text.trim() && !transcript.omitQuietMicrophoneText(row))
           .sort((a, b) => a.start_seconds - b.start_seconds || a.source_track.localeCompare(b.source_track));
+        // While following, the actual panel shows the newest 100 entries.
+        // Older words count only if a previous frame actually displayed them.
+        const first = run.recording ? Math.max(0, history.length - 100) : 0;
+        for (let i = 0; i < first; i++) {
+          const row = history[i];
+          const saved = committed.get(row.id);
+          assert.ok(saved && saved.src === row.source_track && saved.text === row.text);
+          if (timed) count(saved.src, saved.tokens);
+        }
+        const visible = history.slice(first);
         const articles = view.root.findAllByType('article');
         assert.deepEqual(ids(), visible.map(row => row.id));
         assert.equal(new Set(ids()).size, ids().length);
@@ -133,7 +156,9 @@ async function main() {
           assert.equal(article.props['data-source-channel'], row.source_track);
           const text = article.findAllByType('p').find(p => p.props.dir === 'auto');
           assert.equal(text.children.join(''), transcript.romanizeTranscriptFillers(row.text));
-          if (timed) frame[row.source_track].push(...(text.children.join('').toLowerCase().match(/[a-z]+/g) ?? []));
+          const tokens = text.children.join('').toLowerCase().match(/[a-z]+/g) ?? [];
+          if (timed) count(row.source_track, tokens);
+          if (!row.provisional) committed.set(row.id, { src: row.source_track, text: row.text, tokens });
           const liveBadge = article.findAllByType('span').some(s => s.children.join('') === 'Live');
           assert.equal(liveBadge, Boolean(row.provisional));
           if (liveBadge) {
@@ -154,9 +179,11 @@ async function main() {
       assert.deepEqual([...final].sort(), ['microphone', 'system']);
       assert.equal(run.job.state, 'complete');
       assert.ok(labels > 0);
-      if (timed) checkTimings(words, read('markers.json'));
+      if (timed) checkTimings(words, read('markers.json'), duration / 10);
+      updates.sort((a, b) => a - b);
+      const update95 = updates[Math.ceil(.95 * updates.length) - 1];
       console.log('Recorder panel', JSON.stringify({ frames: frames.length, live_channels: seen.size,
-        live_speaker_labels: labels, final_rows: ids().length }));
+        live_speaker_labels: labels, final_rows: ids().length, test_renderer_p95_ms: Number(update95.toFixed(2)) }));
       return;
     }
     assert.deepEqual(ids(), tail());

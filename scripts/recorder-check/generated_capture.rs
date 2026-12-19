@@ -32,10 +32,42 @@ fn observe(job: &Path) -> Option<Value> {
     Some(live_projection::for_display(status, None, None))
 }
 
+// The production recorder and transcript reader run independently. Keep the
+// 20 ms callback clock separate from the file reader, including after stop.
+fn sample_views(job: &Path, start: Instant, duration: f64) -> Result<Vec<Value>> {
+    let mut previous: Vec<Value> = Vec::new();
+    let mut views = Vec::new();
+    let mut last = 0.;
+    let mut next_tick = 0.;
+    while start.elapsed().as_secs_f64() < duration + 30. {
+        let interval = if next_tick >= duration { 0.05 } else { 0.4 };
+        next_tick += interval;
+        thread::sleep(Duration::from_secs_f64(next_tick).saturating_sub(start.elapsed()));
+        let Some(mut status) = observe(job) else { continue };
+        let at = start.elapsed().as_secs_f64();
+        ensure!(status["state"] != "failed", "Worker reported a failure");
+        let done = status["state"] == "complete";
+        let seconds = status["processed_audio_seconds"].as_f64().unwrap_or(0.);
+        if !done && (status["state"] != "running" || seconds <= last) { continue; }
+        // Save the changed suffix of each frame, including updates to old speaker
+        // estimates. Copying a full hour of history every second grows quadratically.
+        let Value::Array(rows) = status["segments"].take() else {
+            anyhow::bail!("Expected the full segment list from the display projection")
+        };
+        let from = rows.iter().zip(&previous).take_while(|(a, b)| a == b).count();
+        status["segments"] = Value::Array(rows[from..].to_vec());
+        previous = rows;
+        views.push(json!({"at":at, "from":from, "status":status}));
+        last = seconds;
+        if done { return Ok(views); }
+    }
+    anyhow::bail!("The recording did not produce a final view within 30 seconds")
+}
+
 fn main() -> Result<()> {
     ensure!(env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted"));
     let samples: usize = env::args().nth(1).ok_or_else(|| anyhow::anyhow!("missing length"))?.parse()?;
-    ensure!(samples == 45 * RATE + RATE * 3 / 8 || samples == 120 * RATE + RATE * 3 / 8);
+    ensure!([45, 120, 3600].into_iter().any(|s| samples == s * RATE + RATE * 3 / 8));
     let root = env::current_dir()?;
     let job = root.join("synthetic job");
     let input = [audio(&root.join("mic.raw"))?, audio(&root.join("far.raw"))?];
@@ -47,9 +79,9 @@ fn main() -> Result<()> {
     io::stdin().read_line(&mut signal)?;
     ensure!(signal.trim() == "begin");
     let start = Instant::now();
-    let mut views = Vec::new();
+    let duration = samples as f64 / RATE as f64;
+    let viewer = thread::spawn(move || sample_views(&job, start, duration));
     let mut current = 0;
-    let mut last = 0.;
     while current < samples {
         let end = (current + RATE / 50).min(samples);
         let target = Duration::from_secs_f64(end as f64 / RATE as f64);
@@ -60,31 +92,12 @@ fn main() -> Result<()> {
                                 &phrase[offset..offset + end - current]);
         }
         current = end;
-        if current % (RATE * 2 / 5) == 0 {
-            if let Some(status) = observe(&job) {
-                let seconds = status["processed_audio_seconds"].as_f64().unwrap_or(0.);
-                if status["state"] == "running" && seconds > last {
-                    views.push(json!({"at":start.elapsed().as_secs_f64(), "status":status}));
-                    last = seconds;
-                }
-            }
-        }
     }
     let samples_lost = recorder.sink.dropped_samples();
     recorder.finish(samples as f64 / RATE as f64)?;
     ensure!(samples_lost == 0 && recorder.sink.dropped_samples() == 0);
     let finish_s = start.elapsed().as_secs_f64() - samples as f64 / RATE as f64;
-    while start.elapsed().as_secs_f64() < samples as f64 / RATE as f64 + 15. {
-        if let Some(status) = observe(&job) {
-            if status["state"] == "complete" {
-                views.push(json!({"at":start.elapsed().as_secs_f64(), "status":status}));
-                break;
-            }
-            ensure!(status["state"] != "failed", "Worker reported a failure");
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-    ensure!(views.last().is_some_and(|v| v["status"]["state"] == "complete"));
+    let views = viewer.join().map_err(|_| anyhow::anyhow!("View reader stopped"))??;
     fs::write(root.join("generated-views.json"), serde_json::to_vec(&views)?)?;
     println!("Recorded {} samples per channel with {} lost. WAV verification took {:.3} s",
              samples, samples_lost, finish_s);

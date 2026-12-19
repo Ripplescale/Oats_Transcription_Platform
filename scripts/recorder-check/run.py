@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from array import array
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 import json
 import os
 from pathlib import Path
@@ -140,30 +140,51 @@ def marked_audio(base, bench):
     return inputs
 
 
-def waveform(path, sample_count):
-    with wave.open(str(path), "rb") as source:
-        assert (source.getnchannels(), source.getframerate(), source.getsampwidth()) == (1, RATE, 2)
-        assert source.getnframes() == sample_count
-        return array("h", source.readframes(sample_count))
-
-
 def check_audio(capture, inputs, sample_count):
     events = [json.loads(row) for row in (capture / "timeline.jsonl").read_text().splitlines()]
     assert events[-1]["kind"] == "capture_finalized"
     assert not any(event["kind"] == "gap" for event in events)
-    saved = []
-    for track, original in zip(TRACKS, inputs):
+    for track in TRACKS:
         packets = [item for item in events if item["kind"] == "audio_chunk" and item["track"] == track]
         assert len(packets) == sample_count // RATE + 1 and sum(p["sample_count"] for p in packets) == sample_count
         assert packets[-1]["sample_count"] == sample_count % RATE
-        actual = waveform(capture / (track + ".wav"), sample_count)
-        expected = array("h", original)
-        assert max(abs(value - expected[i % len(expected)]) for i, value in enumerate(actual)) <= 1
-        saved.append(actual)
-    mix = waveform(capture / "audio.wav", sample_count)
-    for a, b, value in zip(*saved, mix):
-        assert min(32767, max(-32768, a + b)) == value
+
+    # Verify every byte, using one ten-second period at a time. Check the
+    # first period sample by sample, then compare all repetitions and the tail.
+    with ExitStack() as stack:
+        sources = [stack.enter_context(wave.open(str(capture / (track + ".wav")), "rb"))
+                   for track in (*TRACKS, "audio")]
+        for source in sources:
+            assert (source.getnchannels(), source.getframerate(), source.getsampwidth()) == (1, RATE, 2)
+            assert source.getnframes() == sample_count
+        blocks = [source.readframes(10 * RATE) for source in sources]
+        saved = [array("h", block) for block in blocks]
+        for expected, output in zip(inputs, saved):
+            assert len(expected) == 2 * len(output) == 20 * RATE
+            assert all(abs(a - b) <= 1 for a, b in zip(array("h", expected), output))
+        assert len(saved[2]) == 10 * RATE
+        assert all(min(32767, max(-32768, a + b)) == mix for a, b, mix in zip(*saved))
+        for offset in range(10 * RATE, sample_count, 10 * RATE):
+            frames = min(10 * RATE, sample_count - offset)
+            for source, block in zip(sources, blocks):
+                assert source.readframes(frames) == block[:2 * frames], f"Playback differs at frame {offset}"
     return len(events)
+
+
+def resident(process):
+    if os.name != "nt":
+        return round(int(subprocess.check_output(["ps", "-o", "rss=", "-p", str(process.pid)])) / 1024, 1)
+    import ctypes as ct
+
+    class Counters(ct.Structure):
+        _fields_ = [("size", ct.c_uint32), ("faults", ct.c_uint32), ("peak", ct.c_size_t),
+                    ("current", ct.c_size_t), ("other", ct.c_size_t * 6)]
+
+    data = Counters()
+    data.size = ct.sizeof(data)
+    if not ct.windll.psapi.GetProcessMemoryInfo(ct.c_void_p(int(process._handle)), ct.byref(data), data.size):
+        raise ct.WinError()
+    return round(data.current / 2**20, 1)
 
 
 def check_speech(base, job, bench, duration, timed):
@@ -201,7 +222,7 @@ def check_speech(base, job, bench, duration, timed):
                   word_totals={word: words.count(word) for word in sorted(targets)})), flush=True)
             for marker in markers:
                 if marker["track"] == track:
-                    assert max(words.count(marker[k]) for k in ("word", "confirm")) == 12
+                    assert max(words.count(marker[k]) for k in ("word", "confirm")) == int(duration // 10)
         for view in live:
             if any(row["source_track"] == track and row["text"].strip()
                    for row in view["status"].get("live_partials", [])):
@@ -235,7 +256,9 @@ def main():
     record(base, assets, config, bench, inputs, 45, False)
     timed = base / "timed"
     timed.mkdir()
-    record(timed, assets, config, bench, marked_audio(timed, bench), 120, True)
+    seconds = int(os.environ.get("OATS_CALL_SECONDS", "120"))
+    assert seconds in (120, 3600)
+    record(timed, assets, config, bench, marked_audio(timed, bench), seconds, True)
 
 
 def record(base, assets, config, bench, inputs, seconds, timed):
@@ -265,7 +288,17 @@ def record(base, assets, config, bench, inputs, seconds, timed):
         with started(command, cwd=base, env=env, stdin=subprocess.DEVNULL) as process:
             recorder.stdin.write("begin\n")
             recorder.stdin.flush()
-            code = recorder.wait(timeout=seconds + 60)
+            start = time.monotonic()
+            for minute in range(1, seconds // 60):
+                try:
+                    recorder.wait(timeout=max(0, start + 60 * minute - time.monotonic()))
+                    raise RuntimeError("The recorder ended early")
+                except subprocess.TimeoutExpired:
+                    pass
+                assert process.poll() is None, "The speech process ended early"
+                print("Recorder memory", json.dumps(dict(platform=os.environ["PLATFORM"], minute=minute,
+                      speech_mib=resident(process), recorder_mib=resident(recorder))), flush=True)
+            code = recorder.wait(timeout=max(30, start + seconds + 150 - time.monotonic()))
             print(recorder.stdout.read().strip(), flush=True)
             if code or process.wait(timeout=15):
                 status = job / "status.json"
