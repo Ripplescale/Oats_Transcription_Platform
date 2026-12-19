@@ -37,7 +37,11 @@ SETUP_WORKER_FILES = (
     "sttbench/runtime/direct_openvino.py",
     "sttbench/runtime/direct_openvino_assets.py",
 )
-APP_SHA = "15de3ba739bafe69a370f7d4a7e98458ca23716a07c7b5540915bf224bed4644"
+CRT_FILES = frozenset({
+    "concrt140.dll", "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll",
+    "msvcp140_atomic_wait.dll", "msvcp140_codecvt_ids.dll", "vccorlib140.dll",
+    "vcruntime140.dll", "vcruntime140_1.dll", "vcruntime140_threads.dll",
+})
 
 
 def encoded(value):
@@ -54,7 +58,8 @@ def digest(path):
 
 
 def registry_sha256():
-    return digest(REPO / "stt_lab/models.json")
+    data = (REPO / "stt_lab/models.json").read_bytes().replace(b"\r\n", b"\n")
+    return hashlib.sha256(data).hexdigest()
 
 
 def safe_name(name):
@@ -213,7 +218,7 @@ def archive(sources, folder, identity, limit=MAX_PART):
                     print(json.dumps({"archived_files": index + 1, "total_files": len(sources), "written_bytes": sink.tell()}), flush=True)
             payload = encoded({"schema": 1, "files": files})
             zipped.writestr("payload-manifest.json", payload)
-    manifest = {"schema": 1, "id": identity, "app_version": "0.8.8",
+    manifest = {"schema": 1, "id": identity, "app_version": source_app_version(),
                 "payload_manifest_sha256": hashlib.sha256(payload).hexdigest(),
                 "installed_bytes": sum(f["size"] for f in files), "parts": sink.parts}
     (folder / "payload-manifest.json").write_bytes(payload)
@@ -300,7 +305,8 @@ def collect(runtime, base, inputs):
     sources = Sources()
     print('Selecting private Python and installed dependencies', flush=True)
     base, inputs = Path(base), Path(inputs)
-    for name in ("python.exe", "pythonw.exe", "python3.dll", "python312.dll", "vcruntime140.dll", "vcruntime140_1.dll", "LICENSE.txt"):
+    # The signed bootstrap supplies the complete CRT before launching Python.
+    for name in ("python.exe", "pythonw.exe", "python3.dll", "python312.dll", "LICENSE.txt"):
         sources.add("python/" + name, base / name)
     for name in ("DLLs", "Lib", "tcl"):
         sources.tree(base / name, "python/" + name, skip=("site-packages", "__pycache__", "test", "tests", "idle_test"))
@@ -351,18 +357,9 @@ def collect(runtime, base, inputs):
     sources.tree(REPO / "stt_lab/sttbench", "worker/sttbench", skip=("__pycache__",))
     sources.add("worker/models.json", REPO / "stt_lab/models.json")
     sources.add("worker/worker.py", data=b"import runpy, sys\nfrom pathlib import Path\nsys.path.insert(0,str(Path(__file__).resolve().parent))\nrunpy.run_module('sttbench.local_worker', run_name='__main__')\n")
-    sources.add("python/msvcp140.dll", inputs / "msvcp140.dll")
-    # App, Microsoft runtime and licenses have an explicit acquisition/verification
-    # step in prepare-inputs.ps1. Recheck their identity before archiving.
-    if digest(inputs / "oats_0.8.8_x64-setup.exe") != APP_SHA:
-        raise ValueError("Released oats installer differs")
+    # The app and CRT are embedded separately in the release bootstrap.
     acquired = read(inputs / "verified-inputs.json")
-    for name in ("WebView2.exe", "msvcp140.dll"):
-        if digest(inputs / name) != acquired["files"][name]["sha256"]:
-            raise ValueError("Verified redistributable changed: " + name)
-    sources.add("setup/oats.exe", inputs / "oats_0.8.8_x64-setup.exe", expected=APP_SHA)
-    sources.add("setup/oats.exe.sig", inputs / "oats_0.8.8_x64-setup.exe.sig")
-    sources.add("setup/WebView2.exe", inputs / "WebView2.exe")
+    sources.add("setup/WebView2.exe", inputs / "WebView2.exe", expected=acquired["files"]["WebView2.exe"]["sha256"])
     sources.add("setup/configure.py", Path(__file__).with_name("configure.py"))
     sources.add("setup/verified-inputs.json", inputs / "verified-inputs.json")
     sources.add("setup/Apache-2.0.txt", inputs / "Apache-2.0.txt")
@@ -403,7 +400,7 @@ def embed_msvc(manifest, folder, inputs):
             name = "python/" + safe_name(dll.name)
             zipped.write(dll, name)
             files.append({"path": name, "size": dll.stat().st_size, "sha256": sha})
-        if len(files) < 20 or not any(f['path'] == 'python/msvcp140_1.dll' for f in files):
+        if not CRT_FILES.issubset({f["path"].removeprefix("python/").lower() for f in files}):
             raise ValueError("Complete Microsoft CRT redistributable is missing")
         payload = encoded({"schema": 1, "files": files})
         zipped.writestr("payload-manifest.json", payload)

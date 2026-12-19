@@ -1,0 +1,77 @@
+{
+  "schema": 1,
+  "id": "907f355c7f1179c7c91e",
+  "app_version": "0.9.2",
+  "payload_manifest_sha256": "91f2fef23c7af13fd79e6697866e7a61e2dbbd2a2678650bf06e3e0c4f3dd74e",
+  "installed_bytes": 18438407338,
+  "parts": [
+    {
+      "name": "oats-runtime-907f355c7f1179c7c91e.zip.part001",
+      "url": "https://github.com/Ripplescale/Oats_Transcription_Platform/releases/download/setup-907f355c7f1179c7c91e/oats-runtime-907f355c7f1179c7c91e.zip.part001",
+      "size": 1572864000,
+      "sha256": "0a3672473b604a2f503064d10e1140274c1be898e35ad21da66248bfd587c6a2"
+    },
+    {
+      "name": "oats-runtime-907f355c7f1179c7c91e.zip.part002",
+      "url": "https://github.com/Ripplescale/Oats_Transcription_Platform/releases/download/setup-907f355c7f1179c7c91e/oats-runtime-907f355c7f1179c7c91e.zip.part002",
+      "size": 1572864000,
+      "sha256": "908f16d43cbe73acc2d34ab3ec0adf1e19b67ad856d8b72be6b158de9d00d0fb"
+    },
+    {
+      "name": "oats-runtime-907f355c7f1179c7c91e.zip.part003",
+      "url": "https://github.com/Ripplescale/Oats_Transcription_Platform/releases/download/setup-907f355c7f1179c7c91e/oats-runtime-907f355c7f1179c7c91e.zip.part003",
+      "size": 1572864000,
+      "sha256": "d2533fb81d36c482f52ad8638d9394c32b4ca4b53383e84c65f368f1c43fd3b3"
+    },
+    {
+      "name": "oats-runtime-907f355c7f1179c7c91e.zip.part004",
+      "url": "https://github.com/Ripplescale/Oats_Transcription_Platform/releases/download/setup-907f355c7f1179c7c91e/oats-runtime-907f355c7f1179c7c91e.zip.part004",
+      "size": 1572864000,
+      "sha256": "c2675dde8a937b95550ca23dcab497364756d0b5ff48604b51a5b6b26626ecef"
+    },
+    {
+      "name": "oats-runtime-907f355c7f1179c7c91e.zip.part005",
+      "url": "https://github.com/Ripplescale/Oats_Transcription_Platform/releases/download/setup-907f355c7f1179c7c91e/oats-runtime-907f355c7f1179c7c91e.zip.part005",
+      "size": 1572864000,
+      "sha256": "88cdca3d2e4c65dcab9782fd26e342a8233882d30438db84943809b5c62470d2"
+    },
+    {
+      "name": "oats-runtime-907f355c7f1179c7c91e.zip.part006",
+      "url": "https://github.com/Ripplescale/Oats_Transcription_Platform/releases/download/setup-907f355c7f1179c7c91e/oats-runtime-907f355c7f1179c7c91e.zip.part006",
+      "size": 1572864000,
+      "sha256": "c5f19fd7e7ada042941af7c84549fa1e8d15d443615df9e6f7ad803621824b6c"
+    },
+    {
+      "name": "oats-runtime-907f355c7f1179c7c91e.zip.part007",
+      "url": "https://github.com/Ripplescale/Oats_Transcription_Platform/releases/download/setup-907f355c7f1179c7c91e/oats-runtime-907f355c7f1179c7c91e.zip.part007",
+      "size": 1572864000,
+      "sha256": "474545f9a0151d2bbca73cab75c40a1f4f36950d0bd9c0043e4d7327a784bb16"
+    },
+    {
+      "name": "oats-runtime-907f355c7f1179c7c91e.zip.part008",
+      "url": "https://github.com/Ripplescale/Oats_Transcription_Platform/releases/download/setup-907f355c7f1179c7c91e/oats-runtime-907f355c7f1179c7c91e.zip.part008",
+      "size": 1572864000,
+      "sha256": "7e6269e517de85f847ed3ed0bdbfe56f4dc3c64885fea5776da5169a30b52755"
+    },
+    {
+      "name": "oats-runtime-907f355c7f1179c7c91e.zip.part009",
+      "url": "https://github.com/Ripplescale/Oats_Transcription_Platform/releases/download/setup-907f355c7f1179c7c91e/oats-runtime-907f355c7f1179c7c91e.zip.part009",
+      "size": 1572864000,
+      "sha256": "3358829598d4f0d268677f3d799d773238474878f2b1f68bd691515f57808748"
+    },
+    {
+      "name": "oats-runtime-907f355c7f1179c7c91e.zip.part010",
+      "url": "https://github.com/Ripplescale/Oats_Transcription_Platform/releases/download/setup-907f355c7f1179c7c91e/oats-runtime-907f355c7f1179c7c91e.zip.part010",
+      "size": 776246036,
+      "sha256": "6fadae80d4e78d71e8107f440fab516803707d4dcfd78a55d038ef46af538113"
+    }
+  ],
+  "payload_id": "907f355c7f1179c7c91e",
+  "speech_registry_sha256": "94c24a9a37b62f8db124da01535b5444f507c69568f382931587cbccef2c9123",
+  "speech_families": [
+    "trelis",
+    "nemotron",
+    "indicconformer"
+  ],
+  "sherpa_python": "@PACKAGE@/sherpa-venv/Scripts/python.exe"
+}
