@@ -23,7 +23,7 @@ jobs:
           - runner: macos-15-intel
             arch: x86_64
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 35
+    timeout-minutes: 65
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -39,7 +39,7 @@ jobs:
           workflow=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$SOURCE_SHA" \
             --jq '.workflow_runs[] | select(.path == ".github/workflows/oats-macos.yml" and .head_branch == "codex/oats-mac-low-memory" and .event == "push") | .id' | head -1)
           test -n "$workflow"
-          for attempt in {1..60}; do
+          for attempt in {1..72}; do
             if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$workflow/artifacts" --jq '.artifacts[].name' | grep -Fxq "Oats-Mac-$ARCH"; then
               gh run download "$workflow" --repo "$GITHUB_REPOSITORY" --name "Oats-Mac-$ARCH" --dir "$RUNNER_TEMP/dmg"
               cd "$RUNNER_TEMP/dmg"
@@ -51,5 +51,9 @@ jobs:
           done
           echo 'The expected test build is missing.' >&2
           exit 1
-      - name: Mount, copy, check the bundle and launch on a clean runner
+      - name: Test the downloaded preview during twenty minutes of English calls
+        if: github.event_name == 'push'
+        run: python3 -I -B scripts/qualify-mac-download.py "$RUNNER_TEMP/dmg/Oats-${{ matrix.arch }}.dmg"
+      - name: Test both speech installations and the full upgrade
+        if: github.event_name == 'workflow_dispatch'
         run: bash scripts/verify-macos.sh "$RUNNER_TEMP/dmg/Oats-${{ matrix.arch }}.dmg"
