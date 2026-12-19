@@ -6,7 +6,7 @@ Record a call and take notes, or speak into the app where you are already writin
 
 *I listen and I don't judge.*
 
-**[Download for Windows](https://github.com/Ripplescale/Oats_Transcription_Platform/releases/download/setup-d1acc751d82e46e9b8e0/Oats-Setup.exe)** · [Installation guide](docs/COMPLETE_SETUP.md) · [Releases](https://github.com/Ripplescale/Oats_Transcription_Platform/releases) · [How it works](docs/HOW_IT_WORKS.md)
+**[Download for Windows](https://github.com/Ripplescale/Oats_Transcription_Platform/releases/latest/download/Oats-Setup.exe)** · [Installation guide](docs/COMPLETE_SETUP.md) · [Releases](https://github.com/Ripplescale/Oats_Transcription_Platform/releases) · [How it works](docs/HOW_IT_WORKS.md)
 
 ![oats workspace with notes, recording playback and an expandable transcript](docs/assets/xx-workspace.png)
 
@@ -108,14 +108,14 @@ Dictation uses the default microphone and is limited to two minutes per session.
 
 ### First installation
 
-Download **[Oats-Setup.exe](https://github.com/Ripplescale/Oats_Transcription_Platform/releases/download/setup-d1acc751d82e46e9b8e0/Oats-Setup.exe)**, open it and click **Install oats**. It downloads the app and speech dependencies from GitHub. No Python installation, terminal commands or account setup are needed for the core workflow.
+Download **[Oats-Setup.exe](https://github.com/Ripplescale/Oats_Transcription_Platform/releases/latest/download/Oats-Setup.exe)**, open it and click **Install oats**. It installs the latest stable release directly and downloads the speech files from GitHub. No Python installation, terminal commands or account setup are needed for the core workflow.
 
 | Requirement | Guidance |
 | --- | --- |
 | Operating system | Windows x64; Windows 11 recommended. The published installer does not support Windows ARM or macOS |
 | Memory | At least 16 GB RAM; 32 GB recommended for live Trelis transcription |
-| Free disk space | Keep about 30 GB free for download and setup |
-| Initial download | About 11 GB, including the speech models and runtime |
+| Free disk space | Keep at least 40 GB free for the download and installation |
+| Initial download | About 15 GB, including the speech models and runtime |
 | Live Trelis processing | A compatible Intel GPU and current driver; CPU mode works after meeting recording and can be slow for dictation |
 
 Once setup is complete, recording and speech recognition can run without internet. To prepare another PC without internet, choose **Download for another PC** and transfer the whole download folder. See the [short installation guide](docs/COMPLETE_SETUP.md) for both cases.
