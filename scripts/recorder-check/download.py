@@ -30,14 +30,17 @@ def main():
         subprocess.run(["gh", "api", url + "/zip"], check=True, stdout=output)
     digest = checksum(package)
     assert "sha256:" + digest == info["digest"]
-    if os.name == "nt":
-        assert digest == source["file_sha256"]
+    assert digest == source["archive_sha256"]
     with zipfile.ZipFile(package) as content:
         if os.name == "nt":
             assert content.read("SOURCE-COMMIT.txt").decode().strip() == source["sha"]
         content.extractall(base / "verified")
     if os.name != "nt":
-        assert checksum(base / "verified" / source["filename"]) == source["file_sha256"]
+        # The pinned archive includes the image and its native checksum file.
+        image = base / "verified" / source["filename"]
+        actual = checksum(image)
+        assert (image.parent / "SHA256SUMS").read_text().strip() == f"{actual}  {image.name}"
+        print("Verified Mac image", image.name, actual, flush=True)
     print("Verified recording test package", info["name"], source["sha"], flush=True)
 
 
