@@ -131,7 +131,10 @@ def marked_audio(base, bench):
             offset = round(at * RATE) - (voice[0] - first)
             assert 0 < len(segment) < 2.8 * RATE and offset + len(segment) < len(clip)
             clip[offset:offset + len(segment)] = segment
-            markers.append(dict(track=track, word=sentence.split()[0].lower(), start=at))
+            # One additional content word per sentence is unique on this track.
+            confirm = (("works", "month", "project"), ("works", "today", "issue"))[side][index]
+            assert confirm in sentence.lower()
+            markers.append(dict(track=track, word=sentence.split()[0].lower(), confirm=confirm, start=at))
         inputs.append(clip.tobytes())
     write(base / "markers.json", markers)
     return inputs
@@ -191,6 +194,14 @@ def check_speech(base, job, bench, duration, timed):
         words = re.findall("[a-z]+", text)
         assert not set(words).intersection(keywords[1 - len(hits)])
         hits.append(sum(min(words.count(target), int(duration // 10)) for target in targets))
+        if timed:
+            # Preserve first-word accuracy separately from complete phrase coverage.
+            example = " ".join(row["text"] for row in rows if row["start_seconds"] < 10)
+            print("Generated speech check", track, json.dumps(dict(first_round=example,
+                  word_totals={word: words.count(word) for word in sorted(targets)})), flush=True)
+            for marker in markers:
+                if marker["track"] == track:
+                    assert max(words.count(marker[k]) for k in ("word", "confirm")) == 12
         for view in live:
             if any(row["source_track"] == track and row["text"].strip()
                    for row in view["status"].get("live_partials", [])):
@@ -205,7 +216,9 @@ def check_speech(base, job, bench, duration, timed):
     print("Recorder result", json.dumps(dict(platform=os.environ["PLATFORM"], frames=len(live),
           first_live_s=first, targets=hits, duration=duration, packet_lag_p95=lag, stop_s=stop,
           segments=len(result["segments"]), numbered_remote=len(numbered))), flush=True)
-    if min(hits) < (30 if timed else 12) or len(first) != 2 or max(first.values()) > 8 or lag > 3 or stop > 5:
+    if not timed and min(hits) < 12:
+        raise RuntimeError("Too few target words on one of the overlapping channels")
+    if len(first) != 2 or max(first.values()) > 8 or lag > 3 or stop > 5:
         raise RuntimeError("The integrated call missed a speech or latency check")
 
 

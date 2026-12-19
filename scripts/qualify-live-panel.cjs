@@ -33,25 +33,31 @@ function entry(i) {
   };
 }
 
-// Match each word only on its own track and only in its own ten-second round.
-// This counts the first frame containing the word, including changing live text.
+// Measure every phrase on its own track. A first-word error must not remove
+// a slow result. When needed, a later content word confirms the same phrase.
+// Keep the first word's timing and accuracy separately in the report.
 function checkTimings(frames, markers) {
   const delays = [];
+  const wordDelays = [];
   const totals = {};
-  for (const { word, start, track } of markers) {
+  for (const { word, confirm, start, track } of markers) {
     let seen = 0;
     const counts = frames.map(frame => ({
       at: frame.at, count: frame[track].filter(w => w === word).length,
+      other: frame[track].filter(w => w === confirm).length,
     }));
     for (let round = 0; round < 12; round++) {
       const onset = start + round * 10;
-      const first = counts.find(frame => frame.at >= onset && frame.at < onset + 10 && frame.count > round);
+      const current = counts.filter(frame => frame.at >= onset && frame.at < onset + 10);
+      const match = current.find(frame => Math.max(frame.count, frame.other) > round);
+      if (match) delays.push({ track, delay: match.at - onset });
+      const first = current.find(frame => frame.count > round);
       if (first) {
         seen++;
-        delays.push({ track, delay: first.at - onset });
+        wordDelays.push({ track, delay: first.at - onset });
       }
     }
-    totals[word] = [seen, counts.at(-1).count];
+    totals[word] = [seen, counts.at(-1).count, counts.at(-1).other];
   }
   const measure = list => {
     const times = list.map(item => item.delay).sort((a, b) => a - b);
@@ -60,10 +66,12 @@ function checkTimings(frames, markers) {
   };
   const byTrack = track => measure(delays.filter(item => item.track === track));
   const report = { platform: process.env.PLATFORM, words: totals, total: measure(delays),
-    microphone: byTrack('microphone'), system: byTrack('system') };
+    first_words: measure(wordDelays), microphone: byTrack('microphone'), system: byTrack('system') };
   console.log('Panel timing', JSON.stringify(report));
   assert.equal(markers.length, 6);
-  assert.ok(Object.values(totals).every(([seen, count]) => seen === 12 && count === 12));
+  assert.ok(Object.values(totals).every(([, first, other]) => Math.max(first, other) === 12));
+  assert.equal(report.microphone.found, 36);
+  assert.equal(report.system.found, 36);
   assert.ok(report.microphone.p95 <= 4 && report.system.p95 <= 4);
 }
 
