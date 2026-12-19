@@ -171,6 +171,15 @@ def main():
         prefix = "Synthetic WAV and word timings in "
         audio = Path(next(line[len(prefix):] for line in probe.stdout.splitlines() if line.startswith(prefix)))
         test_worker(root, scratch, audio, ui)
+        # Some devices deliver 44.1 kHz. Exercise the shipped resampler in a
+        # fresh process with the same marked input and the normal desktop policy.
+        python = read(root / "runtime.json")["python_executable"]
+        subprocess.run([python, "-I", "-B", SCRIPTS / "qualify-live-call.py",
+                        "--config", root / "runtime.json", "--microphone", audio / "mic-timed.wav",
+                        "--system", audio / "far-timed.wav", "--marks", audio, "--callhome", SPEAKERS,
+                        "--source-rate", "44100", "--repeats", "6", "--pace", "--require-live"],
+                       check=True, timeout=180, cwd=scratch, creationflags=subprocess.NORMAL_PRIORITY_CLASS,
+                       env={**os.environ, "STTAPP_PARENT_PID": str(ui.pid)})
     time.sleep(2)
     with open_preview(root, scratch, False):
         assert marker.read_text(encoding="utf-8") == "workspace check"
