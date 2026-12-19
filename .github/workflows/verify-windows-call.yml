@@ -16,7 +16,7 @@ jobs:
   call:
     if: github.ref == 'refs/heads/codex/oats-mac-low-memory'
     runs-on: windows-2022
-    timeout-minutes: 42
+    timeout-minutes: 82
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -47,6 +47,6 @@ jobs:
               assert archive.read("SOURCE-COMMIT.txt").decode("ascii").strip() == source["revision"]
               assert info["digest"] == "sha256:" + source["sha256"]
               archive.extractall("verified-preview")
-      - name: Test a fresh launch, a twenty-minute call and a five-minute call on limited resources
+      - name: Test a fresh launch, a one-hour call and a five-minute call on limited resources
         shell: pwsh
         run: python -I -B scripts/qualify-downloaded-windows.py

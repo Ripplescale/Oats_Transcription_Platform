@@ -15,7 +15,7 @@ def test(root: Path, desktop, repeats: int, limited: bool):
     speaker = Path("verified-preview/resources/callhome/ls_eend_callhome_step.onnx").resolve(strict=True)
     command = ["powershell.exe", "-NoProfile", "-NonInteractive", "-File",
                "scripts/test-live-windows.ps1", "-Config", str(config),
-               "-Callhome", str(speaker), "-Repeats", str(repeats)]
+               "-Callhome", str(speaker), "-Repeats", str(repeats), "-Trace"]
     if limited:
         command.extend(["-WorkerMiB", "192"])
     with subprocess.Popen(command) as process:
@@ -64,7 +64,7 @@ def main():
             config = root / "runtime.json"
             before = config.read_bytes()
             assert json.loads(before)["network_inference"] is False
-            test(root, desktop, 120, False)
+            test(root, desktop, 360, False)
             test(root, desktop, 30, True)
             assert config.read_bytes() == before and desktop.poll() is None
             assert not (local / "STTApp/runtime.json").exists()
