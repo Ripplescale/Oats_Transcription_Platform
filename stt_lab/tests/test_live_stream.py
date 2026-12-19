@@ -216,6 +216,92 @@ class StreamingTest(unittest.TestCase):
         with self.assertRaises((FileNotFoundError, ValueError)):
             live_english.verify(self.root)
 
+    def test_busy_snapshot_never_stops_the_decoder(self):
+        for i in range(22):
+            for name in worker.TRACKS:
+                self.chunk(name, i, 0 if i == 1 else 800)
+        self.finalize(22)
+        replace = Path.replace
+        blocks = {"status.json": 14, "live-progress.json": 3}
+        status_path = self.job / "status.json"
+        latest = self.job / "live-progress.json"
+
+        def publish(source, target):
+            name = target.name
+            if name == "status.json":
+                data = read_json(source)
+                eligible = data["state"] == "running" and data["segments"]
+            else:
+                eligible = name == "live-progress.json" and not blocks["status.json"]
+            if eligible and blocks[name]:
+                if name == "status.json":
+                    # The old snapshot is valid for the entire conflict.
+                    self.assertEqual(read_json(status_path)["segments"], [])
+                blocks[name] -= 1
+                exc = PermissionError("reader is using this snapshot")
+                exc.winerror = 5 if name == "status.json" else 32
+                raise exc
+            return replace(source, target)
+
+        fake_windows = SimpleNamespace(platform="win32", stderr=worker.sys.stderr)
+        with patch.object(worker, "sys", fake_windows), patch.object(Path, "replace", publish):
+            status = self.process()
+        self.assertEqual(sum(blocks.values()), 0)
+        self.assertEqual(read_json(status_path), status)
+        self.assertGreaterEqual(read_json(latest)["processed_audio_seconds"], 20)
+        for track in worker.TRACKS:
+            rows = [row for row in status["segments"] if row["source_track"] == track]
+            self.assertEqual(status["cursors"][track], 22)
+            self.assertEqual([(s["start_seconds"], s["end_seconds"]) for s in rows], [(0, 2), (2, 22)])
+            self.assertEqual(sum(len(row["text"].split()) for row in rows), 21)
+
+    def test_stop_still_requires_a_durable_history(self):
+        path = self.job / "status.json"
+        write_json(path, {"state": "running"})
+        failure = PermissionError("busy")
+        failure.winerror = 5
+        terminal = {"stream_id": "ours", "phase": "complete", "state": "complete"}
+        real = Path.replace
+        interrupted = 0
+
+        def retry(source, target):
+            nonlocal interrupted
+            if interrupted < 14:
+                interrupted += 1
+                raise failure
+            return real(source, target)
+
+        fake_windows = SimpleNamespace(platform="win32", stderr=worker.sys.stderr)
+        with patch.object(worker, "sys", fake_windows), patch.object(worker.time, "sleep"):
+            with patch.object(Path, "replace", retry):
+                self.assertTrue(worker.write_json(path, terminal))
+            self.assertEqual(interrupted, 14)
+            self.assertEqual(read_json(path), terminal)
+            with patch.object(Path, "replace", side_effect=failure):
+                with self.assertRaises(PermissionError):
+                    worker.write_json(path, {**terminal, "state": "failed"})
+            self.assertEqual(read_json(path), terminal)
+            with patch.object(Path, "replace", side_effect=OSError("disk full")):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    worker.write_json(self.job / "live-progress.json", {})
+
+    @unittest.skipUnless(worker.sys.platform == "win32", "Windows file sharing")
+    def test_windows_can_publish_while_a_reader_is_still_open(self):
+        from sttbench.manifest import _open_status_reader
+
+        path = self.job / "status.json"
+        write_json(path, {"version": 1})
+        with open(path, "r", encoding="utf-8", opener=_open_status_reader) as earlier:
+            write_json(path, {"version": 2}, replace_attempts=1)
+            self.assertEqual(json.load(earlier), {"version": 1})
+            self.assertEqual(read_json(path), {"version": 2})
+        live = {"stream_id": "ours", "phase": "streaming", "state": "running"}
+        with path.open("rb"):
+            self.assertFalse(worker.write_json(path, live))
+            self.assertEqual(read_json(path), {"version": 2})
+        self.assertTrue(worker.write_json(path, live))
+        self.assertEqual(read_json(path), live)
+
     def test_shared_model_and_separate_live_and_durable_words(self):
         for i in range(2):
             self.chunk("microphone", i, 800)

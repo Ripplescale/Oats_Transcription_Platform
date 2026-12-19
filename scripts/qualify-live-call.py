@@ -57,6 +57,19 @@ def word_onsets(folder):
     return result
 
 
+def available_windows_gib():
+    import ctypes
+    class Memory(ctypes.Structure):
+        _fields_ = [("size", ctypes.c_uint32), ("load", ctypes.c_uint32),
+                    ("total", ctypes.c_uint64), ("available", ctypes.c_uint64),
+                    ("other", ctypes.c_uint64 * 5)]
+    snapshot = Memory()
+    snapshot.size = ctypes.sizeof(snapshot)
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(snapshot)):
+        raise ctypes.WinError()
+    return round(snapshot.available / 2**30, 2)
+
+
 def memory_usage():
     if os.name == "nt":
         import ctypes
@@ -122,6 +135,8 @@ class PaceTrace:
     """Timing of synthetic packets only. No recording, transcript or process names."""
 
     def __init__(self):
+        if os.name == "nt":
+            print("Free GiB", available_windows_gib(), flush=True)
         self.previous = self.snapshot()
         self.sent = []
         self.count = 0
@@ -160,6 +175,9 @@ class PaceTrace:
             info["suspended_s"] = round(max(0, delta - change["awake"]), 2)
         if change.get("total", 0) > 0:
             info["system_cpu_pct"] = round(100 * (1 - change["idle"] / change["total"]), 1)
+        if os.name == "nt":
+            sample = {**memory_usage(), "available_gib": available_windows_gib()}
+            print("Speech memory", sent // 60, json.dumps(sample), flush=True)
         print("Pace trace", json.dumps(info), flush=True)
 
     @staticmethod

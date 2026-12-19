@@ -54,7 +54,24 @@ def write_json(path: Path, value):
     Historical jobs retain their immutable worker, so their checkpoint bytes and
     downstream speaker identity bindings are never rewritten by this change.
     """
-    _write_json(path, value, compact=True)
+    if sys.platform != 'win32':
+        _write_json(path, value, compact=True)
+        return True
+    # Keep decoding while a Windows reader holds a progress or history file.
+    # Only intermediate snapshots may be retried by the streaming loop. All
+    # terminal states must be published or report an error to the parent.
+    live = path.name == 'status.json' and value.get('stream_id')
+    update = path.name == 'live-progress.json' or (
+        live and value.get('phase') in ('streaming', 'waiting_for_audio')
+        and value.get('state') in ('running', 'waiting_for_audio'))
+    terminal = live and value.get('state') in ('complete', 'stopped', 'failed')
+    try:
+        _write_json(path, value, compact=True, replace_attempts=1 if update else (48 if terminal else 12))
+    except PermissionError as exc:
+        if update and getattr(exc, 'winerror', None) in (5, 32, 33):
+            return False
+        raise
+    return True
 
 
 def contained(root: Path, relative: str) -> Path:
@@ -787,7 +804,8 @@ def _run_streaming(status, job, spec, runtime, session, journal, call_names, spe
                                               'language_prompt': decoder.prompt}}
     tracks = {name: Track(name, status['cursors'].get(name, 0)) for name in TRACKS}
     status['phase'] = 'streaming'
-    write_json(status_path, status)
+    checkpoint_due = write_json(status_path, status) is False
+    progress_due = False
     last_input = time.monotonic()
     revision = status['segments_revision']
     while keep_running():
@@ -850,12 +868,19 @@ def _run_streaming(status, job, spec, runtime, session, journal, call_names, spe
         idle = not pending and time.monotonic() - last_input > 3 and status['state'] != 'waiting_for_audio'
         if idle:
             status.update(state='waiting_for_audio', phase='waiting_for_audio')
-        if resumed or idle or revision != status['segments_revision']:
-            # Durable history is written only on a new segment or metadata change.
-            revision = status['segments_revision']
+        if checkpoint_due or resumed or idle or revision != status['segments_revision']:
+            # Do not advance the published revision until the atomic swap succeeds.
+            # Retry just the newest state even when the recorder has gone quiet.
             status['updated_at'] = datetime.now(timezone.utc).isoformat()
-            write_json(status_path, status)
-        if pending:
+            if write_json(status_path, status) is False:
+                if not checkpoint_due:
+                    print("Meeting status file busy. Retrying while transcribing.", file=sys.stderr, flush=True)
+                checkpoint_due = True
+            else:
+                revision = status['segments_revision']
+                checkpoint_due = False
+        progress_due = progress_due or bool(pending)
+        if progress_due and not checkpoint_due:
             # Provisional text never enters a transcript, export or correction.
             # The revision and run nonce prevent a stale preview on crash/resume.
             progress = {key: status[key] for key in ('job_id', 'stream_id', 'segments_revision',
@@ -863,8 +888,8 @@ def _run_streaming(status, job, spec, runtime, session, journal, call_names, spe
             progress['live_partials'] = [t.partial(status['job_id']) for t in tracks.values() if t.visible_text()]
             if speakers is not None:
                 speakers.preview(progress['live_partials'])
-            write_json(job / 'live-progress.json', progress)
-        else:
+            progress_due = write_json(job / 'live-progress.json', progress) is False
+        if not pending:
             # While waiting for a one-second packet, watch the file length.
             # Re-hash the committed prefix on every actual read, including an
             # unchanged length at least once per second (pause or recovery).

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import time
 import wave
 from pathlib import Path
@@ -33,9 +34,26 @@ def input_manifest_digest(document: dict) -> str:
     return digest(unannotated)
 
 
+def _open_status_reader(name, flags):
+    """Allow a Windows reader to finish the old snapshot while the next one is published."""
+    import _winapi
+    import msvcrt
+    # GENERIC_READ, share read + write + rename, OPEN_EXISTING, normal attributes.
+    handle = _winapi.CreateFile(name, 0x80000000, 1 | 2 | 4, 0, 3, 0x80, 0)
+    try:
+        return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        _winapi.CloseHandle(handle)
+        raise
+
+
 def read_json(path: Path) -> Any:
-    return json.loads(path.read_text(encoding="utf-8-sig"),
-                      parse_constant=lambda value: (_ for _ in ()).throw(ValueError(f"Invalid number: {value}")))
+    opener = None
+    if os.name == "nt" and path.name in ("status.json", "live-progress.json"):
+        opener = _open_status_reader
+    with open(path, "r", encoding="utf-8-sig", opener=opener) as stream:
+        data = stream.read()
+    return json.loads(data, parse_constant=lambda value: (_ for _ in ()).throw(ValueError(f"Invalid number: {value}")))
 
 
 def _write_checkpoint(stream, document: dict) -> None:
@@ -61,7 +79,9 @@ def _write_checkpoint(stream, document: dict) -> None:
     stream.write('}\n')
 
 
-def write_json(path: Path, value: Any, *, compact: bool = False) -> None:
+def write_json(path: Path, value: Any, *, compact: bool = False, replace_attempts: int = 12) -> None:
+    if replace_attempts < 1:
+        raise ValueError("At least one atomic replacement attempt is required")
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".tmp")
     if compact and isinstance(value, dict) and all(isinstance(key, str) for key in value):
@@ -73,12 +93,12 @@ def write_json(path: Path, value: Any, *, compact: bool = False) -> None:
     # Windows readers and antivirus may briefly deny replacement even after
     # the writer has closed its file. Keep the old complete JSON until replace
     # succeeds; never fall back to truncating it in place.
-    for attempt in range(12):
+    for attempt in range(replace_attempts):
         try:
             temporary.replace(path)
             break
         except PermissionError:
-            if attempt == 11:
+            if attempt + 1 == replace_attempts:
                 raise
             time.sleep(min(0.05 * (2 ** attempt), 0.5))
 

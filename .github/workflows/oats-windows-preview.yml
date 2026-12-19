@@ -21,13 +21,17 @@ permissions:
 jobs:
   preview:
     if: github.ref == 'refs/heads/codex/oats-mac-low-memory'
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: ${{ fromJSON(github.event_name == 'push' && '["english","installed"]' || format('["{0}"]', inputs.variant)) }}
     runs-on: windows-2022
     timeout-minutes: 120
     defaults:
       run:
         shell: pwsh
     env:
-      OATS_WINDOWS_VARIANT: ${{ inputs.variant || 'english' }}
+      OATS_WINDOWS_VARIANT: ${{ matrix.variant }}
       OATS_PREVIEW_REVISION: ${{ github.sha }}
       NEXT_TELEMETRY_DISABLED: '1'
       NEXT_PUBLIC_OATS_LIVE_PREVIEW: '1'
@@ -47,6 +51,24 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: '3.12'
+
+      - name: Exercise Windows file sharing and live transcript recovery
+        shell: python
+        run: |
+          from pathlib import Path
+          import os, subprocess, sys
+          lock = Path("scripts/windows-live/windows-py312.txt").read_text().splitlines()
+          numpy = next(item for item in lock if item.startswith("numpy=="))
+          requirements = Path(os.environ["RUNNER_TEMP"]) / "oats-numpy.txt"
+          requirements.write_text(numpy+"\n")
+          subprocess.run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
+                          "--only-binary=:all:", "--no-deps", "--require-hashes", "-r", requirements], check=True)
+          tests = ["busy_snapshot_never_stops_the_decoder", "stop_still_requires_a_durable_history",
+                   "windows_can_publish_while_a_reader_is_still_open"]
+          subprocess.run([sys.executable, "-B", "-m", "unittest", "-v",
+                          *("test_live_stream.StreamingTest.test_" + name for name in tests)],
+                         cwd="stt_lab/tests", env={**os.environ,
+                         "PYTHONPATH": str(Path("stt_lab").resolve())}, check=True)
 
       - name: Prepare the Windows x64 compiler and verified runtime libraries
         run: |
@@ -92,7 +114,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             ${{ runner.temp }}/oats-target/x86_64-pc-windows-msvc/release
-          key: win-live-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          key: win-live-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}-${{ matrix.variant }}
           restore-keys: win-live-${{ hashFiles('Cargo.lock') }}-
       - name: Check frontend and capture behavior before staging
         working-directory: frontend
