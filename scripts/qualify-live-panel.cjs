@@ -39,7 +39,7 @@ async function main() {
   const run = { preferences, job, primary: true, role: 'live-final', recording: true, capture: { session_id: 'first' } };
   const state = { preferences, runs: [run], currentSession: 'first' };
   const nothing = () => null;
-  const recordingTime = seconds => String(seconds);
+  const transcript = load('lib/transcript-workspace.ts', { './rich-notes': { stableNotesValue: value => value } });
   const languages = load('lib/local-transcription-languages.ts');
   const { LiveTranscriptPanel } = load('components/LiveTranscriptPanel.tsx', {
     'lucide-react': { AudioLines: nothing, Check: nothing, Mic: nothing, NotebookPen: nothing },
@@ -49,11 +49,11 @@ async function main() {
     '@/components/TranscriptProcessingChecks': { TranscriptProcessingChecks: nothing },
     '@/contexts/DisplayModeContext': { useDisplayMode: () => ({ isDev: false }), useDisplayModeScroll: () => React.useRef(null) },
     '@/contexts/LocalWorkflowContext': { useLocalWorkflow: () => ({ state }) },
-    '@/contexts/RecordingStateContext': { useRecordingState: () => ({ isRecording: true, isPaused: false }) },
+    '@/contexts/RecordingStateContext': { useRecordingState: () => ({ isRecording: run.recording, isPaused: false }) },
     '@/lib/local-transcription-languages': languages,
     '@/lib/local-transcription-workflow': load('lib/local-transcription-workflow.ts', { './local-transcription-languages': languages }),
-    '@/lib/transcript-workspace': { recordingTime, omitQuietMicrophoneText: () => false, romanizeTranscriptFillers: x => x },
-    '@/components/WindowSpeakers': load('components/WindowSpeakers.tsx', { '@/lib/transcript-workspace': { recordingTime } }),
+    '@/lib/transcript-workspace': transcript,
+    '@/components/WindowSpeakers': load('components/WindowSpeakers.tsx', { '@/lib/transcript-workspace': transcript }),
   });
   let view;
   const render = () => React.createElement(LiveTranscriptPanel);
@@ -62,6 +62,54 @@ async function main() {
   const tail = () => job.segments.slice(-100).map(row => row.id);
   await act(async () => { view = create(render()); });
   try {
+    if (process.argv.includes('--generated')) {
+      assert.equal(process.env.RUNNER_ENVIRONMENT, 'github-hosted');
+      const frames = JSON.parse(fs.readFileSync(path.join(
+        process.env.RUNNER_TEMP, 'oats-recording-test/generated-views.json'), 'utf8'));
+      assert.ok(frames.length > 30);
+      const seen = new Set();
+      const final = new Set();
+      let labels = 0;
+      for (const { status } of frames) {
+        assert.equal(status.live_engine, 'zipformer');
+        run.job = status;
+        run.recording = status.state === 'running';
+        await update();
+        const visible = [...status.segments, ...(status.live_partials ?? [])]
+          .filter(row => row.text.trim() && !transcript.omitQuietMicrophoneText(row))
+          .sort((a, b) => a.start_seconds - b.start_seconds || a.source_track.localeCompare(b.source_track));
+        const articles = view.root.findAllByType('article');
+        assert.deepEqual(ids(), visible.map(row => row.id));
+        assert.equal(new Set(ids()).size, ids().length);
+        for (const [i, row] of visible.entries()) {
+          const article = articles[i];
+          assert.equal(article.props['data-source-channel'], row.source_track);
+          const text = article.findAllByType('p').find(p => p.props.dir === 'auto');
+          assert.equal(text.children.join(''), transcript.romanizeTranscriptFillers(row.text));
+          const liveBadge = article.findAllByType('span').some(s => s.children.join('') === 'Live');
+          assert.equal(liveBadge, Boolean(row.provisional));
+          if (liveBadge) {
+            assert.ok(run.recording);
+            seen.add(row.source_track);
+          }
+          if (!run.recording) final.add(row.source_track);
+          if (row.live_speakers?.slots.length) {
+            assert.equal(row.source_track, 'system');
+            const label = [...article.findAllByType('summary'), ...article.findAllByType('span')]
+              .some(s => /^Speakers? [0-9]/.test(s.children.join('')));
+            assert.ok(label);
+            if (liveBadge) labels++;
+          }
+        }
+      }
+      assert.deepEqual([...seen].sort(), ['microphone', 'system']);
+      assert.deepEqual([...final].sort(), ['microphone', 'system']);
+      assert.equal(run.job.state, 'complete');
+      assert.ok(labels > 0);
+      console.log('Recorder panel', JSON.stringify({ frames: frames.length, live_channels: seen.size,
+        live_speaker_labels: labels, final_rows: ids().length }));
+      return;
+    }
     assert.deepEqual(ids(), tail());
     const times = [];
     for (let i = 1440; i < 1450; i++) {

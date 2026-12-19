@@ -1,0 +1,226 @@
+"""Pass generated 20 ms microphone and system callbacks into the real Oats source writer."""
+from __future__ import annotations
+
+from array import array
+from contextlib import closing, contextmanager
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import runpy
+import shutil
+import sqlite3
+import subprocess
+import time
+import uuid
+import wave
+
+TOOLS = Path(__file__).resolve().parent.parent
+TRACKS = ("microphone", "system")
+RATE = 48000
+SAMPLES = 45 * RATE + RATE * 3 // 8
+DURATION = SAMPLES / RATE
+
+
+def read(path):
+    return json.loads(path.read_text(encoding="utf-8-sig"))
+
+
+def write(path, value):
+    path.write_text(json.dumps(value), encoding="utf-8")
+
+
+def run(*arguments):
+    subprocess.run(list(map(str, arguments)), check=True)
+
+
+@contextmanager
+def started(command, **options):
+    with subprocess.Popen(list(map(str, command)), **options) as child:
+        try:
+            yield child
+        finally:
+            if child.poll() is None:
+                child.terminate()
+                child.wait(timeout=20)
+
+
+def prepare_mac(base):
+    arch = os.environ["PLATFORM"]
+    assert platform.machine() == arch
+    image = base / "verified" / f"Oats-{arch}.dmg"
+    mount = base / "volume"
+    mount.mkdir()
+    app = base / "oats.app"
+    run("hdiutil", "attach", image, "-readonly", "-nobrowse", "-mountpoint", mount)
+    try:
+        run("ditto", mount / "oats.app", app)
+    finally:
+        run("hdiutil", "detach", mount)
+    run("codesign", "--verify", "--deep", "--strict", app)
+    assets = app / "Contents/Resources"
+    payload = assets / "mac-setup"
+    run("tar", "-xzf", payload / "python.tar.gz", "-C", base)
+    root = base / "speech workspace"
+    run(base / "python/bin/python3", "-I", "-B", payload / "stt_lab/tools/setup_macos.py",
+        "--data-root", root, "--english-only")
+    for name, rate, words in (
+        ("mic", 145, "The meeting starts at nine on Monday. Please bring the sales report and the new budget. We need to check the numbers."),
+        ("far", 159, "We can deliver the first order on Friday. Please confirm the price and the shipping address. We will update the customer."),
+    ):
+        sound = base / (name + ".aiff")
+        run("say", "-r", rate, "-o", sound, words)
+        run("afconvert", sound, base / (name + ".wav"), "-f", "WAVE", "-d", "LEI16@16000", "-c", "1")
+    return root, assets, [base / "mic.wav", base / "far.wav"]
+
+
+def prepare_windows(base):
+    assets = base / "verified"
+    revision = (assets / "SOURCE-COMMIT.txt").read_text().strip()
+    root = Path(os.environ["LOCALAPPDATA"]).resolve() / "OatsEnglishPreview" / revision[:12]
+    assert not root.exists()
+    dbfile = root / "meeting_minutes.sqlite"
+    with started([assets / "Oats English Preview.exe"], cwd=assets) as desktop:
+        for _ in range(160):
+            if desktop.poll() is not None:
+                raise RuntimeError("The standalone preview did not open")
+            try:
+                with closing(sqlite3.connect(dbfile.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+                    results = db.execute("SELECT success FROM _sqlx_migrations").fetchall()
+                if len(results) >= 10 and all(r[0] for r in results):
+                    break
+            except sqlite3.OperationalError:
+                pass
+            time.sleep(1)
+        else:
+            raise RuntimeError("First launch did not complete")
+        command = ["powershell.exe", "-NoProfile", "-NonInteractive", "-File",
+                   str(TOOLS / "test-live-windows.ps1"), "-Config", str(root / "runtime.json"),
+                   "-Callhome", str(assets / "resources/callhome/ls_eend_callhome_step.onnx"),
+                   "-Repeats", "3"]
+        test = subprocess.run(command, stdout=subprocess.PIPE, text=True)
+        print(test.stdout, flush=True)
+        test.check_returncode()
+        prefix = "Synthetic WAV and word timings in "
+        audio = Path(next(s[len(prefix):] for s in test.stdout.splitlines() if s.startswith(prefix)))
+    return root, assets, [audio / "mic-timed.wav", audio / "far-timed.wav"]
+
+
+def waveform(path):
+    with wave.open(str(path), "rb") as source:
+        assert (source.getnchannels(), source.getframerate(), source.getsampwidth()) == (1, RATE, 2)
+        assert source.getnframes() == SAMPLES
+        return array("h", source.readframes(SAMPLES))
+
+
+def check_audio(capture, inputs):
+    events = [json.loads(row) for row in (capture / "timeline.jsonl").read_text().splitlines()]
+    assert events[-1]["kind"] == "capture_finalized"
+    assert not any(event["kind"] == "gap" for event in events)
+    saved = []
+    for track, original in zip(TRACKS, inputs):
+        packets = [item for item in events if item["kind"] == "audio_chunk" and item["track"] == track]
+        assert len(packets) == 46 and sum(p["sample_count"] for p in packets) == SAMPLES
+        assert packets[-1]["sample_count"] == SAMPLES % RATE
+        actual = waveform(capture / (track + ".wav"))
+        expected = array("h", original)
+        assert max(abs(value - expected[i % len(expected)]) for i, value in enumerate(actual)) <= 1
+        saved.append(actual)
+    mix = waveform(capture / "audio.wav")
+    for a, b, value in zip(*saved, mix):
+        assert min(32767, max(-32768, a + b)) == value
+    return len(events)
+
+
+def check_speech(base, job, bench):
+    result = read(job / "status.json")
+    assert result["state"] == "complete" and result["live_engine"] == "zipformer"
+    assert not result.get("live_speaker_error")
+    views = read(base / "generated-views.json")
+    assert views[-1]["status"]["state"] == "complete" and not views[-1]["status"].get("live_partials")
+    live = views[:-1]
+    if len(live) < 30:
+        raise RuntimeError(f"Only {len(live)} live updates")
+    first, hits = {}, []
+    for track, targets in zip(TRACKS, bench["KEYWORDS"]):
+        rows = [s for s in result["segments"] if s["source_track"] == track]
+        cursor = 0
+        for segment in rows:
+            assert not segment.get("provisional") and segment["model_id"] == "zipformer"
+            assert abs(cursor - segment["start_seconds"]) < 1 / RATE
+            cursor = segment["end_seconds"]
+        assert abs(cursor - DURATION) < 1 / RATE
+        numbered = [row for row in rows if row.get("live_speakers", {}).get("slots")]
+        assert bool(numbered) == (track == "system")
+        text = " ".join(row["text"] for row in rows).lower()
+        words = re.findall("[a-z]+", text)
+        assert not set(words).intersection(bench["KEYWORDS"][1 - len(hits)])
+        hits.append(sum(min(words.count(target), 4) for target in targets))
+        for view in live:
+            if any(row["source_track"] == track and row["text"].strip()
+                   for row in view["status"].get("live_partials", [])):
+                first[track] = round(view["at"], 3)
+                break
+    assert any(row.get("live_speakers", {}).get("slots") for snap in live
+               for row in snap["status"].get("live_partials", []) if row["source_track"] == "system")
+    lags = [max(0, v["at"] - v["status"]["processed_audio_seconds"])
+            for v in live if v["status"]["processed_audio_seconds"] > 10]
+    lag = bench["percentile"](lags, .95)
+    stop = round(views[-1]["at"] - DURATION, 3)
+    print("Recorder result", json.dumps(dict(platform=os.environ["PLATFORM"], frames=len(live),
+          first_live_s=first, targets=hits, duration=DURATION, packet_lag_p95=lag, stop_s=stop,
+          segments=len(result["segments"]), numbered_remote=len(numbered))), flush=True)
+    if min(hits) < 12 or len(first) != 2 or max(first.values()) > 8 or lag > 3 or stop > 5:
+        raise RuntimeError("The integrated call missed a speech or latency check")
+
+
+def main():
+    if os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
+        raise SystemExit("Use a disposable GitHub runner")
+    temp = Path(os.environ["RUNNER_TEMP"]).resolve()
+    base = temp / "oats-recording-test"
+    root, assets, paths = (prepare_windows if os.name == "nt" else prepare_mac)(base)
+    config = read(root / "runtime.json")
+    assert config["network_inference"] is False and config["preview_english_path"]
+    bench = runpy.run_path(str(TOOLS / "qualify-live-call.py"))
+    inputs = [bench["samples"](path, RATE) for path in paths]
+    for name, data in zip(("mic", "far"), inputs):
+        (base / (name + ".raw")).write_bytes(data)
+    job = base / "synthetic job"
+    job.mkdir()
+    source = job / "worker source"
+    shutil.copytree(Path(config["worker_script"]).parent, source)
+    config.update(worker_script=str(source / "worker.py"), registry_path=str(source / "models.json"),
+                  callhome_model=str(assets / "resources/callhome/ls_eend_callhome_step.onnx"))
+    runtime = job / "runtime-snapshot.json"
+    write(runtime, config)
+    tool = temp / "oats-recorder-build/debug/examples" / ("generated_capture.exe" if os.name == "nt" else "generated_capture")
+    with started([tool], cwd=base, stdout=subprocess.PIPE, stdin=subprocess.PIPE, text=True) as recorder:
+        session_id = str(uuid.UUID(recorder.stdout.readline().strip()))
+        capture = base / "synthetic recordings" / session_id
+        assert (capture / "session.json").is_file()
+        request = job / "request.json"
+        write(request, dict(job_id="recorded", session_dir=str(capture), profile="nemotron-20",
+                            workflow_role="live-final", language_mode="english"))
+        python = config["models"]["nemotron"].get("python_executable") or config["python_executable"]
+        command = [python, "-B", config["worker_script"], "--config", runtime, "--request", request]
+        env = {**os.environ, "STTAPP_PARENT_PID": str(os.getpid()), "DO_NOT_TRACK": "1",
+               "TRANSFORMERS_OFFLINE": "1", "HF_HUB_OFFLINE": "1", "HF_HUB_DISABLE_TELEMETRY": "1"}
+        with started(command, cwd=base, env=env, stdin=subprocess.DEVNULL) as process:
+            recorder.stdin.write("begin\n")
+            recorder.stdin.flush()
+            code = recorder.wait(timeout=90)
+            print(recorder.stdout.read().strip(), flush=True)
+            if code or process.wait(timeout=15):
+                status = job / "status.json"
+                if status.exists():
+                    print("Worker state", read(status).get("state"), read(status).get("error"), flush=True)
+                raise RuntimeError("Recorder or worker did not finish")
+    check_speech(base, job, bench)
+    rows = check_audio(capture, inputs)
+    print("Verified playback", SAMPLES, "samples on each input and mix,", rows, "journal rows", flush=True)
+
+
+if __name__ == "__main__":
+    main()
