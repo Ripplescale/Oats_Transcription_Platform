@@ -38,7 +38,12 @@ def include_python(name: str) -> bool:
     if (path.is_absolute() or ".." in path.parts or "\\" in name or ":" in name
             or path.parts[:1] != ("python",)):
         raise ValueError("Unexpected interpreter archive member")
-    if path.suffix.lower() in (".pdb", ".pyc", ".lib", ".exp") or "__pycache__" in path.parts:
+    # CPython ships maintenance scripts such as ctypes/macholib/fetch_macholib.bat.
+    # Only runtime files belong in the preview. The final archive check still
+    # rejects scripts from any other source or wheel.
+    if path.suffix.lower() in {".pdb", ".pyc", ".lib", ".exp", ".bat", ".cmd", ".ps1"}:
+        return False
+    if "__pycache__" in path.parts:
         return False
     if len(path.parts) == 2:
         return path.name in ("python.exe", "LICENSE.txt") or path.suffix.lower() == ".dll"
