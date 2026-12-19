@@ -157,6 +157,14 @@ button:disabled { cursor: not-allowed; }
 .xx-inline-error { margin: 10px 0; border-radius: 8px; padding: 12px; background: #fff0eb; color: #924128; font-size: 12px; line-height: 1.6; }
 .xx-inline-error button { margin-left: 8px; text-decoration: underline; }
 .xx-opening-note { flex: 1; padding: 25px 36px; font-size: 13px; color: var(--xx-muted); }
+.xx-recording-footer { flex-shrink: 0; }
+.xx-recording-activity { display: flex; flex-wrap: wrap; gap: 6px 22px; align-items: center; background: var(--xx-paper); padding: 7px 18px; border-top: 1px solid var(--xx-border); color: var(--xx-muted); }
+.xx-recording-track { display: grid; grid-template-columns: 32px clamp(27px, 6vw, 58px) minmax(0, 1fr); gap: 6px; align-items: center; font-size: 11px; line-height: 1.35; }
+.xx-recording-track-label { color: var(--xx-ink); font-weight: 600; }
+.xx-recording-meter { display: block; height: 5px; border-radius: 5px; overflow: hidden; background: var(--xx-border); }
+.xx-recording-meter > span { display: block; height: 100%; border-radius: inherit; background: var(--xx-accent); }
+.xx-recording-track[data-state='disconnected'] .xx-recording-track-status { color: #924128; }
+.xx-recording-activity + .xx-note-dock { border-top: 0; }
 .xx-note-dock { position: relative; gap: 8px; justify-content: flex-start; padding: 12px 18px; background: var(--xx-paper); }
 .xx-transcript-toggle { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; padding: 8px 9px; border-radius: 8px; color: var(--xx-muted); }
 .xx-transcript-toggle[aria-expanded='true'], .xx-transcript-toggle:hover { background: var(--xx-canvas); color: var(--xx-accent); }

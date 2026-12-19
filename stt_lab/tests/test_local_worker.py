@@ -581,6 +581,277 @@ class LocalWorkerTests(unittest.TestCase):
             clock.sleep.side_effect=sleep or (lambda delay:self.fail('Unexpected wait for synthetic capture'))
             return worker.run(config,request)
 
+    def auto_fixture(self, seconds=20, tracks=('microphone',)):
+        rows = [self.chunk(0, np.full(seconds*16000, 3000), track=track) for track in tracks]
+        config, request = self.transcription_job(rows, profile='trelis-auto')
+        registry = self.root/'models.json'
+        models = read_json(registry)['models']
+        options = read_json(config)
+        for name, language in [('nemotron','es'), ('indicconformer','gu')]:
+            models.append({'id': name, 'language_modes':[language]})
+            options['models'][name] = {'backend':'sherpa_onnx','languages':{language:{'artifact_path':'synthetic'}}}
+        write_json(registry, {'models':models})
+        write_json(config, options)
+        write_json(request, dict(read_json(request), live_auto=True, capture_session_id='synthetic',
+            workflow_role='live-final', live_routes={'hinglish':'trelis-auto','es':'nemotron-20','gu':'indicconformer-20'}))
+        return config,request,rows
+
+    def confirm(self, rows, events, end, *, complete=True):
+        if complete:
+            self.journal([*rows, {'kind':'capture_stopped','at_seconds':end}, {'kind':'capture_finalized'}])
+        write_json(self.session/'background-language.json', {'session_id':'synthetic','version':1,
+            'observation':{'cursor_seconds':end, 'complete':complete,
+                'switches':[dict(language=lang,start_seconds=start,confirmed_at_seconds=at)
+                            for lang,start,at in events]}})
+
+    def routed(self, spec, audio, runtime):
+        return {'status':'ok', 'text':spec['id']+' '+self.recovery_text}
+
+    def test_live_auto_replaces_only_provisional_windows_and_preserves_both_tracks(self):
+        config,request,rows = self.auto_fixture(40, ('microphone','system'))
+        def switch(delay):
+            original = read_json(request.parent/'status.json')
+            self.assertTrue(all(row['model_id']=='trelis' for row in original['segments']))
+            pin = next(s for s in original['segments'] if s['source_track']=='system' and s['start_seconds']==10)
+            write_json(request.parent/'protected-segments.json',{'ids':[pin['id']]})
+            self.confirm(rows,[('es',6.5,15),('gu',20,29),('hinglish',30,39)],40)
+        status=self.run_synthetic(config,request,self.routed,switch)
+        self.assertEqual(status['state'],'complete',status.get('error'))
+        self.assertEqual(status['live_language'],'hinglish')
+        self.assertEqual(len(status['applied_switches']),3)
+        self.assertEqual(len(status['superseded_segments']),5)
+        for track in ('microphone','system'):
+            active = [s for s in status['segments'] if s['source_track']==track]
+            self.assertEqual([(s['start_seconds'],s['end_seconds'],s['model_id']) for s in active],[
+                (0,5,'trelis'), (5,6.5,'trelis'), (6.5,10,'nemotron'),
+                (10,20,'trelis' if track=='system' else 'nemotron'), (20,30,'indicconformer'), (30,40,'trelis')])
+            self.assertTrue(all(s['model_id'] in s['text'] for s in active))
+        resumed=self.run_synthetic(config,request,lambda *args:self.fail('duplicate decode'))
+        self.assertEqual(resumed['segments_revision'],status['segments_revision'])
+        self.assertEqual(resumed['segments'],status['segments'])
+
+    def test_live_auto_pin_arriving_during_inference_wins(self):
+        config,request,rows=self.auto_fixture()
+        def infer(spec,audio,runtime):
+            if spec['id']=='nemotron':
+                source=read_json(request.parent/'status.json')['segments'][-1]
+                write_json(request.parent/'protected-segments.json',{'ids':[source['id']]})
+            return self.routed(spec,audio,runtime)
+        status=self.run_synthetic(config,request,infer,lambda delay:self.confirm(rows,[('es',10,20)],20))
+        self.assertEqual(status['state'],'complete')
+        self.assertEqual(status['segments'][-1]['model_id'],'trelis')
+        self.assertEqual(status['superseded_segments'],[])
+
+    def vote(self, language, start, cursor, events=()):
+        write_json(self.session/'background-language.json',dict(session_id='synthetic',version=1,
+            observation=dict(cursor_seconds=cursor,complete=False,switches=list(events),
+                candidate=dict(language=language, evidence_windows=1, first_start_seconds=start,
+                               vote_cursor=cursor,confidence=.99,margin=.90,voiced_seconds=4))))
+
+    def test_prepared_window_is_private_until_confirmed_then_reused_once(self):
+        config,request,rows=self.auto_fixture()
+        self.vote('gu',0,5)
+        calls=[]
+        def infer(spec,path,runtime):
+            calls.append((spec['id'],path.name))
+            return self.routed(spec,path,runtime)
+        def confirm(delay):
+            saved=read_json(request.parent/'status.json')
+            self.assertEqual(saved['live_language'],'hinglish')
+            self.assertTrue(all(s['model_id']=='trelis' for s in saved['segments']))
+            self.confirm(rows,[('gu',0,10)],20)
+        result=self.run_synthetic(config,request,infer,confirm)
+        self.assertEqual(result['state'],'complete',result.get('error'))
+        self.assertEqual(result['prepared_windows_used'],1)
+        self.assertEqual(sum(model=='indicconformer' for model,_ in calls),3)
+        self.assertEqual(len(result['superseded_segments']),3)
+
+    def test_rejected_preparation_cannot_override_different_confirmed_language(self):
+        config,request,rows=self.auto_fixture()
+        self.vote('gu',0,5)
+        result=self.run_synthetic(config,request,self.routed,lambda _:self.confirm(rows,[('es',5,15)],20))
+        self.assertEqual(result['state'],'complete',result.get('error'))
+        self.assertNotIn('prepared_windows_used',result)
+        self.assertEqual([s['language_mode'] for s in result['segments']],['hinglish','es','es'])
+
+    def test_edit_saved_after_preparation_survives_confirmation(self):
+        config,request,rows=self.auto_fixture()
+        self.vote('es',0,5)
+        def pin(delay):
+            source=read_json(request.parent/'status.json')['segments'][0]
+            write_json(request.parent/'protected-segments.json',{'ids':[source['id']]})
+            self.confirm(rows,[('es',0,10)],20)
+        status=self.run_synthetic(config,request,self.routed,pin)
+        self.assertEqual(status['state'],'complete',status.get('error'))
+        self.assertEqual(status['segments'][0]['language_mode'],'hinglish')
+        self.assertNotIn('prepared_windows_used',status)
+        self.assertEqual(len(status['superseded_segments']),2)
+
+    def test_return_hint_prepares_only_after_two_models_are_distinct(self):
+        config,request,rows=self.auto_fixture()
+        self.confirm(rows,[('gu',0,10)],10,complete=False)
+        first={'language':'gu','start_seconds':0,'confirmed_at_seconds':10}
+        steps=iter([1,2])
+        def return_to_hinglish(delay):
+            if next(steps)==1:
+                self.vote('hinglish',10,15,[first])
+            else:
+                self.confirm(rows,[('gu',0,10),('hinglish',10,20)],20)
+        result=self.run_synthetic(config,request,self.routed,return_to_hinglish)
+        self.assertEqual(result['state'],'complete',result.get('error'))
+        self.assertEqual(result['prepared_windows_used'],1)
+        self.assertEqual([s['language_mode'] for s in result['segments']],['gu','gu','hinglish'])
+
+    def test_failed_preparation_retries_after_confirmation(self):
+        config,request,rows=self.auto_fixture()
+        self.vote('es',0,5)
+        attempts=[]
+        def infer(spec,path,runtime):
+            if spec['id']=='nemotron':
+                attempts.append(path)
+                if len(attempts)==1:
+                    raise RuntimeError('Unavailable during preparation')
+            return self.routed(spec,path,runtime)
+        result=self.run_synthetic(config,request,infer,lambda _:self.confirm(rows,[('es',0,10)],20))
+        self.assertEqual(result['state'],'complete',result.get('error'))
+        self.assertEqual(len(attempts),4)
+        self.assertNotIn('prepared_windows_used',result)
+        self.assertTrue(all(s['language_mode']=='es' for s in result['segments']))
+
+    def test_partial_backfill_resumes_without_rewriting_the_first_window(self):
+        config,request,rows=self.auto_fixture()
+        seen=[]
+        def infer(spec,path,runtime):
+            if spec['id']=='nemotron':
+                seen.append(path.name)
+                if len(seen)==2:
+                    saved=read_json(request.parent/'status.json')
+                    self.assertEqual(saved['segments'][0]['language_mode'],'es')
+                    self.assertEqual(saved['segments'][1]['language_mode'],'hinglish')
+                    self.assertEqual(saved['applied_switches'],[])
+                    (request.parent/'stop.request').touch()
+            return self.routed(spec,path,runtime)
+        result=self.run_synthetic(config,request,infer,lambda _:self.confirm(rows,[('es',0,10)],20))
+        self.assertEqual(result['state'],'stopped',result.get('error'))
+        self.assertEqual(len(result['superseded_segments']),1)
+        first=result['segments'][0]
+        (request.parent/'stop.request').unlink()
+        resumed=self.run_synthetic(config,request,infer)
+        self.assertEqual(resumed['state'],'complete',resumed.get('error'))
+        self.assertEqual(first,resumed['segments'][0])
+        self.assertEqual(seen.count(seen[0]),1)
+        self.assertEqual(len(resumed['superseded_segments']),3)
+        self.assertEqual(len(resumed['applied_switches']),1)
+
+    def test_live_auto_bundled_entry_point(self):
+        # The packaged launcher runs this module as __main__. It must expose
+        # the executing worker, not the outer wrapper, to routing callbacks.
+        import ast
+        import subprocess
+        import sys
+        config,request,rows=self.auto_fixture(5)
+        row=self.chunk(0,np.zeros(5*16000))
+        self.confirm([row],[('gu',0,5)],5)
+        lab=Path(worker.__file__).resolve().parents[1]
+        source=lab.parent/'frontend/src-tauri/src/bundled_asr_runtime.rs'
+        entry=next(line for line in source.read_text(encoding='utf8').splitlines()
+                   if '("worker.py", b"' in line)
+        wrapper=self.root/'worker.py'
+        wrapper.write_bytes(ast.literal_eval(entry.strip().rstrip(','))[1])
+        proc=subprocess.run([sys.executable,'-B',str(wrapper),'--config',str(config),'--request',str(request)],
+            env=dict(os.environ,PYTHONPATH=str(lab)),capture_output=True,timeout=120)
+        self.assertEqual(proc.returncode,0,proc.stderr[-1000:])
+        status=read_json(request.parent/'status.json')
+        self.assertEqual(status['state'],'complete')
+        self.assertEqual(status['segments'][0]['language_mode'],'gu')
+
+    def test_live_auto_preserves_hinglish_context_repair(self):
+        config,request,rows=self.auto_fixture()
+        self.confirm(rows,[],20)
+        def infer(spec,audio,runtime):
+            if audio.name == 'microphone-0.wav':
+                return {'status':'ok','text':'repeated words '*12}
+            return self.routed(spec,audio,runtime)
+        status=self.run_synthetic(config,request,infer)
+        self.assertEqual(status['state'],'complete',status.get('error'))
+        self.assertEqual(status['segments'][0]['recovery']['method'],'context_window_retry')
+        self.assertEqual(status['segments'][0]['language_mode'],'hinglish')
+
+    def test_live_auto_pin_during_context_repair_preserves_the_original(self):
+        config,request,rows=self.auto_fixture()
+        self.confirm(rows,[],20)
+        def infer(spec,audio,runtime):
+            if audio.name == 'microphone-0.wav':
+                return {'status':'ok','text':'repeated words '*12}
+            if '-context-' in audio.name:
+                source=read_json(request.parent/'status.json')['segments'][0]
+                write_json(request.parent/'protected-segments.json',{'ids':[source['id']]})
+            return self.routed(spec,audio,runtime)
+        status=self.run_synthetic(config,request,infer)
+        self.assertEqual(status['state'],'complete',status.get('error'))
+        self.assertEqual(status['segments'][0]['text'],'repeated words '*12)
+        self.assertEqual(status['superseded_segments'],[])
+
+    def test_live_auto_empty_backfill_cannot_erase_a_draft(self):
+        config,request,rows=self.auto_fixture()
+        def infer(spec,audio,runtime):
+            if spec['id']=='nemotron':
+                return {'status':'ok','text':''}
+            return self.routed(spec,audio,runtime)
+        status=self.run_synthetic(config,request,infer,lambda delay:self.confirm(rows,[('es',10,20)],20))
+        self.assertEqual(status['state'],'complete')
+        self.assertIn('empty',status['live_auto_error'])
+        self.assertEqual(status['superseded_segments'],[])
+        self.assertTrue(all(s['text'] for s in status['segments']))
+
+    def test_live_auto_late_evidence_routes_future_audio_then_returns(self):
+        config,request,rows=self.auto_fixture(10)
+        events=[('gu',0,10)]
+        def advance(delay):
+            if len(rows)==1:
+                rows.append(self.chunk(1,np.full(160000,3000),start=10))
+                self.journal(rows)
+                self.confirm(rows,events,10,complete=False)
+            else:
+                current=read_json(request.parent/'status.json')
+                self.assertEqual(current['segments'][-1]['language_mode'],'gu')
+                rows.append(self.chunk(2,np.full(160000,3000),start=20))
+                self.confirm(rows,events+[('hinglish',20,30)],30)
+        status=self.run_synthetic(config,request,self.routed,advance)
+        self.assertEqual(status['state'],'complete',status.get('error'))
+        self.assertEqual([s['language_mode'] for s in status['segments']],['gu','gu','gu','hinglish'])
+
+    def test_live_auto_bad_history_or_wrong_session_cannot_switch(self):
+        from sttbench.live_auto import Routing
+        config,request,rows=self.auto_fixture()
+        routing=Routing(read_json(request), read_json(config), self.session, request.parent,
+                        {'superseded_segments':[]},worker)
+        self.confirm(rows,[('es',0,10)],20)
+        path=self.session/'background-language.json'
+        write_json(path,dict(read_json(path),session_id='other'))
+        self.assertEqual(routing.refresh(20,True),[])
+        self.confirm(rows,[('es',0,10),('gu',8,19)],20)
+        self.assertEqual(routing.refresh(20,True),[])
+        self.assertEqual(routing.status['live_language'],'hinglish')
+
+    def test_live_auto_does_not_apply_unavailable_evidence(self):
+        config,request,rows=self.auto_fixture()
+        self.confirm(rows,[('fr',0,10)],20)
+        status=self.run_synthetic(config,request,self.routed)
+        self.assertEqual(status['state'],'complete')
+        self.assertIn('unavailable',status['live_auto_error'])
+        self.assertEqual(status['live_language'],'hinglish')
+        self.assertTrue(all(s['model_id']=='trelis' for s in status['segments']))
+
+    def test_manual_job_ignores_confirmed_switches(self):
+        config,request,rows=self.auto_fixture()
+        write_json(request,dict(read_json(request),live_auto=False))
+        self.confirm(rows,[('es',0,10)],20)
+        status=self.run_synthetic(config,request,self.routed)
+        self.assertEqual(status['state'],'complete')
+        self.assertNotIn('live_language',status)
+        self.assertTrue(all(s['model_id']=='trelis' for s in status['segments']))
+
     def test_unchanged_idle_publishes_once_and_stop_still_checkpoints(self):
         row = self.chunk(0, np.ones(16000)*1000)
         config, request = self.transcription_job([row])

@@ -16,6 +16,8 @@ async function installCleanLiveFixture(page) {
     const callbacks = new Map(), listeners = new Map();
     let listenerId = 0, recording = false, paused = false, job = null, hasMeeting = false;
     let imported = [], saveGate = null;
+    let audioHealth = { microphone: { state: 'quiet', level: 0 }, system: { state: 'awaiting', level: 0 } };
+    window.qaCleanSetAudioHealth = value => { audioHealth = structuredClone(value); };
     const capture = { session_id: 'qa-clean-session', session_dir: 'C:/STTApp/recordings/qa-clean-session' };
     const projects = [
       { id: 'willow', name: 'Project Willow Vault', revision: 0, entry_count: 1 },
@@ -53,7 +55,7 @@ async function installCleanLiveFixture(page) {
       if (command === 'plugin:store|get' && args.key === 'show_recording_notification') { record(command, args); return [false, true]; }
       const handled = command.startsWith('plugin:event|') || command.startsWith('plugin:path|') || [
         'list_project_library', 'create_project', 'rename_project', 'list_project_vaults', 'load_project_vault',
-        'get_active_capture', 'is_recording', 'get_recording_state', 'get_speaker_setup_status',
+        'get_active_capture', 'recording_audio_health', 'is_recording', 'get_recording_state', 'get_speaker_setup_status',
         'start_recording_with_devices_and_meeting', 'stop_recording', 'pause_recording', 'resume_recording',
         'ensure_capture_meeting', 'start_local_transcription', 'get_local_transcription_status',
         'list_local_transcription_jobs', 'import_local_transcription', 'get_local_transcript_layers',
@@ -79,6 +81,9 @@ async function installCleanLiveFixture(page) {
       if (command === 'list_project_vaults') return clone(projects);
       if (command === 'load_project_vault') return args.projectId === 'willow' ? original(command, args) : { ...clone(projects.find(item => item.id === args.projectId)), version: 1, entries: [], relationships: [] };
       if (command === 'get_active_capture') return recording ? clone(capture) : null;
+      if (command === 'recording_audio_health') {
+        return { capture_id: recording ? capture.session_id : null, state: recording ? paused ? 'paused' : 'recording' : 'inactive', ...clone(audioHealth) };
+      }
       if (command === 'is_recording') return recording;
       if (command === 'get_recording_state') return { is_recording: recording, is_paused: paused, is_active: recording && !paused, recording_duration: recording ? 40 : 0, active_duration: recording ? 40 : 0 };
       if (command === 'get_speaker_setup_status') return { available: false, enabled: false };

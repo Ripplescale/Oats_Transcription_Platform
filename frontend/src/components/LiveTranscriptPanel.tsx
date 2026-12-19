@@ -29,8 +29,8 @@ export function LiveTranscriptPanel() {
   const isFallback = run?.role === 'fallback';
   const isLegacyDraft = run?.role === 'live-draft';
   const profile = run?.preferences.profile ?? state.preferences.profile;
-  const model = localModelName(profile) ?? 'The local model';
-  const windows = model === 'Trelis' ? trelisWindowDescription(trelisRunProfile(profile))
+  const model = localModelName(run?.job?.live_profile ?? profile) ?? 'The local model';
+  const windows = model === 'Trelis' || run?.job?.live_auto ? trelisWindowDescription(trelisRunProfile(profile))
     : `${profileChunkSeconds(profile) || 20}-second windows`;
   const caption = isFallback ? 'Apex fallback · separate version · Roman Hinglish' : isLegacyDraft ? 'Apex live draft · Trelis final after the call' : `${model} · ${windows} plus processing`;
   const failureMessage = `Transcription needs attention. ${isRecording ? 'Your recording continues independently.' : 'Your saved audio is kept.'} Open Recording options to retry.`;
@@ -49,19 +49,19 @@ export function LiveTranscriptPanel() {
       {!isRecording && <div className="mt-7 flex flex-wrap gap-x-5 gap-y-2 text-xs text-[var(--xx-muted)]"><span className="flex items-center gap-1.5"><Mic size={13} />Record on your laptop</span><span className="flex items-center gap-1.5"><Check size={13} />Review at your pace</span></div>}
       {!isRecording && !permissions.isChecking && <div className="mt-5"><PermissionWarning hasMicrophone={permissions.hasMicrophone} hasSystemAudio={permissions.hasSystemAudio} onRecheck={permissions.checkPermissions} isRechecking={permissions.isChecking} /></div>}
     </div> : <div className="mx-auto max-w-3xl">
-      <header className="mb-5"><p className="xx-eyebrow">{isPaused ? 'Paused' : isFallback && isDev ? 'Apex fallback' : run?.job?.state === 'complete' ? 'Final transcript' : isRecording ? 'Live transcript' : 'Finishing transcript'}</p><h2 className="xx-heading text-3xl mt-2">The conversation so far</h2>{isDev && <><p className="mt-2 text-xs text-[var(--xx-muted)]">{caption}</p><p className="xx-transcript-source-help mt-2">Computer audio appears on the left and microphone audio on the right. Speaker numbers are estimates for this meeting.</p></>}</header>
+      <header className="mb-5"><p className="xx-eyebrow">{isPaused ? 'Paused' : isFallback && isDev ? 'Apex fallback' : run?.job?.state === 'complete' ? 'Final transcript' : isRecording ? 'Live transcript' : 'Finishing transcript'}</p><h2 className="xx-heading text-3xl mt-2">The conversation so far</h2>{isDev && <><p className="mt-2 text-xs text-[var(--xx-muted)]">{caption}</p><p className="xx-transcript-source-help mt-2">Them marks computer audio on the left. You marks microphone audio on the right. Speaker numbers are estimates.</p></>}</header>
       {run?.languageDetection && <div className="mb-4 text-xs text-[var(--xx-muted)]"><RecordingLanguageStatus key={run.capture.session_id} run={run} /></div>}
       {(run?.error || run?.job?.error) && <p role="alert" className="mb-4 text-xs leading-5 text-amber-800">{failureMessage}</p>}
       {segments.map(segment => {
         const channel = segment.source_track === 'system' || segment.source_track === 'microphone' ? segment.source_track : 'unknown';
-        const sourceLabel = channel === 'system' ? 'Computer audio' : channel === 'microphone' ? 'Microphone' : 'Source unavailable';
+        const sourceLabel = channel === 'system' ? 'Them' : channel === 'microphone' ? 'You' : 'Source unavailable';
         return <article key={segment.id} data-segment-id={segment.id} data-source-channel={channel} aria-label={`${sourceLabel} at ${recordingTime(segment.start_seconds)}`} className={`xx-transcript-message xx-transcript-message-${channel} space-y-2`}>
           <div className="xx-transcript-message-meta flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--xx-muted)]">
             <span className="font-mono">{recordingTime(segment.start_seconds)}</span>
-            {channel === 'system' && <WindowSpeakers estimate={segment.live_speakers} observed={segment.call_speakers}
-              duration={(segment.end_seconds ?? 0) - (segment.start_seconds ?? 0)} />}
+            {channel === 'system' ? <WindowSpeakers estimate={segment.live_speakers} observed={segment.call_speakers}
+              duration={(segment.end_seconds ?? 0) - (segment.start_seconds ?? 0)} />
+              : (channel === 'microphone' || isDev) && <span className="xx-transcript-source-label">{sourceLabel}</span>}
             {isDev && segment.recovery?.method === 'context_window_retry' && segment.end_seconds != null && <span className="font-mono -ml-2">–{recordingTime(segment.end_seconds)}</span>}
-            {isDev && <span className="xx-transcript-source-label" title="Recording source; this label does not identify a person.">{sourceLabel}</span>}
             {isDev && (!!segment.quality_flags?.length || segment.recovery?.requires_review) && <span className="text-amber-800">Review suggested</span>}
           </div>
           <p dir="auto" className="xx-transcript-message-text whitespace-pre-wrap text-[15px] leading-[1.85]">{romanizeTranscriptFillers(segment.text)}</p>

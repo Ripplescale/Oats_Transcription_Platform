@@ -160,13 +160,14 @@ fn show_prompt(app: &tauri::AppHandle) -> Result<(), String> {
                 return Ok(());
             }
             close_prompt(&handle);
+            let width = 278.0;
             let window = tauri::WebviewWindowBuilder::new(
                 &handle,
                 "meeting-prompt",
                 tauri::WebviewUrl::App("meeting-prompt.html".into()),
             )
             .title("Call detected · oats")
-            .inner_size(370.0, 270.0)
+            .inner_size(width, 64.0)
             .resizable(false)
             .maximizable(false)
             .minimizable(false)
@@ -182,7 +183,7 @@ fn show_prompt(app: &tauri::AppHandle) -> Result<(), String> {
             {
                 let area = monitor.work_area();
                 let scale = monitor.scale_factor();
-                let x = area.position.x + area.size.width as i32 - (390.0 * scale) as i32;
+                let x = area.position.x + area.size.width as i32 - ((width + 20.0) * scale) as i32;
                 let y = area.position.y + (40.0 * scale) as i32;
                 window
                     .set_position(tauri::PhysicalPosition::new(x.max(area.position.x), y))

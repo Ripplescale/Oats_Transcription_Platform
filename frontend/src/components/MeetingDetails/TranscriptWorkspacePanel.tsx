@@ -15,8 +15,10 @@ import { useRouter } from 'next/navigation';
 import { TranscriptProcessingChecks } from '@/components/TranscriptProcessingChecks';
 import { WindowSpeakers } from '@/components/WindowSpeakers';
 import { RecordingLanguageStatus } from '@/components/RecordingLanguageStatus';
+import { SegmentRetryDialog, type SegmentRetry, type SegmentRetryPreview, type SegmentRetryTarget } from './SegmentRetryDialog';
 import { useDisplayMode, useDisplayModeScroll } from '@/contexts/DisplayModeContext';
 import { registerUpdateSaveGuard } from '@/lib/update-safety';
+import { localActiveProfile } from '@/lib/local-transcription-languages';
 
 type Review = ReturnType<typeof useTranscriptWorkspace>;
 interface TranscriptLayer { meeting_id: string; title: string; profile?: string | null; workflow_role?: WorkflowRole | null; job_id?: string | null; state: string; primary: boolean }
@@ -37,6 +39,10 @@ export function TranscriptWorkspacePanel({ meeting, review, hasMore, isLoadingMo
   const [audioPath, setAudioPath] = useState<string | null>(null);
   const [audioError, setAudioError] = useState<string | null>(null);
   const [editing, setEditing] = useState<Transcript | null>(null);
+  const [segmentRetry, setSegmentRetry] = useState<SegmentRetry | null>(null);
+  const [retryPending, setRetryPending] = useState(false);
+  const retryRequest = useRef<SegmentRetryTarget | null>(null);
+  const retryTrigger = useRef<HTMLButtonElement | null>(null);
   const retainedDraft = useRef<HTMLDivElement>(null);
   const [draft, setDraft] = useState('');
   const [exporting, setExporting] = useState(false);
@@ -96,7 +102,7 @@ export function TranscriptWorkspacePanel({ meeting, review, hasMore, isLoadingMo
       throw new Error('Apply or cancel your transcript correction before installing the update.');
     });
   }, [editing]);
-  useEffect(() => { setEditing(null); }, [meeting.id]);
+  useEffect(() => { setEditing(null); setSegmentRetry(null); }, [meeting.id]);
   useEffect(() => {
     setDisplayTitle(meeting.title);
     const renamed = (event: Event) => {
@@ -159,6 +165,50 @@ export function TranscriptWorkspacePanel({ meeting, review, hasMore, isLoadingMo
   const omitted = reviewReady ? meeting.transcripts.filter(segment => omitQuietMicrophoneText(segment, review.workspace.segment_metadata?.[segment.id])
     && !hasTranscriptCorrection(segment, review.workspace.corrections)) : [];
   const visibleSegments = reviewReady ? meeting.transcripts.filter(segment => !omitted.includes(segment)) : [];
+  const sourceJobId = review.workspace.source_job_id;
+  const retryJobState = run?.job && run.job.job_id === sourceJobId ? run.job.state
+    : activeLayer && activeLayer.job_id === sourceJobId ? activeLayer.state : undefined;
+  const savedRetryReady = reviewReady && !!sourceJobId && !!playablePath && !run?.recording
+    && !!profileId && localActiveProfile(profileId)
+    && (!retryJobState || retryJobState === 'unavailable' || isTerminalJob(retryJobState));
+  const currentRetry = segmentRetry?.target.meetingId === meeting.id ? segmentRetry : null;
+  const retryTarget = currentRetry?.target;
+  const retrySource = retryTarget && visibleSegments.find(segment => segment.id === retryTarget.segmentId);
+  const retryMetadata = retrySource && review.workspace.segment_metadata?.[retrySource.id];
+  const retryIsStale = !!retryTarget && (!savedRetryReady || !retrySource || sourceJobId !== retryTarget.jobId
+    || review.workspace.segments_revision !== retryTarget.revision || retrySource.text !== retryTarget.originalText
+    || retrySource.audio_start_time !== retryTarget.start || retrySource.audio_end_time !== retryTarget.end
+    || (retrySource.source_track ?? retryMetadata?.source_track) !== retryTarget.track
+    || effectiveText(retrySource, review.workspace.corrections, retryMetadata) !== retryTarget.currentText);
+  const retryPreview = currentRetry?.state === 'complete' ? currentRetry.preview : undefined;
+  const canApplyRetry = !!retryPreview && retryPreview.state === 'preview' && !retryIsStale && !review.saving
+    && !!retryPreview.preview_text.trim() && retryPreview.preview_text.trim() !== retryTarget?.currentText.trim();
+  const startSegmentRetry = async (target: SegmentRetryTarget, trigger: HTMLButtonElement) => {
+    if (retryRequest.current || editing || review.saving) return;
+    retryRequest.current = target;
+    retryTrigger.current = trigger;
+    setRetryPending(true);
+    setSegmentRetry({ target, state: 'loading' });
+    try {
+      const preview = await invoke<SegmentRetryPreview>('preview_local_segment_retry', { meetingId: target.meetingId, segmentId: target.segmentId });
+      if (preview.meeting_id !== target.meetingId || preview.job_id !== target.jobId || preview.segment_id !== target.segmentId
+        || preview.original_text !== target.originalText || preview.source_track !== target.track
+        || preview.start_seconds !== target.start || preview.end_seconds !== target.end) {
+        throw new Error('The retry no longer matches the selected transcript.');
+      }
+      setSegmentRetry(current => current?.target === target ? { target, state: 'complete', preview } : current);
+    } catch {
+      setSegmentRetry(current => current?.target === target ? { target, state: 'failed' } : current);
+    } finally {
+      retryRequest.current = null;
+      setRetryPending(false);
+    }
+  };
+  const applySegmentRetry = () => {
+    if (!canApplyRetry || !retrySource || !retryPreview) return;
+    review.updateCorrection(retrySource, retryPreview.preview_text);
+    setSegmentRetry(null);
+  };
   const displacedDraft = editing !== null && !meeting.transcripts.some(segment => segment.id === editing.id && segment.text === editing.text);
   useEffect(() => { if (displacedDraft) retainedDraft.current?.scrollIntoView({ block: 'nearest' }); }, [displacedDraft]);
   return <section className="flex h-full min-h-0 min-w-0 flex-col bg-[var(--xx-paper)] text-[var(--xx-ink)]" aria-label="Transcript review">
@@ -179,7 +229,7 @@ export function TranscriptWorkspacePanel({ meeting, review, hasMore, isLoadingMo
           </DropdownMenuContent>
         </DropdownMenu>
       </div>
-      {isDev && <p className="xx-transcript-source-help">{run?.importedFile ? 'This recording was imported as one audio track.' : 'Computer audio appears on the left and microphone audio on the right.'} Speaker numbers are estimates for this meeting.</p>}
+      {isDev && <p className="xx-transcript-source-help">{run?.importedFile ? 'This recording was imported as one audio track.' : 'Them marks computer audio on the left. You marks microphone audio on the right.'} Speaker numbers are estimates.</p>}
       {!!keptCorrections.length && <details className="text-xs leading-6 text-amber-800">
         <summary className="cursor-pointer">{keptCorrections.length} earlier {keptCorrections.length === 1 ? 'correction kept' : 'corrections kept'} for review</summary>
         <p className="mt-2">Recognition changed after these corrections were written. They are kept as reference and have not been applied to the selected transcript.</p>
@@ -198,7 +248,7 @@ export function TranscriptWorkspacePanel({ meeting, review, hasMore, isLoadingMo
         {layers.map(layer => <button type="button" key={layer.meeting_id} aria-current={layer.meeting_id === meeting.id ? 'page' : undefined} className={`shrink-0 rounded-md px-3 py-1.5 text-xs transition-colors ${layer.meeting_id === meeting.id ? 'bg-[var(--xx-canvas)] font-medium text-[var(--xx-accent)]' : 'text-[var(--xx-muted)] hover:bg-[var(--xx-canvas)]'}`} onClick={() => openLayer(layer.meeting_id)}>{layerName(layer)}{['queued', 'not_started'].includes(layer.state) ? ' · pending' : !isTerminalJob(layer.state) ? ' · processing' : layer.state === 'failed' || layer.state === 'stopped' ? ' · needs attention' : ''}</button>)}
       </nav>}
       {isDev && activeRole === 'live-draft' && <p className="text-[11px] leading-4 text-[var(--xx-muted)]">Apex live draft, kept separately from the Trelis final transcript and its corrections.</p>}
-      {run?.languageDetection && <div className="text-xs text-[var(--xx-muted)]"><RecordingLanguageStatus key={run.capture.session_id} run={run} /></div>}
+      {run?.languageDetection && <div className="text-xs text-[var(--xx-muted)]"><RecordingLanguageStatus key={run.capture.session_id} run={run} projectId={review.workspace.project_id} /></div>}
       {waitingForRecordedTranscript && <p role="status" className="px-4 py-2 text-xs text-[var(--xx-muted)]">Transcription starts after you finish recording on this computer.</p>}
       {isDev && activeRole === 'fallback' && <p className="text-[11px] leading-4 text-[var(--xx-muted)]">Apex fallback. This version keeps its own notes and corrections; the Trelis transcript is still available.</p>}
       {isDev && activeRole === 'live-final' && <p className="text-[11px] leading-4 text-[var(--xx-muted)]">Raw recognition and your corrections are saved separately.</p>}
@@ -225,25 +275,37 @@ export function TranscriptWorkspacePanel({ meeting, review, hasMore, isLoadingMo
         const corrected = hasTranscriptCorrection(segment, review.workspace.corrections);
         const track = segment.source_track ?? review.workspace.segment_metadata?.[segment.id]?.source_track;
         const channel = track === 'system' || track === 'microphone' ? track : 'unknown';
-        const sourceLabel = run?.importedFile ? 'Imported recording' : channel === 'system' ? 'Computer audio' : channel === 'microphone' ? 'Microphone' : 'Source unavailable';
+        const sourceLabel = run?.importedFile ? 'Imported recording' : channel === 'system' ? 'Them' : channel === 'microphone' ? 'You' : 'Source unavailable';
         const metadata = review.workspace.segment_metadata?.[segment.id];
         const speakers = review.workspace.speaker_metadata?.segment_assignments?.[segment.id];
+        const speakerNames = review.workspace.speaker_names;
+        const segmentName = segment.speaker_id && speakerNames?.[segment.speaker_id];
+        const candidateNames = speakers?.speaker_candidates.map(id => speakerNames?.[id]).filter(Boolean);
+        const assignedName = segmentName || (channel === 'system' ? candidateNames?.join(', ') : undefined);
         const stale = review.workspace.corrections.some(item => item.segment_id === segment.id && item.original_text !== segment.text);
-        return <article key={segment.id} data-segment-id={segment.id} data-source-channel={channel} aria-label={`${sourceLabel} at ${recordingTime(segment.audio_start_time)}`} className={`xx-transcript-message xx-transcript-message-${channel}${editing?.id === segment.id && editing.text === segment.text ? ' is-editing' : ''} group space-y-2`}>
+        const start = segment.audio_start_time;
+        const end = segment.audio_end_time;
+        const retryEligible = savedRetryReady && channel !== 'unknown'
+          && typeof start === 'number' && Number.isFinite(start) && start >= 0
+          && typeof end === 'number' && Number.isFinite(end) && end > start && end - start <= 30;
+        return <article key={segment.id} data-segment-id={segment.id} data-source-channel={channel} aria-label={`${assignedName || sourceLabel} at ${recordingTime(segment.audio_start_time)}`} className={`xx-transcript-message xx-transcript-message-${channel}${editing?.id === segment.id && editing.text === segment.text ? ' is-editing' : ''} group space-y-2`}>
           <div className="xx-transcript-message-meta flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-[var(--xx-muted)]">
             <button type="button" className="rounded px-1 -ml-1 font-mono text-[var(--xx-accent)] hover:bg-[var(--xx-canvas)] focus-visible:outline focus-visible:outline-2 disabled:opacity-40" disabled={!playablePath || segment.audio_start_time == null} onClick={() => seek(segment.audio_start_time!)} title="Play from this segment boundary">{recordingTime(segment.audio_start_time)}</button>
             {isDev && metadata?.recovery?.method === 'context_window_retry' && segment.audio_end_time != null && <span className="font-mono -ml-1">–{recordingTime(segment.audio_end_time)}</span>}
-            {isDev && <span className="xx-transcript-source-label" title="Recording source; this label does not identify a person.">{sourceLabel}</span>}
-            {segment.speaker_id ? <span>{review.workspace.speaker_names?.[segment.speaker_id] || segment.speaker_id}</span>
-              : channel === 'system' && speakers?.speaker_candidates.length
-                && (!metadata?.call_speakers?.length || speakers.speaker_candidates.some(id => review.workspace.speaker_names?.[id]))
-                ? <span title="Post-call speaker estimate for this audio window">
-                {speakers.speaker_candidates.map(id => review.workspace.speaker_names?.[id] || id).join(', ')}{speakers.has_overlap && ' · overlap'}
-              </span> : channel === 'system' && <WindowSpeakers estimate={metadata?.live_speakers}
-                observed={metadata?.call_speakers} duration={(segment.audio_end_time ?? 0) - (segment.audio_start_time ?? 0)} />}
+            {channel === 'system' ? <WindowSpeakers estimate={metadata?.live_speakers} observed={metadata?.call_speakers}
+              fallbackLabel={sourceLabel} assignedName={assignedName} overlap={speakers?.has_overlap}
+              duration={(segment.audio_end_time ?? 0) - (segment.audio_start_time ?? 0)} />
+              : (assignedName || channel === 'microphone' || isDev) && <span className="xx-transcript-source-label">{assignedName || sourceLabel}</span>}
             {corrected && <span className="text-emerald-700">Corrected</span>}
             {isDev && (!!metadata?.quality_flags?.length || metadata?.recovery?.requires_review) && <span className="text-amber-700">Review suggested</span>}
             <button type="button" aria-label="Edit" title="Edit transcript text" className={`ml-auto inline-flex items-center gap-1 rounded px-2 py-1 text-[var(--xx-accent)] hover:bg-[var(--xx-canvas)] focus-visible:outline focus-visible:outline-2 disabled:opacity-40${isDev ? '' : ' xx-transcript-edit'}`} disabled={!review.loaded || review.saving || editing !== null} onClick={() => { setEditing({ ...segment }); setDraft(text); }}><Pencil size={11} aria-hidden="true" />{isDev && 'Edit'}</button>
+            {retryEligible && <button type="button" title="Retry this part using the saved audio"
+              aria-disabled={retryPending || review.saving || editing !== null}
+              className="rounded px-1.5 py-1 text-[var(--xx-accent)] hover:bg-[var(--xx-canvas)] focus-visible:outline focus-visible:outline-2 aria-disabled:opacity-40"
+              onClick={event => void startSegmentRetry({
+                meetingId: meeting.id, jobId: sourceJobId, segmentId: segment.id, originalText: segment.text, currentText: text,
+                track: channel, start, end, revision: review.workspace.segments_revision, audioUrl: convertFileSrc(playablePath),
+              }, event.currentTarget)}>Fix this part</button>}
           </div>
           {editing?.id === segment.id && editing.text === segment.text ? <div data-separate-save="Apply the correction first, then save your changes." className="space-y-2">
             <textarea dir="auto" aria-label="Correct transcript text" className="w-full min-h-32 border border-[var(--xx-border)] bg-white/50 rounded-xl p-3 text-[15px] leading-7 focus:outline-[var(--xx-accent)]" value={draft} onChange={event => setDraft(event.target.value)} />
@@ -258,6 +320,10 @@ export function TranscriptWorkspacePanel({ meeting, review, hasMore, isLoadingMo
       {isDev && !!omitted.length && <details className="m-4 text-xs text-[var(--xx-muted)]"><summary>{omitted.length} quiet microphone chunks omitted on this page</summary><p>Original recognition retained for inspection; excluded from transcript exports.</p>{omitted.map(segment => <p dir="auto" key={segment.id} className="mt-2 whitespace-pre-wrap">{recordingTime(segment.audio_start_time)} · {segment.text}</p>)}</details>}
       {hasMore && <Button variant="outline" className="w-full" disabled={isLoadingMore} onClick={onLoadMore}>{isLoadingMore ? 'Loading…' : 'Load more transcript'}</Button>}
     </div>
+    {currentRetry && <SegmentRetryDialog retry={currentRetry} canApply={canApplyRetry} stale={retryIsStale}
+      keepOriginal={() => setSegmentRetry(null)} apply={applySegmentRetry}
+      restoreFocus={() => { if (retryTrigger.current?.isConnected) retryTrigger.current.focus(); }}
+      pauseRecording={() => audio.current?.pause()} />}
     {!playback && <footer className="shrink-0 border-t border-[var(--xx-border)] px-4 py-3 space-y-2 bg-[var(--xx-paper)]">
       <div className="flex items-center justify-between gap-3 text-[11px] text-[var(--xx-muted)]"><span className="flex items-center gap-2"><Headphones size={13} aria-hidden="true" /> Recording</span>{isDev && <span className="inline-flex items-center gap-1" title="Times identify audio windows, not individual words. Track labels do not identify people. Original recognition script is preserved."><Info size={12} aria-hidden="true" /> Window timestamps</span>}</div>
       {audioPath ? <audio ref={audio} key={audioPath} controls preload="metadata" src={convertFileSrc(audioPath)} className="w-full h-10" onError={() => setAudioError('The saved audio could not be played. Open its recording folder to inspect it.')} /> : <p className="text-xs text-gray-500">No playable recording is linked to this meeting.</p>}

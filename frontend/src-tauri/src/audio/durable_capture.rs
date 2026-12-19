@@ -16,6 +16,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 
+#[path = "recording_health.rs"]
+pub mod health;
+
 /// Classic PCM WAV and the journal verifier share this enforced session limit.
 /// Capture stops automatically; callers may start a fresh recording afterward.
 pub const MAX_CAPTURE_SECONDS: f64 = 8.0 * 3600.0;
@@ -53,6 +56,7 @@ enum Message {
 
 #[derive(Clone)]
 pub struct CaptureSink {
+    pub(crate) health: Arc<health::CaptureHealth>,
     sender: Arc<Mutex<Option<mpsc::SyncSender<Message>>>>,
     failure: Arc<Mutex<Option<String>>>,
     dropped: Arc<AtomicU64>,
@@ -103,6 +107,7 @@ impl CaptureSink {
     }
 
     pub fn event(&self, event: Value) {
+        self.health.event(&event);
         if let Some(sender) = self.sender.lock().unwrap().as_ref() {
             match sender.try_send(Message::Event(event)) {
                 Ok(()) => {}
@@ -127,6 +132,7 @@ pub struct DurableRecorder {
 
 impl DurableRecorder {
     pub fn start(root: &Path, name: Option<String>, microphone: Option<String>, system: Option<String>) -> Result<Self> {
+        let health = Arc::new(health::CaptureHealth::new(microphone.clone(), system.clone()));
         let session_id = uuid::Uuid::new_v4().to_string();
         let directory = root.join(&session_id);
         fs::create_dir_all(directory.join("tracks/microphone"))?;
@@ -148,11 +154,11 @@ impl DurableRecorder {
         let dropped = Arc::new(AtomicU64::new(0));
         let queued_samples = Arc::new(AtomicUsize::new(0));
         let dropped_events = Arc::new(AtomicU64::new(0));
-        let sink = CaptureSink { sender: Arc::new(Mutex::new(Some(sender))), failure: failure.clone(), dropped: dropped.clone(),
+        let sink = CaptureSink { health: health.clone(), sender: Arc::new(Mutex::new(Some(sender))), failure: failure.clone(), dropped: dropped.clone(),
             queued_samples: queued_samples.clone(), pending_gaps: Arc::new(Mutex::new(BTreeMap::new())), dropped_events: dropped_events.clone() };
         let writer = std::thread::Builder::new().name("durable-source-audio".into()).spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
-                write_loop(directory, journal, receiver, dropped, queued_samples, dropped_events)))
+                write_loop(directory, journal, receiver, dropped, queued_samples, dropped_events, &health)))
                 .map_err(|_| anyhow::anyhow!("Source writer panicked"))
                 .and_then(|result| result);
             if let Err(error) = &result { *failure.lock().unwrap() = Some(format!("Source recording failed: {error:#}")); }
@@ -241,7 +247,7 @@ fn commit(directory: &Path, journal: &mut File, name: &str, track: &mut Track, c
     Ok(())
 }
 
-fn write_loop(directory: PathBuf, mut journal: File, receiver: mpsc::Receiver<Message>, dropped: Arc<AtomicU64>, queued_samples: Arc<AtomicUsize>, dropped_events: Arc<AtomicU64>) -> Result<()> {
+fn write_loop(directory: PathBuf, mut journal: File, receiver: mpsc::Receiver<Message>, dropped: Arc<AtomicU64>, queued_samples: Arc<AtomicUsize>, dropped_events: Arc<AtomicU64>, health: &health::CaptureHealth) -> Result<()> {
     let mut tracks = BTreeMap::<String, Track>::new();
     journal_line(&mut journal, &json!({"kind":"capture_started", "at_seconds":0.0}))?;
     for message in receiver {
@@ -296,6 +302,7 @@ fn write_loop(directory: PathBuf, mut journal: File, receiver: mpsc::Receiver<Me
                         track.limit_marked = true;
                     }
                 }
+                health.observe(&name, start, rate, &samples);
                 track.next += samples.len() as f64 / rate as f64;
                 track.buffer.extend(samples);
                 while track.buffer.len() >= rate as usize { commit(&directory, &mut journal, &name, track, rate as usize)?; }
@@ -456,7 +463,7 @@ mod tests {
         sender.send(Message::Audio { track:"system".into(), rate:16000, start:MAX_CAPTURE_SECONDS - 0.25, samples:vec![0.25;16000], gap:None }).unwrap();
         sender.send(Message::Audio { track:"system".into(), rate:16000, start:MAX_CAPTURE_SECONDS + 1.0, samples:vec![0.25;16000], gap:None }).unwrap();
         drop(sender);
-        write_loop(root.path().into(), journal, receiver, Arc::new(AtomicU64::new(0)), Arc::new(AtomicUsize::new(32000)), Arc::new(AtomicU64::new(0))).unwrap();
+        write_loop(root.path().into(), journal, receiver, Arc::new(AtomicU64::new(0)), Arc::new(AtomicUsize::new(32000)), Arc::new(AtomicU64::new(0)), &health::CaptureHealth::default()).unwrap();
         let rows:Vec<Value> = fs::read_to_string(root.path().join("timeline.jsonl")).unwrap().lines().map(|line|serde_json::from_str(line).unwrap()).collect();
         let chunks:Vec<_> = rows.iter().filter(|row|row["kind"] == "audio_chunk").collect();
         assert_eq!(chunks.len(), 1);
@@ -507,6 +514,7 @@ mod tests {
         recorder.writer.take().unwrap().join().unwrap().unwrap();
         let (sender, receiver) = mpsc::sync_channel(capacity);
         recorder.sink = CaptureSink {
+            health: recorder.sink.health.clone(),
             sender: Arc::new(Mutex::new(Some(sender))),
             failure: Arc::new(Mutex::new(None)), dropped: Arc::new(AtomicU64::new(0)),
             queued_samples: Arc::new(AtomicUsize::new(0)), pending_gaps: Arc::new(Mutex::new(BTreeMap::new())),
@@ -520,7 +528,7 @@ mod tests {
         let journal = File::create(&recorder.info.timeline_path).unwrap();
         let sink = recorder.sink.clone();
         recorder.writer = Some(std::thread::spawn(move || write_loop(directory, journal, receiver,
-            sink.dropped.clone(), sink.queued_samples.clone(), sink.dropped_events.clone())));
+            sink.dropped.clone(), sink.queued_samples.clone(), sink.dropped_events.clone(), &sink.health)));
     }
 
     #[test]

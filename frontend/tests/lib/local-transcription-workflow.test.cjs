@@ -69,6 +69,21 @@ test('imports use the selected language and preserve live defaults through reloa
   }
 });
 
+test('another version of an imported file keeps its source and per-file language', async () => {
+  const f = fixture();
+  const note = await f.workflow.importRecording('call.m4a', 'ta', null);
+  const primary = f.final(second);
+  f.status(primary, { state: 'complete', segments: [segment()] });
+  await f.workflow.tick();
+  const id = await f.workflow.createTranscriptVersion(second.session_dir, note.id, 'ja', 'nemotron-20');
+  const version = f.workflow.state.runs.find(item => item.job?.job_id === id);
+  assert.equal(version.importedFile, true);
+  assert.equal(version.preferences.languageMode, 'ja');
+  assert.equal(primary.preferences.languageMode, 'ta');
+  assert.equal(f.workflow.state.preferences.languageMode, 'hinglish');
+  assert.equal(f.count('import_recording_file'), 1);
+});
+
 test('unavailable models and invalid recordings never start jobs or create workflow entries', async () => {
   const f = fixture();
   await assert.rejects(f.workflow.importRecording('call.mp3', 'kn', null), /Kannada/);
@@ -94,15 +109,17 @@ test('an import waits for an active job and survives a folder disappearing', asy
 function fixture(previous) {
   const calls = [], imports = [], stops = [], jobs = new Map(), speakers = new Map(), meetings = new Map(), bindings = new Map();
   const importFailures = new Set(), startFailures = new Set();
-  let nextJob = 0, stopFailures = 0, startGate, deletionGate, deletionError, profileGate, detection, runtimeTiming='during-recording';
+  let nextJob = 0, stopFailures = 0, startGate, deletionGate, deletionError, profileGate, detection, background = async () => ({ state: 'monitoring' }), preferredTrelisAvailable = true, runtimeTiming='during-recording';
   const dependencies = {
     invoke: async (command, args = {}) => {
       calls.push({ command, args: clone(args) });
       if (command === 'get_local_stt_profiles') {
         if (profileGate) await profileGate;
         return [
-          ...['trelis-5', 'trelis-10', 'trelis-20'].map(id => ({ id, available: true, recommended_timing: runtimeTiming })),
-          { id: 'trelis-auto', available: runtimeTiming === 'during-recording', recommended_timing: runtimeTiming },
+          ...['trelis-5', 'trelis-10', 'trelis-20'].map(id => ({ id, available: true, recommended_timing: runtimeTiming,
+            ...(preferredTrelisAvailable ? {} : { available_language_modes: ['english', 'hindi'] }) })),
+          { id: 'trelis-auto', available: runtimeTiming === 'during-recording', recommended_timing: runtimeTiming,
+            ...(preferredTrelisAvailable ? {} : { available_language_modes: ['english', 'hindi'] }) },
           { id: 'nemotron-20', available: true, recommended_timing: 'during-recording', live_replay_supported: true,
             available_language_modes: ['ar', 'bg', 'cs', 'da', 'de', 'es', 'et', 'fi', 'fr', 'hr', 'hu', 'it', 'ja', 'ko', 'nb', 'nl', 'pl', 'pt', 'ro', 'ru', 'sk', 'sv', 'tr', 'uk', 'vi', 'zh'] },
           { id: 'indicconformer-20', available: true, recommended_timing: 'after-recording', live_replay_supported: false, available_language_modes: ['ta', 'ur'] },
@@ -136,6 +153,8 @@ function fixture(previous) {
         if (!meetings.has(key)) meetings.set(key, `meeting-${meetings.size + 1}`);
         return { meeting_id: meetings.get(key) };
       }
+      if (command === 'configure_background_language_detection') return;
+      if (command === 'get_background_language_detection') return background(args.sessionDir);
       if (command === 'detect_local_recording_language') return detection(args.sessionDir);
       if (command === 'start_local_transcription') {
         if (startFailures.has(args.workflowRole)) throw new Error('synthetic model unavailable');
@@ -212,6 +231,8 @@ function fixture(previous) {
     failDeletion: error => { deletionError = error; },
     gateProfiles: (promise,timing='after-recording') => {profileGate=promise;runtimeTiming=timing;},
     detect: implementation => { detection = implementation; },
+    background: implementation => { background = implementation; },
+    withoutHinglish: () => { preferredTrelisAvailable = false; },
     reload: () => {
       const saved = clone(result.workflow.state);
       for (const run of saved.runs) if (run.job) delete run.job.segments;
@@ -1087,11 +1108,122 @@ const settleDetection = async workflow => {
   await workflow.tick();
 };
 
-test('Auto is opt-in, persists independently of the manual language, and joins duplicate capture events', async () => {
+test('Auto warms the detector and starts Trelis Hinglish before background results arrive', async () => {
   const f = fixture();
   assert.equal(f.workflow.state.preferences.detectLanguage, undefined);
   f.workflow.setPreferences({ detectLanguage: true, languageMode: 'ja', trelisChunkProfile: 'trelis-5' });
   f.reload();
+  let reply;
+  const pending = new Promise(resolve => { reply = resolve; });
+  f.background(() => pending);
+  await Promise.all([f.workflow.captureStarted(capture), f.workflow.captureStarted(capture), f.workflow.tick()]);
+  const run = f.live();
+  assert.equal(run.languageDetection.state, 'background');
+  assert.equal(f.count('get_background_language_detection'), 1);
+  assert.equal(f.count('detect_local_recording_language'), 0);
+  assert.equal(f.count('start_local_transcription'), 1);
+  assert.equal(run.job.profile, 'trelis-auto');
+  assert.equal(run.preferences.languageMode, 'hinglish');
+  assert.equal(run.preferences.trelisChunkProfile, 'trelis-5');
+  assert.equal(f.workflow.state.preferences.languageMode, 'ja');
+  assert.ok(f.calls.some(call => call.command === 'configure_background_language_detection' && call.args.enabled));
+  reply({ state: 'monitoring' });
+  await new Promise(resolve => setImmediate(resolve));
+});
+
+test('Live Auto opts in once, imports same-count revisions and follows the active route on reload', async () => {
+  const f = fixture({ preferences: { detectLanguage: true } });
+  await f.workflow.captureStarted(capture);
+  assert.equal(f.calls.find(c => c.command === 'start_local_transcription').args.liveAuto, true);
+  const id = f.live().job.job_id;
+  const routes = [['es', 'nemotron-20'], ['ta', 'indicconformer-20'], ['hinglish', 'trelis-auto']];
+  for (const [index, [language, profile]] of routes.entries()) {
+    f.status(f.live(), { live_auto: true, live_language: language, live_profile: profile,
+      segments_revision: index + 1, segments: [{ id: id + '-system-0', text: language }] });
+    await f.workflow.tick();
+    assert.equal(f.live().importedRevision, index + 1);
+    assert.equal(f.live().job.live_language, language);
+    assert.equal(f.live().job.live_profile, profile);
+    assert.equal(f.live().job.job_id, id);
+    f.reload();
+    await f.workflow.refreshAfterReload(capture);
+  }
+  assert.equal(f.count('start_local_transcription'), 1);
+  assert.equal(f.count('stop_local_transcription'), 0);
+});
+
+test('manual Hinglish and Spanish never opt into live switching', async () => {
+  for (const languageMode of ['hinglish', 'es']) {
+    const f = fixture({ preferences: { languageMode } });
+    await f.workflow.captureStarted(capture);
+    const start = f.calls.find(c => c.command === 'start_local_transcription');
+    assert.equal(start.args.languageMode, languageMode);
+    assert.equal(start.args.liveAuto, undefined);
+    assert.equal(f.count('get_background_language_detection'), 0);
+  }
+});
+
+test('background suggestions can change without replacing the Hinglish job and settle when the recording ends', async () => {
+  const f = fixture({ preferences: { detectLanguage: true } });
+  let result = { state: 'monitoring' };
+  f.background(async () => result);
+  await f.workflow.captureStarted(capture);
+  await settleDetection(f.workflow);
+  assert.equal(f.live().languageDetection.suggestedLanguage, undefined);
+  const jobId = f.live().job.job_id;
+  result = { state: 'suggested', language: 'ta' };
+  await settleDetection(f.workflow);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.live().languageDetection.suggestedLanguage, 'ta');
+  result = { state: 'monitoring' };
+  await settleDetection(f.workflow);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.live().languageDetection.suggestedLanguage, undefined);
+  result = { state: 'suggested', language: 'gu' };
+  await settleDetection(f.workflow);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.live().languageDetection.suggestedLanguage, undefined, 'an uninstalled language has no alternate action');
+  result = { state: 'stopped', language: 'ta' };
+  await Promise.all([f.workflow.captureStopped(capture), f.workflow.captureStopped(capture)]);
+  await settleDetection(f.workflow);
+  assert.equal(f.stops.length, 1);
+  assert.equal(f.live().languageDetection.finished, true);
+  assert.equal(f.live().languageDetection.suggestedLanguage, 'ta');
+  f.reload();
+  await f.workflow.refreshAfterReload(null);
+  assert.equal(f.count('start_local_transcription'), 1);
+  assert.equal(f.live().job.job_id, jobId);
+  assert.equal(f.live().preferences.languageMode, 'hinglish');
+  const polls = f.count('get_background_language_detection');
+  await f.workflow.tick();
+  assert.equal(f.count('get_background_language_detection'), polls);
+});
+
+test('a saved-language override creates an alternate instead of overwriting the Hinglish transcript', async () => {
+  const f = fixture({ preferences: { detectLanguage: true } });
+  f.background(async () => ({ state: 'stopped', language: 'ta' }));
+  await f.workflow.captureStarted(capture);
+  const primary = f.live();
+  await assert.rejects(f.workflow.createTranscriptVersion(capture.session_dir, primary.meetingId, 'ta', 'indicconformer-20'), /Finish the current/);
+  await f.workflow.captureStopped(capture);
+  f.status(primary, { state: 'complete', segments: [segment()] });
+  await f.workflow.tick();
+  const id = await f.workflow.createTranscriptVersion(capture.session_dir, primary.meetingId, 'ta', 'indicconformer-20', 'project-one');
+  const alternate = f.workflow.state.runs.find(run => run.job?.job_id === id);
+  assert.equal(alternate.primary, false);
+  assert.equal(alternate.preferences.languageMode, 'ta');
+  assert.equal(alternate.transcriptMeetingId, 'meeting-local-' + id);
+  assert.equal(f.bindings.get(primary.meetingId), primary.job.job_id);
+  const start = f.calls.filter(call => call.command === 'start_local_transcription').at(-1).args;
+  assert.equal(start.projectId, 'project-one');
+});
+
+test('Auto with no installed Hinglish model joins duplicate detection calls', async () => {
+  const f = fixture();
+  assert.equal(f.workflow.state.preferences.detectLanguage, undefined);
+  f.workflow.setPreferences({ detectLanguage: true, languageMode: 'ja', trelisChunkProfile: 'trelis-5' });
+  f.reload();
+  f.withoutHinglish();
   assert.equal(f.workflow.state.preferences.detectLanguage, true);
   assert.equal(f.workflow.state.preferences.languageMode, 'ja');
   let resolveDetection;
@@ -1122,6 +1254,7 @@ test('Auto is opt-in, persists independently of the manual language, and joins d
 test('Auto lets Finish save the note before detection resolves and routes Hindi and Indic explicitly', async () => {
   for (const [detected, language, profile] of [['hi', 'hindi', 'trelis-auto'], ['ta', 'ta', 'indicconformer-20']]) {
     const f = fixture({ preferences: { detectLanguage: true } });
+    f.withoutHinglish();
     let resolveDetection;
     const pending = new Promise(resolve => { resolveDetection = resolve; });
     f.detect(() => pending);
@@ -1164,6 +1297,7 @@ test('Auto preserves an unresolved recording for one pinned recovery, without gu
     async () => { throw Error('Detector executable could not run at C:\\private\\runtime'); },
   ]) {
     const f = fixture({ preferences: { detectLanguage: true, languageMode: 'ja' } });
+    f.withoutHinglish();
     f.detect(detection);
     await f.workflow.captureStarted(capture);
     await f.workflow.captureStopped(capture);
@@ -1188,6 +1322,7 @@ test('Auto preserves an unresolved recording for one pinned recovery, without gu
 
 test('Auto reports the detected language when its model is missing and keeps other sessions pinned', async () => {
   const f = fixture({ preferences: { detectLanguage: true } });
+  f.withoutHinglish();
   f.detect(async () => ({ state: 'detected', language: 'bn' }));
   await f.workflow.captureStarted(capture);
   await f.workflow.captureStopped(capture);
@@ -1205,6 +1340,7 @@ test('Auto reports the detected language when its model is missing and keeps oth
 
 test('Auto waits for saved-audio recovery after an interruption and discards the stale detector result', async () => {
   const f = fixture({ preferences: { detectLanguage: true } });
+  f.withoutHinglish();
   let resolveOld;
   const firstDetection = new Promise(resolve => { resolveOld = resolve; });
   f.detect(() => firstDetection);
@@ -1227,6 +1363,7 @@ test('Auto waits for saved-audio recovery after an interruption and discards the
 
 test('native capture recovery is required before Auto can retry detection or start transcription', async () => {
   const f = fixture({ preferences: { detectLanguage: true } });
+  f.withoutHinglish();
   f.detect(async () => ({ state: 'unresolved', reason: 'capture_needs_recovery' }));
   await f.workflow.captureStopped(capture);
   await settleDetection(f.workflow);

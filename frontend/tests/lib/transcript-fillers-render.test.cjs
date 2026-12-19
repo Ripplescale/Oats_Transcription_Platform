@@ -17,6 +17,18 @@ function load(relative, overrides = {}) {
   return context.exports;
 }
 
+test('saved source labels distinguish imported audio and preserve speaker names', () => {
+  const { WindowSpeakers } = load('components/WindowSpeakers.tsx', {
+    '@/lib/transcript-workspace': { recordingTime: String },
+  });
+  const render = props => renderToStaticMarkup(React.createElement(WindowSpeakers, props));
+  assert.match(render({}), />Them</);
+  const fallbackLabel = 'Imported recording';
+  assert.match(render({ fallbackLabel }), />Imported recording</);
+  assert.match(render({ fallbackLabel, assignedName: 'Mira' }), />Mira</);
+  assert.match(render({ duration: 10, observed: [{ app: 'Teams', name: 'Kai', start: 1, end: 9 }] }), />Kai \(Teams\)</);
+});
+
 test('live bubbles render Roman fillers without changing the job or other Hindi', () => {
   const rich = load('lib/rich-notes.ts');
   const workspace = load('lib/transcript-workspace.ts', { './rich-notes': rich });
@@ -48,6 +60,10 @@ test('live bubbles render Roman fillers without changing the job or other Hindi'
     '@/contexts/DisplayModeContext': { useDisplayMode: () => ({ isDev: false }), useDisplayModeScroll: () => ({ current: null }) },
   });
   const html = renderToStaticMarkup(React.createElement(LiveTranscriptPanel));
+  assert.match(html, /aria-label="You at 00:00"/);
+  assert.match(html, /aria-label="Them at 00:00"/);
+  assert.match(html, /class="xx-transcript-source-label">You</);
+  assert.match(html, /class="xx-transcript-source-label">Them</);
   assert.ok(html.includes('umm, uh — हम ठीक हैं।'));
   assert.ok(html.includes('hmm, हाँ जी। अम्मा आएँगी।'));
   assert.ok(!html.includes('अम्म,'));

@@ -55,6 +55,38 @@ async function main() {
     const editor = page.getByRole('textbox', { name: 'Live meeting notes', exact: true });
     await editor.waitFor();
     await page.waitForFunction(() => !!window.qaCleanState().job);
+    const health = page.getByRole('region', { name: 'Recording audio activity', exact: true });
+    const you = health.getByRole('group', { name: 'You', exact: true });
+    const them = health.getByRole('group', { name: 'Them', exact: true });
+    await you.getByText('Quiet', { exact: true }).waitFor();
+    await them.getByText('Waiting for audio', { exact: true }).waitFor();
+    await page.evaluate(() => window.qaCleanSetAudioHealth({
+      microphone: { state: 'active', level: 0.72 }, system: { state: 'quiet', level: 0 },
+    }));
+    await you.getByText('Audio detected', { exact: true }).waitFor();
+    await them.getByText('Quiet', { exact: true }).waitFor();
+    assert.equal(await you.locator('.xx-recording-meter > span').evaluate(node => node.style.width), '72%');
+    await page.evaluate(() => window.qaCleanSetAudioHealth({
+      microphone: { state: 'quiet', level: 0 }, system: { state: 'active', level: 0.48 },
+    }));
+    await them.getByText('Audio detected', { exact: true }).waitFor();
+    await you.getByText('Quiet', { exact: true }).waitFor();
+    await page.evaluate(() => window.qaCleanSetAudioHealth({
+      capture_id: 'earlier-session', microphone: { state: 'active', level: 1 },
+      system: { state: 'active', level: 1 },
+    }));
+    await you.getByText('Waiting for audio', { exact: true }).waitFor();
+    await them.getByText('Waiting for audio', { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Pause recording', exact: true }).click();
+    await you.getByText('Paused', { exact: true }).waitFor();
+    await them.getByText('Paused', { exact: true }).waitFor();
+    await page.evaluate(() => window.qaCleanSetAudioHealth({
+      microphone: { state: 'quiet', level: 0 }, system: { state: 'disconnected', level: 0 },
+    }));
+    await page.getByRole('button', { name: 'Resume recording', exact: true }).click();
+    await you.getByText('Quiet', { exact: true }).waitFor();
+    await them.getByText('Disconnected', { exact: true }).waitFor();
+    report.checks.push('You and Them meters show independent activity, ignore stale capture updates, and follow pause, resume and track disconnect');
     await page.getByRole('textbox', { name: 'Note title', exact: true }).fill('Workshop · fictional demo');
     await page.getByRole('textbox', { name: 'Note title', exact: true }).blur();
     const note = 'Workshop notes\n\nKeep my own notes while the live transcript arrives.';
@@ -70,7 +102,9 @@ async function main() {
       await page.getByRole('group', { name: 'Display mode', exact: true }).getByRole('button', { name: mode, exact: true }).click();
       await page.keyboard.press('Escape');
     };
-    assert.equal(await transcript.locator('.xx-transcript-source-label').count(), 0);
+    await transcript.locator('article[data-segment-id="live-system"]').getByText('Them', { exact: true }).waitFor();
+    await transcript.locator('article[data-segment-id="live-microphone"]').getByText('You', { exact: true }).waitFor();
+    assert.equal(await transcript.locator('article[data-segment-id="live-missing"] .xx-transcript-source-label').count(), 0);
     assert.equal(await transcript.getByText('Review suggested', { exact: true }).count(), 0);
     assert.equal(await transcript.getByText('Processing checks', { exact: true }).count(), 0);
     assert.ok((await transcript.locator('article').first().boundingBox()).width < (await transcript.locator('article').nth(1).boundingBox()).width / 2, 'A short live User bubble follows its text width');
@@ -80,7 +114,7 @@ async function main() {
     assert.equal(await page.evaluate(() => window.qaLiveEditor === document.querySelector('[aria-label="Live meeting notes"]')), true);
     assert.equal(await page.evaluate(() => window.qaCalls.filter(call => /start_.*(recording|transcription)/.test(call.command)).length), startsBeforeMode);
     assert.equal((await page.evaluate(() => window.qaCleanState())).recording, true);
-    await transcript.getByText('Computer audio appears on the left and microphone audio on the right. Speaker numbers are estimates for this meeting.', { exact: true }).waitFor({ state: 'attached' });
+    await transcript.getByText('Them marks computer audio on the left. You marks microphone audio on the right. Speaker numbers are estimates.', { exact: true }).waitFor({ state: 'attached' });
     assert.deepEqual(await transcript.locator('article').evaluateAll(rows => rows.map(row => row.dataset.segmentId)), raw.map(row => row.id));
     assert.deepEqual(await transcript.locator('.xx-transcript-message-text').allTextContents(), raw.map(row => row.text));
     await transcript.locator('article[data-segment-id="live-microphone"]').getByText('00:10', { exact: true }).waitFor({ state: 'attached' });
@@ -269,6 +303,7 @@ async function main() {
     assert.ok(!evidence.copied.includes(originalLoop)); assert.ok(!evidence.copied.includes(correction.text));
     assert.deepEqual(evidence.state.live.corrections, [correction], 'copy keeps the archived correction intact as reference');
     assert.equal(evidence.state.recording, false); assert.equal(evidence.media, 0);
+    assert.equal(await health.isVisible(), false, 'meter leaves with the recording');
     assert.equal(evidence.calls.filter(call => call.command === 'start_local_transcription').length, 1);
     assert.equal(evidence.calls.filter(call => call.command === 'stop_recording').length, 1);
     assert.ok(!evidence.calls.some(call => /open_claude|plugin:dialog|start_speaker/.test(call.command)));

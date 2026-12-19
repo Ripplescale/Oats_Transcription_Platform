@@ -54,7 +54,7 @@ For an older complete installation where both models fail, **[Oats-Repair.exe](h
 
 ## Auto language
 
-Open **Settings ? Recording** and set up **Auto language** to download AmberNet once (about 117 MB). Audio is processed on the PC. Once installed, the detector runs offline during recording. The download uses the pinned [AmberNet ONNX export](https://huggingface.co/surogate/ambernet-langid/tree/3b7b3fbfcc51753745f1d9abd107c9530c391d5b) under the upstream NVIDIA model terms. It uses the first clear speech to select an installed transcription model for the recording.
+Open **Settings > Transcription** and set up **Auto language** to download AmberNet once (about 117 MB). Audio is processed on the PC. Once installed, the detector runs offline during recording. The download uses the pinned [AmberNet ONNX export](https://huggingface.co/surogate/ambernet-langid/tree/3b7b3fbfcc51753745f1d9abd107c9530c391d5b) under the upstream NVIDIA model terms. On supported live setups, Auto starts with Trelis for Hindi, English and Hinglish. If two independent checks agree, Oats can switch to an installed model and correct the affected draft. Short passages and overlapping voices can be difficult to identify. You can pin the language in Settings instead.
 
 You can select any installed language manually. See the [developer setup guide](DEVELOPER_SETUP.md) for installing additional local transcription models. If Auto cannot identify a supported language, open the saved note and pick a language to transcribe the saved audio. Choose **Hinglish** manually for mixed Hindi and English.
 

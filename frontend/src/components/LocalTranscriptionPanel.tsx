@@ -34,7 +34,8 @@ export function LocalTranscriptionPanel({ sessionDir, meetingId, projectId = nul
   const recordingPreferences = (isRecording ? primaryRun?.preferences : undefined) ?? workflow.nextRecordingPreferences();
   const autoSelected = !meetingId && (isRecording && primaryRun ? !!primaryRun.languageDetection : !!preferences.detectLanguage);
   const recordingTiming = recordingPreferences.timing;
-  const selectedLanguage = meetingId ? rerunLanguage ?? (run?.languageDetection || run?.importedFile ? run.preferences.languageMode : preferences.languageMode) : recordingPreferences.languageMode;
+  const suggested = run?.languageDetection?.state === 'background' ? run.languageDetection.suggestedLanguage : undefined;
+  const selectedLanguage = meetingId ? rerunLanguage ?? suggested ?? (run?.languageDetection || run?.importedFile ? run.preferences.languageMode : preferences.languageMode) : recordingPreferences.languageMode;
   const selectedChunk = rerunTrelisProfile ?? trelisProfile(preferences.trelisChunkProfile ?? preferences.profile);
   const selectedProfile = meetingId ? localProfileForLanguage(selectedLanguage, selectedChunk) : recordingPreferences.profile;
   const selectedModel = localModelName(selectedProfile) ?? 'Local model';
@@ -73,9 +74,8 @@ export function LocalTranscriptionPanel({ sessionDir, meetingId, projectId = nul
     if (!sessionDir || !meetingId) return;
     setBusy(true); setError(null);
     try {
-      const result = await invoke<LocalJob>('start_local_transcription', { sessionDir, profile: selectedProfile, languageMode: selectedLanguage, projectId });
-      await workflow.adopt({ ...result, session_dir: sessionDir, profile: selectedProfile, language_mode: selectedLanguage }, meetingId, false);
-      setSelectedJob(result.job_id);
+      const profile = localProfileForLanguage(selectedLanguage, selectedChunk);
+      setSelectedJob(await workflow.createTranscriptVersion(sessionDir, meetingId, selectedLanguage, profile, projectId));
     } catch (reason) { setError(String(reason)); }
     finally { setBusy(false); }
   };
@@ -102,7 +102,7 @@ export function LocalTranscriptionPanel({ sessionDir, meetingId, projectId = nul
     {meetingId && waitingForLanguage ? <p className="text-xs text-[var(--xx-muted)]">{run?.needsRecovery
       ? CAPTURE_RECOVERY_INSTRUCTIONS
       : run?.languageDetection?.state === 'detecting' ? 'Detecting the recording language…' : 'Open Transcript to choose the language for this recording.'}</p> : <>
-    <p className="text-sm leading-6">{meetingId ? profileLabel(selectedProfile) : autoSelected ? 'Automatic language detection' : `${selectedModel} ${recordingTiming === 'after-recording' ? 'after recording' : 'live transcript'}`}</p>
+    <p className="text-sm leading-6">{meetingId ? profileLabel(selectedProfile) : autoSelected ? 'Auto · Hinglish preferred' : `${selectedModel} ${recordingTiming === 'after-recording' ? 'after recording' : 'live transcript'}`}</p>
     <div className="flex flex-wrap gap-3">
       {!autoSelected && isTrelisProfile(selectedProfile) && <label className="min-w-0 flex-[1_1_130px] text-xs text-[var(--xx-muted)] space-y-1.5"><span className="block">Trelis chunk length</span><select aria-label="Trelis chunk length" aria-describedby={meetingId ? 'rerun-chunk-help' : 'recording-chunk-help'} className="w-full rounded-lg border border-[var(--xx-border)] bg-[var(--xx-paper)] p-2 text-sm text-[var(--xx-ink)] focus:outline-[var(--xx-accent)]" disabled={isRecording || busy} value={selectedProfile} onChange={event => update({ profile: event.target.value as TrelisProfileId })}><option value="trelis-5">5 seconds</option><option value="trelis-10">10 seconds (default)</option><option value="trelis-20">20 seconds</option></select></label>}
       <label className="flex-[1_1_100px] text-xs text-[var(--xx-muted)] space-y-1.5">
@@ -128,7 +128,7 @@ export function LocalTranscriptionPanel({ sessionDir, meetingId, projectId = nul
     </div>}
     {!autoSelected && isTrelisProfile(selectedProfile) && <p id={meetingId ? 'rerun-chunk-help' : 'recording-chunk-help'} className="text-xs leading-5 text-[var(--xx-muted)]">Shorter chunks give the model less context and require more processing calls. Repetitive chunks longer than 5 seconds are retried in 5-second windows.</p>}
     {!meetingId && <p className="text-xs leading-5 text-[var(--xx-muted)]">{autoSelected
-      ? 'Oats listens to the first clear speech and picks one language and local model for the recording. Select Hinglish for mixed Hindi and English.'
+      ? 'Auto starts with Hinglish on Trelis. During live transcription, two strong language checks switch the model and update the draft from the first match. Saved edits stay in place.'
       : <>{selectedModel} uses {windows}, plus processing time. {recordingTiming === 'after-recording' ? 'Transcription starts after you finish recording.' : 'After you stop recording, the model finishes the remaining audio.'}</>}</p>}
     {!autoSelected && (profileError || (profiles && !available)) && <div className="text-xs text-amber-800">
       <p>{profileError || (!currentProfile?.available && currentProfile?.reason) || 'Model setup is needed for this language. You can still save the audio.'}</p>

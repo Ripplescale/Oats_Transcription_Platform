@@ -7,6 +7,8 @@ use std::{collections::HashMap, fs, path::{Path, PathBuf}, process::{Command, St
     sync::{Arc, Condvar, Mutex, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
 
 mod decision;
+pub(super) mod background;
+mod observation;
 use decision::{check_result, needs_more_speech, pin, pinned, read_json, unresolved, AudioProgress};
 
 type Outcome = Result<Value, String>;
@@ -21,17 +23,19 @@ struct Detection {
 static ACTIVE: Lazy<Mutex<HashMap<String, Arc<Detection>>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 
 pub(super) fn shutdown() {
+    let _ = background::configure(false);
     if let Ok(active) = ACTIVE.lock() {
         for job in active.values() { job.cancelled.store(true, Ordering::Release); }
     }
 }
 
 pub(super) fn busy() -> bool {
-    ACTIVE.lock().map(|pending| !pending.is_empty()).unwrap_or(true)
+    background::busy() || ACTIVE.lock().map(|pending| !pending.is_empty()).unwrap_or(true)
 }
 
 // The caller holds its session-removal reservation, so no new detector can join.
 pub(super) fn cancel_for_removal(keys: &[String]) -> Result<(), String> {
+    background::cancel_for_removal(keys)?;
     let active = ACTIVE.lock().map_err(|e| e.to_string())?;
     let pending: Vec<_> = keys.iter().filter_map(|key| active.get(key).cloned()).collect();
     drop(active);
@@ -81,6 +85,41 @@ pub(super) fn detect(directory: &str) -> Outcome {
     result
 }
 
+struct DetectorRuntime {
+    directory: tempfile::TempDir,
+    python: PathBuf,
+    entry: PathBuf,
+    config_path: PathBuf,
+    worker_id: Value,
+}
+
+impl DetectorRuntime {
+    fn snapshot(current: &Path, assets: Value) -> Result<Self, String> {
+        let directory = tempfile::Builder::new().prefix("oats-language-").tempdir().map_err(|e| e.to_string())?;
+        let snapshot = crate::bundled_asr_runtime::candidate_config(directory.path(), current)?;
+        let mut config = read(&snapshot)?;
+        config["language_detection"] = assets;
+        let python = PathBuf::from(config["language_detection"]["python_executable"].as_str().ok_or("Missing detector Python")?);
+        let entry = Path::new(config["worker_script"].as_str().ok_or("Missing bundled worker")?)
+            .with_file_name("sttbench").join("recording_language.py");
+        let config_path = directory.path().join("language-runtime.json");
+        fs::write(&config_path, serde_json::to_vec(&config).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        Ok(Self { directory, python, entry, config_path, worker_id: config["worker_source_id"].clone() })
+    }
+
+    fn command(&self) -> Result<Command, String> {
+        let mut command = Command::new(&self.python);
+        command.arg("-B").arg(&self.entry).arg("--config").arg(&self.config_path)
+            .current_dir(self.entry.parent().ok_or("Missing detector directory")?)
+            .env("HF_HUB_OFFLINE", "1").env("TRANSFORMERS_OFFLINE", "1").env("HF_HUB_DISABLE_TELEMETRY", "1");
+        #[cfg(windows)] {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(worker_policy::windows_creation_flags(WorkerKind::Speaker));
+        }
+        Ok(command)
+    }
+}
+
 fn resolve(session: &Path, id: &str, cancelled: &AtomicBool) -> Outcome {
     let root = data_root()?;
     let current = config_path()?;
@@ -100,16 +139,8 @@ fn resolve(session: &Path, id: &str, cancelled: &AtomicBool) -> Outcome {
     if session.join(crate::audio::source_archive::ARCHIVE_NAME).is_file() {
         crate::audio::source_archive::restore(session).map_err(|e| e.to_string())?;
     }
-    let temp = tempfile::Builder::new().prefix("oats-language-").tempdir().map_err(|e| e.to_string())?;
-    let snapshot = crate::bundled_asr_runtime::candidate_config(temp.path(), &current)?;
-    let mut config = read(&snapshot)?;
-    config["language_detection"] = assets;
-    let python = PathBuf::from(config["language_detection"]["python_executable"].as_str().ok_or("Missing detector Python")?);
-    let entry = Path::new(config["worker_script"].as_str().ok_or("Missing bundled worker")?)
-        .with_file_name("sttbench").join("recording_language.py");
-    let config_path = temp.path().join("language-runtime.json");
-    fs::write(&config_path, serde_json::to_vec(&config).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    let output = temp.path().join("result.json");
+    let runtime = DetectorRuntime::snapshot(&current, assets)?;
+    let output = runtime.directory.path().join("result.json");
     let timeline = session.join("timeline.jsonl");
     let mut progress = AudioProgress::default();
     let mut previous: Option<(u64, Value)> = None;
@@ -129,9 +160,9 @@ fn resolve(session: &Path, id: &str, cancelled: &AtomicBool) -> Outcome {
             if let Some((_, response)) = previous { return Ok(response); }
         }
         if finalized || (rows > 0 && new_audio && Instant::now() >= next_probe) {
-            let response = probe(&python, &entry, &config_path, session, &output, cancelled)?;
+            let response = probe(&runtime, session, &output, cancelled)?;
             if cancelled.load(Ordering::Acquire) { return Ok(unresolved("cancelled")); }
-            if response["state"] == "detected" { return pin(session, id, &response, &config["worker_source_id"]); }
+            if response["state"] == "detected" { return pin(session, id, &response, &runtime.worker_id); }
             if finalized || !needs_more_speech(&response) { return Ok(response); }
             previous = Some((rows, response));
             next_probe = Instant::now() + backoff;
@@ -141,16 +172,10 @@ fn resolve(session: &Path, id: &str, cancelled: &AtomicBool) -> Outcome {
     }
 }
 
-fn probe(python: &Path, script: &Path, config: &Path, session: &Path, output: &Path, cancelled: &AtomicBool) -> Outcome {
-    let mut command = Command::new(python);
-    command.arg("-B").arg(script).arg("--config").arg(config).arg("--session").arg(session)
-        .current_dir(script.parent().ok_or("Missing detector directory")?)
-        .env("HF_HUB_OFFLINE","1").env("TRANSFORMERS_OFFLINE","1").env("HF_HUB_DISABLE_TELEMETRY","1")
-        .stdin(Stdio::null()).stdout(fs::File::create(output).map_err(|e| e.to_string())?).stderr(Stdio::null());
-    #[cfg(windows)] {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(worker_policy::windows_creation_flags(WorkerKind::Speaker));
-    }
+fn probe(runtime: &DetectorRuntime, session: &Path, output: &Path, cancelled: &AtomicBool) -> Outcome {
+    let mut command = runtime.command()?;
+    command.arg("--session").arg(session).stdin(Stdio::null())
+        .stdout(fs::File::create(output).map_err(|e| e.to_string())?).stderr(Stdio::null());
     let mut child = WorkerProcess::spawn(&mut command).map_err(|e| format!("Could not start the local language detector: {e}"))?;
     let started = Instant::now();
     loop {

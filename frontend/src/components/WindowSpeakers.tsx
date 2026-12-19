@@ -9,12 +9,14 @@ function turnTime(seconds: number) {
   return recordingTime(Math.floor(tenths / 10)) + '.' + tenths % 10;
 }
 
-export function WindowSpeakers({ estimate, observed, duration }: {
+export function WindowSpeakers({ estimate, observed, duration, assignedName, overlap, fallbackLabel = 'Them' }: {
   estimate?: TranscriptSegmentMetadata['live_speakers'];
   observed?: TranscriptSegmentMetadata['call_speakers'];
   duration?: number;
+  assignedName?: string;
+  overlap?: boolean;
+  fallbackLabel?: string;
 }) {
-  if (!estimate?.slots.length && !observed?.length) return null;
   const durations = new Map<string, number>();
   for (const turn of observed ?? []) {
     const label = turn.name + ' (' + turn.app + ')';
@@ -22,11 +24,10 @@ export function WindowSpeakers({ estimate, observed, duration }: {
   }
   const majority = duration && duration > 0
     ? [...durations].find(([, seconds]) => seconds > duration / 2)?.[0] : undefined;
-  const label = (majority || (estimate?.slots.length ? speakerList(estimate.slots) : 'Call speaker activity'))
-    + (estimate?.overlap ? ' · overlap' : '');
-  if (!estimate?.turns?.length && !observed?.length) return <span title="Estimated computer-audio speakers">{label}</span>;
+  const label = (assignedName || majority || fallbackLabel) + (overlap || estimate?.overlap ? ' · overlap' : '');
+  if (!estimate?.slots.length && !observed?.length) return <span className="xx-transcript-source-label">{label}</span>;
   return <details>
-    <summary className="cursor-pointer" title="Show speaker times">{label}</summary>
+    <summary className="xx-transcript-source-label cursor-pointer" title="Show speaker times">{label}</summary>
     {!!observed?.length && <ul aria-label="Active speakers shown by the call app" className="mt-1 space-y-1">
       {observed.map(turn => <li key={turn.start}>
         {turnTime(turn.start)}–{turnTime(turn.end)} · {turn.name} ({turn.app})
@@ -37,5 +38,6 @@ export function WindowSpeakers({ estimate, observed, duration }: {
         {turnTime(turn.start)}–{turnTime(turn.end)} · {speakerList(turn.slots)}
       </li>)}
     </ul>}
+    {!!estimate?.slots.length && !estimate.turns?.length && <p className="mt-1">Estimated: {speakerList(estimate.slots)}</p>}
   </details>;
 }

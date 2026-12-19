@@ -332,6 +332,20 @@ impl RecordingManager {
         Ok(())
     }
 
+    pub fn audio_health(&self) -> super::durable_capture::health::RecordingAudioHealth {
+        use super::durable_capture::health::RecordingAudioHealth;
+        let Some(recorder) = &self.durable_recorder else { return RecordingAudioHealth::inactive() };
+        if !self.state.is_recording() {
+            return RecordingAudioHealth::inactive();
+        }
+        recorder.sink.health.snapshot(
+            &recorder.info.session_id,
+            self.state.is_paused(),
+            self.state.get_recording_duration().unwrap_or_default(),
+            [self.state.get_microphone_device().is_some(), self.state.get_system_device().is_some()],
+        )
+    }
+
     pub fn capture_info(&self) -> Option<super::durable_capture::CaptureInfo> {
         self.durable_recorder.as_ref().map(|r| r.info.clone())
     }
