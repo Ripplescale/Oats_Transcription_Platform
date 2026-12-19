@@ -6,7 +6,6 @@ wav=$2
 python=$(/usr/bin/plutil -extract python_executable raw -o - "$root/runtime.json")
 "$python" -I -B - "$root/runtime.json" "$wav" <<'PY'
 import json
-import os
 import re
 import resource
 import sys
@@ -20,14 +19,6 @@ from sttbench.runtime import transcribe
 
 disable_network()
 spec, runtime = job_model(config, {"profile": "trelis-20", "language_mode": "english"})
-if os.getenv("OATS_COMPARE_PRECISION"):
-    runtime["dtype"] = os.environ["OATS_COMPARE_PRECISION"]
-    if runtime["dtype"] == "bfloat16":
-        from transformers import AutoModelForSpeechSeq2Seq
-        from functools import partial
-        AutoModelForSpeechSeq2Seq.from_pretrained = partial(
-            AutoModelForSpeechSeq2Seq.from_pretrained, attn_implementation="eager")
-    print("Diagnostic precision", runtime["dtype"], flush=True)
 expected = {"meeting", "monday", "sales", "report", "budget"}
 for iteration in range(2):
     start = time.perf_counter()

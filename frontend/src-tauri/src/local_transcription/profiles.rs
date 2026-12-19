@@ -61,7 +61,8 @@ impl Profile {
         match self.model {
             "nemotron" => true,
             "trelis" if cfg!(target_os = "macos") && model["backend"] == "transformers" =>
-                model["device"] == "mps" && model["dtype"] == "bfloat16" && model["mac_live_ready"] == true,
+                cfg!(target_arch = "aarch64") && model["device"] == "cpu" && model["dtype"] == "float32" &&
+                model["mac_live_ready"] == true,
             "trelis" => model["backend"] == "openvino" && model["device"] == "GPU" &&
                 model["export_path"].as_str().is_some_and(|p| Path::new(p).join("conversion-provenance.json").is_file()),
             _ => false,
@@ -76,11 +77,11 @@ impl Profile {
         let available = !installed.is_empty();
         let live = available && can_preview;
         let reason = if !supported { "Install or update the local STT runtime for this window length".to_owned() }
-            else if automatic && !can_preview { "Automatic live Trelis requires a configured GPU runtime.".to_owned() }
+            else if automatic && !can_preview { "Automatic live Trelis requires a compatible local runtime.".to_owned() }
             else if !available { "Install the local runtime and selected language model".to_owned() }
             else if automatic { "Live Trelis uses two 5-second windows, then 10-second windows.".to_owned() }
             else if live { format!("Buffered previews use {seconds}-second audio windows plus processing time") }
-            else if self.model == "trelis" { "Post-recording transcription is available. Live previews require the local GPU runtime.".to_owned() }
+            else if self.model == "trelis" { "Post-recording transcription is available. Live previews require a compatible local runtime.".to_owned() }
             else { "Transcribes the finalized recording in the selected language".to_owned() };
         json!({"id":id,"model":self.model,"chunk_seconds":seconds,"available":available,
             "reason":reason,"language_modes":self.languages,"available_language_modes":installed,
@@ -96,16 +97,16 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn only_verified_metal_configs_offer_live_trelis() {
+    fn only_verified_native_mac_configs_offer_live_trelis() {
         let profile = profile_for("trelis-20").unwrap();
-        let mut config = json!({"models":{"trelis":{"backend":"transformers","device":"mps","dtype":"bfloat16"}}});
+        let mut config = json!({"models":{"trelis":{"backend":"transformers","device":"cpu","dtype":"float32"}}});
         assert!(!profile.supports_live(&config));
         config["models"]["trelis"]["mac_live_ready"] = true.into();
-        assert!(profile.supports_live(&config));
+        assert_eq!(profile.supports_live(&config), cfg!(target_arch = "aarch64"));
         config["models"]["trelis"]["dtype"] = "float16".into();
         assert!(!profile.supports_live(&config));
         config["models"]["trelis"]["dtype"] = "bfloat16".into();
-        config["models"]["trelis"]["device"] = "cpu".into();
+        config["models"]["trelis"]["device"] = "mps".into();
         assert!(!profile.supports_live(&config));
     }
 

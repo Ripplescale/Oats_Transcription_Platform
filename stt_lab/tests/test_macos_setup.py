@@ -22,17 +22,12 @@ class MacSetupTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
 
-    def test_metal_requires_hardware_and_cpu_is_explicit(self):
-        metal = setup.trelis_config("/tmp/trelis", True)
-        cpu = setup.trelis_config("/tmp/trelis", False)
-        torch = SimpleNamespace(bfloat16="bf16", float32="float", set_num_threads=lambda n: None,
-                                backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: False)))
+    def test_native_cpu_is_selected_even_if_metal_is_available(self):
+        cpu = setup.trelis_config("/tmp/trelis")
+        torch = SimpleNamespace(float32="float", set_num_threads=lambda n: None,
+                                backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: True)))
         self.assertEqual(api._device_dtype(torch, cpu), ("cpu", "float", "float32"))
-        with self.assertRaises(api.RuntimeFailure):
-            api._device_dtype(torch, metal)
-        torch.backends.mps.is_available = lambda: True
-        self.assertEqual(api._device_dtype(torch, metal), ("mps", "bf16", "bfloat16"))
-        self.assertFalse(metal["meeting_direct_openvino"])
+        self.assertFalse(cpu["meeting_direct_openvino"])
 
     def test_setup_smokes_the_real_routes_before_atomic_activation(self):
         model = self.root / "model"
@@ -45,7 +40,8 @@ class MacSetupTests(unittest.TestCase):
             config = read_json(self.root / "runtime.json")
             self.assertTrue(Path(config["worker_script"]).is_file())
             self.assertTrue(Path(config["registry_path"]).is_file())
-            self.assertEqual(config["models"]["trelis"]["device"], "mps")
+            self.assertEqual(config["models"]["trelis"]["device"], "cpu")
+            self.assertTrue(config["models"]["trelis"]["mac_live_ready"])
             self.assertFalse(config["network_inference"])
             spec, _, options = run.call_args.args
             self.assertTrue(spec["decoding"]["mixed_code"])
@@ -60,12 +56,12 @@ class MacSetupTests(unittest.TestCase):
 
             run.return_value = {"status": "ok"}
             setup.provision(self.root, False, False)
-            self.assertEqual(read_json(self.root / "runtime.json")["models"]["trelis"]["device"], "cpu")
+            self.assertFalse(read_json(self.root / "runtime.json")["models"]["trelis"]["mac_live_ready"])
             self.assertEqual(read_json(next((self.root / "runtime").glob("previous-*.json"))), config)
 
     def test_multilingual_smoke_checks_each_installed_family(self):
         config = {"registry_path": str(setup.TOOLS.parent / "models.json"),
-                  "models": {"trelis": setup.trelis_config("trelis", False),
+                  "models": {"trelis": setup.trelis_config("trelis"),
                              "nemotron": {"backend": "sherpa_onnx", "languages": {"ja": {"files": {}}}},
                              "indicconformer": {"backend": "sherpa_onnx", "languages": {"ta": {"files": {}}}}}}
         checked = []

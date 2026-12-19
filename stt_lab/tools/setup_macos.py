@@ -83,13 +83,12 @@ def install_nemotron(assets: Path) -> dict:
     return {lang: entry for lang in multilingual.NEMOTRON_LANGUAGES}
 
 
-def trelis_config(artifact: str, mps: bool) -> dict:
-    # The float16 Metal decoder produced repeated punctuation on spoken audio.
-    # Bfloat16 keeps the same weight size and the wider float32 exponent range.
-    return {"backend": "transformers", "device": "mps" if mps else "cpu",
-            "dtype": "bfloat16" if mps else "float32", "artifact_path": artifact,
-            "threads": min(4, os.cpu_count() or 1), "num_beams": 1,
-            "meeting_direct_openvino": False}
+def trelis_config(artifact: str) -> dict:
+    # Metal produced repeated punctuation on both float16 and bfloat16 in the
+    # packaged speech tests. Use the native CPU implementation on both Macs.
+    return {"backend": "transformers", "device": "cpu", "dtype": "float32",
+            "artifact_path": artifact, "threads": min(4, os.cpu_count() or 1),
+            "num_beams": 1, "meeting_direct_openvino": False}
 
 
 def smoke_test(config: dict, directory: Path) -> None:
@@ -110,7 +109,7 @@ def smoke_test(config: dict, directory: Path) -> None:
                 raise RuntimeError(f"{name} setup check failed: {result.get('error')}")
 
 
-def check_dependencies() -> bool:
+def check_dependencies() -> None:
     import certifi
     import onnxruntime
     import scipy.signal
@@ -119,16 +118,15 @@ def check_dependencies() -> bool:
     from transformers import WhisperForConditionalGeneration, WhisperProcessor
 
     os.environ.setdefault("SSL_CERT_FILE", certifi.where())
-    return platform.machine() == "arm64" and torch.backends.mps.is_available()
 
 
-def provision(root: Path, include_languages: bool, mps: bool) -> None:
+def provision(root: Path, include_languages: bool, apple_silicon: bool) -> None:
     active = root / "runtime.json"
     previous = read_json(active) if active.exists() else {}
     models = dict(previous.get("models", {}))
     print("Preparing English, Hindi and Hinglish", flush=True)
     trelis = model_assets.fetch("trelis", lab_root=root / "lab")
-    models["trelis"] = trelis_config(trelis["artifact_path"], mps)
+    models["trelis"] = trelis_config(trelis["artifact_path"])
     if include_languages:
         print("Preparing Nemotron and IndicConformer", flush=True)
         assets = root / "lab" / "models"
@@ -142,9 +140,8 @@ def provision(root: Path, include_languages: bool, mps: bool) -> None:
               "summaries_enabled": False, "network_inference": False}
     disable_network()
     smoke_test(config, root)
-    # Only opt in after the installed model completed real Metal inference.
-    # The continuous worker already consumes committed windows on both tracks.
-    config["models"]["trelis"]["mac_live_ready"] = mps
+    # Keep the existing Intel CPU timing. Apple silicon can use the live worker.
+    config["models"]["trelis"]["mac_live_ready"] = apple_silicon
     candidate = root / "runtime" / f"candidate-{digest(config)[:16]}.json"
     if not candidate.exists():
         worker._write_new_json(candidate, config)
@@ -158,7 +155,6 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-root", type=Path, default=Path.home() / "Library/Application Support/STTApp")
     parser.add_argument("--multilingual", action="store_true", help="Also install Nemotron and IndicConformer.")
-    parser.add_argument("--cpu", action="store_true", help="Explicitly select CPU, including on Apple Silicon.")
     parser.add_argument("--check-dependencies", action="store_true", help="Check the runtime without downloading models.")
     parser.add_argument("--in-venv", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -170,10 +166,10 @@ def main() -> None:
     if args.in_venv:
         if sys.prefix == sys.base_prefix or Path(sys.prefix).parent != root / "runtime":
             parser.error("Speech setup requires its private Python environment.")
-        mps = check_dependencies() and not args.cpu
-        print(f"Speech libraries ready for {'Apple Metal' if mps else 'CPU'}", flush=True)
+        check_dependencies()
+        print("Speech libraries ready for native CPU", flush=True)
         if not args.check_dependencies:
-            provision(root, args.multilingual, mps)
+            provision(root, args.multilingual, platform.machine() == "arm64")
         return
     with (root / "macos-setup.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
