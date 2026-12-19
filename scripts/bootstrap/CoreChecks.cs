@@ -125,7 +125,25 @@ public static class CoreChecks {
         Reject(()=>PackageCore.ValidateAppInstaller(bundle),"invalid app installer digest");
         Reject(()=>PackageCore.ValidateAppInstaller(new Bundle {app_version="0.8.10"}),"missing current app installer");
     }
+    static void CheckSpeechPath(string path) {
+        byte[] data = Encoding.UTF8.GetBytes("fixture");
+        Payload p = new Payload { schema=1, files=new[] { new PayloadFile { path=path, size=data.Length, sha256=Sha(data) } } };
+        byte[] manifest = Encoding.UTF8.GetBytes(PackageCore.Json.Serialize(p));
+        Bundle b = new Bundle { installed_bytes=data.Length, payload_manifest_sha256=Sha(manifest) };
+        using (MemoryStream bytes = new MemoryStream()) {
+            using (ZipArchive zip = new ZipArchive(bytes, ZipArchiveMode.Create, true)) {
+                using (Stream file = zip.CreateEntry(path).Open()) file.Write(data, 0, data.Length);
+                using (Stream file = zip.CreateEntry("payload-manifest.json").Open()) file.Write(manifest, 0, manifest.Length);
+            }
+            bytes.Position = 0;
+            using (ZipArchive zip = new ZipArchive(bytes, ZipArchiveMode.Read))
+                Check(PackageCore.ReadPayload(zip, b).files.Length == 1, "Sherpa dependency");
+        }
+    }
     static void Archives(string folder) {
+        CheckSpeechPath("sherpa-venv/Lib/site-packages/sherpa_onnx/__init__.py");
+        Reject(()=>CheckSpeechPath("sherpa-venv/Scripts/python.exe"), "copied Sherpa launcher");
+        Reject(()=>CheckSpeechPath("sherpa-venv/Lib/site-packages-other/fake.py"), "unrelated Sherpa directory");
         byte[] data=Encoding.UTF8.GetBytes("verified fixture content");
         Payload payload=new Payload {schema=1, files=new[]{new PayloadFile {path="setup/fixture.txt",size=data.Length,sha256=Sha(data)}}};
         byte[] manifest=Encoding.UTF8.GetBytes(PackageCore.Json.Serialize(payload));

@@ -1,13 +1,19 @@
 # Complete Windows setup (maintainers)
 
-Recipients download **Oats-Setup.exe** from the complete-setup GitHub release.
+Recipients download **[Oats-Setup.exe](https://github.com/Ripplescale/Oats_Transcription_Platform/releases/latest/download/Oats-Setup.exe)** from the latest stable GitHub release.
 They choose **Install oats**, or **Download for another PC**. The latter
 keeps the executable and every numbered part in the chosen folder; copy that
 whole folder to an offline PC and run the same executable there.
 
-This is separate from the small app-only updater. Publish a complete bundle with
-a `setup-<20 hex digits>` tag and `--latest=false`. Never give it a `v...` tag,
-replace `latest.json`, or mark it as the latest app release.
+Each stable Windows release builds the setup and repair tools alongside the
+app-only updater. GitHub Actions checks the signed app, the embedded installer
+and the public speech files pinned by `windows-payload.json`. It signs both
+tools and verifies all uploaded files before making the draft release public.
+Keep the download links pointed at `releases/latest/download/`.
+
+Reuse the pinned files while the speech runtime remains compatible. If the
+language registry changes, the build stops. For a change to the models, Python
+dependencies or runtime layout, build and test a fresh payload as described below.
 
 The small executable also embeds the full verified app-local Microsoft CRT.
 Extract it before probing Python: ONNX Runtime needs msvcp140_1.dll even when
@@ -16,7 +22,7 @@ An immutable multilingual payload matching the exact release language registry a
 the new manifest's `payload_id` pins its original GitHub release and part names.
 This permits a corrected small setup release without reuploading the models.
 
-## Build
+## Build a new speech package
 
 Use Windows x64 with Python 3.12.14 and .NET Framework 4.8. The compiler is the
 Windows Framework64 C# compiler. Maintainers also need Node for the existing
@@ -27,8 +33,7 @@ runtime or installs oats.
 1. Obtain the **current signed app installer**, its matching `latest.json`, and
    the trusted existing oats updater public key. The installer version must
    match package.json, Cargo.toml and tauri.conf.json. Both fresh and reused
-   payload builds refuse to compile without these inputs. The frozen 0.8.8 app
-   in older payloads remains archival content and is never launched by new setup.
+   payload builds refuse to compile without these inputs.
 2. Run `prepare-inputs.ps1 -Output <absolute input directory>` to fetch public
    licenses and redistributables and verify Microsoft signatures.
 3. Run `python -B -m unittest discover -s scripts/bootstrap -p test_bundle.py`.
@@ -45,18 +50,20 @@ runtime or installs oats.
    These are maintainer inputs, never recipient
    instructions. The tool explicitly selects components, not the app data tree.
 5. Run `CoreChecks.exe extract <bundle.json> <disposable root>/packages/<id>`.
-   Run that package's `python/python.exe -I -B setup/configure.py --root
+   Run `CoreChecks.exe embedded <Oats-Setup.exe> <disposable root>/packages/<id>`
+   to extract the embedded CRT. Run that package's `python/python.exe -I -B setup/configure.py --root
    <disposable root> --probe`, then `--prepare --device GPU` or `CPU`. Never run
    `--activate` or the included installers during development validation.
-6. Run `sign-setup.ps1 -BundleDirectory <bundle directory>` with the existing
-   private updater identity. Retain the generated detached signature and
-   publish SHA256SUMS, source commit and bundle.json.
-   The embedded manifest pins every part; it pins an inner manifest that lists
-   every payload file. Independently verify signatures and hashes before publish.
-7. Upload to a draft GitHub release, verify every asset digest/size, then publish
-   with `--latest=false`. Confirm the ordinary app feed still resolves to its
-   existing signed app release. Do not install locally as part of publishing.
-   Do not upload the `.build` directory; it holds a local embedding input.
+6. Run the same command with `--smoke --setup-worker <bundle>/.build/setup-worker.zip`
+   and check the synthetic speech results. Only upload the numbered parts to a
+   draft `setup-<20 hex digits>` release. Verify each size and SHA-256 against
+   the generated manifest. Publish the parts with `--latest=false` so the app
+   updater continues to resolve to the latest signed app.
+7. Commit the verified speech manifest as `scripts/bootstrap/windows-payload.json`.
+   Include the original payload identifier, the parts, installed size, inner
+   manifest hash, registry hash, speech families and Sherpa interpreter path.
+   The stable release workflow embeds the new signed app and CRT on every build.
+   Keep the local `.build` directory and all signing keys out of the repository.
 
 The current installer is verified by `windows-update-feed.cjs` immediately before
 embedding. The bundle binds its authenticated version, SHA256 and byte count;

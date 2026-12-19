@@ -17,12 +17,26 @@ $compiler = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
 if (Test-Path -LiteralPath $OutputRoot) { throw 'Use a new complete setup staging directory.' }
 New-Item -ItemType Directory -Path $OutputRoot | Out-Null
 
-# This exact manifest was authenticated inside the signed 0.8.16 complete
-# setup. It pins the original immutable release and all eight payload parts.
-$payload = Join-Path $OutputRoot 'reused-bundle.json'
-Invoke-WebRequest -Uri 'https://github.com/Ripplescale/Oats_Transcription_Platform/releases/download/setup-78df6e4376ea5af87bd6/bundle.json' -OutFile $payload
-if ((Get-FileHash -LiteralPath $payload -Algorithm SHA256).Hash -ne '7CB1729BC74F3E13D5382AF1DB1E6F183324C32965C20A25601C7C964D490AD5') {
-    throw 'The previously signed setup manifest differs.'
+# Only reuse a committed multilingual payload with a matching public GitHub
+# release. The downloader also verifies the bytes of each part on the PC.
+$payload = Join-Path $bootstrap 'windows-payload.json'
+$manifest = Get-Content -Raw -LiteralPath $payload | ConvertFrom-Json
+$payloadId = if ($manifest.PSObject.Properties['payload_id']) { $manifest.payload_id } else { $manifest.id }
+if ($payloadId -cnotmatch '^[a-f0-9]{20}$' -or $manifest.parts.Count -notin (1..64)) { throw 'Invalid payload identity or part count.' }
+$repo = 'Ripplescale/Oats_Transcription_Platform'
+$tag = "setup-$payloadId"
+$release = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/tags/$tag" -Headers @{ Accept = 'application/vnd.github+json' }
+if ($release.tag_name -cne $tag -or $release.draft -or $release.prerelease) { throw 'The pinned payload must be published.' }
+for ($index = 0; $index -lt $manifest.parts.Count; $index++) {
+    $part = $manifest.parts[$index]
+    $name = "oats-runtime-$payloadId.zip.part{0:D3}" -f ($index + 1)
+    $url = "https://github.com/$repo/releases/download/$tag/$name"
+    $assets = @($release.assets | Where-Object { $_.name -ceq $name })
+    if ($part.name -cne $name -or $part.url -cne $url -or $part.sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+        $part.size -lt 1 -or $part.size -gt 1500MB -or $assets.Count -ne 1 -or $assets[0].state -cne 'uploaded' -or
+        $assets[0].size -ne $part.size -or $assets[0].digest -cne "sha256:$($part.sha256)") {
+        throw "Missing or mismatched GitHub payload part $name."
+    }
 }
 
 $crtBase = Join-Path $BuildToolsPath 'VC/Redist/MSVC'
@@ -47,3 +61,24 @@ $installer = Join-Path $AppReleaseDirectory "oats_${Version}_x64-setup.exe"
 # uses only the pinned manifest and the separately verified current app.
 & $python -B (Join-Path $bootstrap 'build_bundle.py') --runtime $payload --python-base $inputs --inputs $inputs --output $OutputRoot --id $SetupId --reuse-bundle $payload --app-installer $installer --update-feed (Join-Path $AppReleaseDirectory 'latest.json') --public-key $PublicKeyPath --node $node
 if ($LASTEXITCODE -ne 0) { throw 'Complete setup build failed.' }
+
+# Read the actual managed resources without running setup. Check the app
+# against both the verified release file and the embedded manifest.
+$folder = Join-Path $OutputRoot $SetupId
+$bundle = Join-Path $folder 'bundle.json'
+$built = Get-Content -Raw -LiteralPath $bundle | ConvertFrom-Json
+$appHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $installer).Hash.ToLowerInvariant()
+if ($built.id -cne $SetupId -or $built.payload_id -cne $payloadId -or $built.app_version -cne $Version -or
+    $built.app_installer_sha256 -cne $appHash -or $built.app_installer_bytes -ne (Get-Item -LiteralPath $installer).Length) {
+    throw 'The setup manifest does not match the signed app or pinned payload.'
+}
+$assembly = [Reflection.Assembly]::LoadFile((Resolve-Path -LiteralPath (Join-Path $folder 'Oats-Setup.exe')).Path)
+foreach ($entry in @{ 'app-installer.exe' = $installer; 'bundle.json' = $bundle }.GetEnumerator()) {
+    $stream = $assembly.GetManifestResourceStream($entry.Key)
+    if (-not $stream) { throw "Missing embedded $($entry.Key)." }
+    try {
+        if ((Get-FileHash -Algorithm SHA256 -InputStream $stream).Hash -cne (Get-FileHash -Algorithm SHA256 -LiteralPath $entry.Value).Hash) {
+            throw "The embedded $($entry.Key) differs from the verified release."
+        }
+    } finally { $stream.Dispose() }
+}

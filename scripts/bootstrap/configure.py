@@ -61,10 +61,10 @@ def private_environment(bundle):
     return env
 
 
-def isolated(python, arguments, cwd, timeout=600):
+def isolated(python, arguments, cwd, timeout=600, *, stdin=None):
     env = private_environment(cwd)
     completed = subprocess.run([str(python), "-I", "-B", *arguments], cwd=cwd, env=env,
-                               capture_output=True, text=True, timeout=timeout,
+                               capture_output=True, text=True, timeout=timeout, input=stdin,
                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if completed.returncode:
         raise RuntimeError("Packaged Python check failed: " + completed.stderr[-1600:])
@@ -124,11 +124,12 @@ def prepare(bundle, device):
     # Validate the same model manifests, conversion receipts, and gate hashes
     # used during ordinary inference. No model inference or network calls here.
     config_path = bundle / "candidate-runtime.json"
-    encoded = json.dumps(config, ensure_ascii=False)
+    # The language inventory can exceed the Windows command-line limit.
+    encoded = json.dumps(config, ensure_ascii=True)
     code = (
         "import sys,json;sys.path.insert(0," + repr(str(worker)) + ");"
         "from sttbench.runtime.assets import verify_model_assets,verify_openvino_assets;"
-        "c=json.loads(" + repr(encoded) + ");"
+        "c=json.load(sys.stdin);"
         "r=json.load(open(c['registry_path'],encoding='utf-8'));"
         "c['models']={m['id']:{**m,**c['models'][m['id']]} for m in r['models']};"
         "from sttbench.runtime.sherpa import verify_assets;"
@@ -137,7 +138,7 @@ def prepare(bundle, device):
         "e=verify_openvino_assets(c['models']['trelis'],c['models']['trelis']['export_path'],s) if 'export_path' in c['models']['trelis'] else {'ok':True};"
         "assert e['ok'],e;print('verified')"
     )
-    isolated(python, ["-c", code], bundle)
+    isolated(python, ["-c", code], bundle, stdin=encoded)
     gate = Path(config["speech_gate"]["model_path"])
     if hashlib.sha256(gate.read_bytes()).hexdigest() != config["speech_gate"]["model_sha256"]:
         raise ValueError("Speech gate integrity check failed")

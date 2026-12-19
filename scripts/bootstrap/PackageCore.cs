@@ -192,7 +192,10 @@ namespace OatsSetup {
             long total = 0;
             foreach (PayloadFile f in p.files) {
                 Relative(f.path);
-                if (!(f.path.StartsWith("python/") || f.path.StartsWith("env/") || f.path.StartsWith("models/") || f.path.StartsWith("worker/") || f.path.StartsWith("tools/") || f.path.StartsWith("setup/")) || f.size < 0 || !HashPattern.IsMatch(f.sha256 ?? "") || expected.ContainsKey(f.path)) throw new IOException("Unexpected package content.");
+                if (!(f.path.StartsWith("python/") || f.path.StartsWith("env/") ||
+                      f.path.StartsWith("sherpa-venv/Lib/site-packages/", StringComparison.Ordinal) ||
+                      f.path.StartsWith("models/") || f.path.StartsWith("worker/") || f.path.StartsWith("tools/") || f.path.StartsWith("setup/")) ||
+                    f.size < 0 || !HashPattern.IsMatch(f.sha256 ?? "") || expected.ContainsKey(f.path)) throw new IOException("Unexpected package content.");
                 expected.Add(f.path, f); total = checked(total + f.size);
             }
             if (total != b.installed_bytes || zip.Entries.Count != expected.Count + 1) throw new IOException("Package size or file count differs from its manifest.");
