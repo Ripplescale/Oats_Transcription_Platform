@@ -1,0 +1,26 @@
+{
+  "bundle": {
+    "targets": ["app", "dmg"],
+    "macOS": {
+      "minimumSystemVersion": "15.0",
+      "entitlements": "entitlements.plist",
+      "hardenedRuntime": true,
+      "signingIdentity": "-"
+    },
+    "resources": {
+      "templates": "templates",
+      "resources/callhome": "resources/callhome",
+      "binaries/mac-setup": "mac-setup",
+      "scripts/dictation_worker.py": "dictation_worker.py",
+      "scripts/faster_whisper_dictation.py": "faster_whisper_dictation.py"
+    }
+  },
+  "app": {
+    "security": {
+      "assetProtocol": {
+        "enable": true,
+        "scope": ["$APPDATA/**", "$LOCALDATA/STTApp/recordings/**"]
+      }
+    }
+  }
+}

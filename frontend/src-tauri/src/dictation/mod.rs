@@ -17,7 +17,7 @@ use tauri::{Emitter, Manager};
 
 static BUSY: AtomicBool = AtomicBool::new(false);
 static ENGINE: Mutex<Option<engine::Worker>> = Mutex::new(None);
-const MODEL_IDLE_LIMIT: Duration = Duration::from_secs(10 * 60);
+use crate::memory_policy::{self, Mode};
 pub(crate) fn is_busy() -> bool { BUSY.load(Ordering::Acquire) }
 pub(crate) fn try_claim() -> Result<(), String> {
     BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -42,10 +42,13 @@ impl Drop for SessionEngineGuard {
 }
 
 fn expire_idle_model() {
+    let limit = memory_policy::current().idle_limit();
+    #[cfg(windows)]
+    crate::local_transcription::expire_meeting_model_prewarm(limit);
     if is_busy() { return; }
     let Ok(mut slot) = ENGINE.try_lock() else { return; };
     if is_busy() { return; }
-    if slot.as_mut().map(|worker| worker.has_idle_expired(MODEL_IDLE_LIMIT)
+    if slot.as_mut().map(|worker| worker.has_idle_expired(limit)
         || !worker.is_alive().unwrap_or(false)).unwrap_or(false) { slot.take(); }
 }
 
@@ -75,7 +78,7 @@ impl Default for Snapshot {
         Self { phase: "idle".into(), session_id: None, elapsed_seconds: 0.0, level: 0.0,
             text: None, message: None, microphone: None, live_typing: false, inserted_characters: 0,
             delivery_message: None, backend: "trelis".into(), draft_text: None, streaming_message: None,
-            shortcuts: Shortcuts::default(), available: cfg!(windows) }
+            shortcuts: Shortcuts::default(), available: cfg!(any(windows, target_os = "macos")) }
     }
 }
 struct Control { commands: mpsc::Sender<capture::CaptureCommand>, cancelled: Arc<AtomicBool> }
@@ -122,7 +125,7 @@ impl SessionDelivery {
         }
         #[cfg(not(windows))] {
             let _ = (target, popup);
-            ledger.interrupt("Live dictation typing is available on Windows.".into());
+            ledger.interrupt("Copy the finished text and paste it into your app.".into());
             Self { ledger }
         }
     }
@@ -158,7 +161,7 @@ fn prepare_engine(runtime: &Runtime, closing: &AtomicBool) -> Result<(), String>
     let mut slot = ENGINE.lock().map_err(|e| e.to_string())?;
     if closing.load(Ordering::Acquire) { return Err("oats is closing.".into()); }
     let reusable = slot.as_mut().map(|worker| worker.matches(&runtime.config, &runtime.worker)
-        && !worker.has_idle_expired(MODEL_IDLE_LIMIT) && worker.is_alive().unwrap_or(false)).unwrap_or(false);
+        && !worker.has_idle_expired(memory_policy::IDLE_LIMIT) && worker.is_alive().unwrap_or(false)).unwrap_or(false);
     if !reusable {
         slot.take();
         *slot = Some(engine::Worker::spawn(&runtime.config, &runtime.worker)?);
@@ -166,7 +169,7 @@ fn prepare_engine(runtime: &Runtime, closing: &AtomicBool) -> Result<(), String>
     Ok(())
 }
 fn runtime(app: &tauri::AppHandle) -> Result<Runtime, String> {
-    if !cfg!(windows) { return Err("Dictation shortcuts are available on Windows.".into()); }
+    if !cfg!(any(windows, target_os = "macos")) { return Err("Dictation is unavailable on this platform.".into()); }
     let root = crate::local_workspace::data_root()?;
     let path = if let Some(path) = std::env::var_os("OATS_DICTATION_RUNTIME") {
         let path = PathBuf::from(path);
@@ -281,6 +284,13 @@ impl Dictation {
         }
         let window = self.prepare_overlay()?;
         self.position_overlay(&window, &s, target)?;
+        #[cfg(target_os = "macos")]
+        {
+            window.set_size(tauri::LogicalSize::new(placement::WIDTH,
+                if matches!(s.phase.as_str(), "ready" | "error") { placement::EXPANDED_HEIGHT } else { placement::COLLAPSED_HEIGHT }))
+                .map_err(|e| e.to_string())?;
+            window.show().map_err(|e| e.to_string())?;
+        }
         #[cfg(windows)] {
             let hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as usize;
             windows::show_nonactivating(hwnd)?;
@@ -436,7 +446,7 @@ impl Dictation {
         };
         log::info!("Dictation stop-to-text {:.3}s for {:.3}s audio", stopped.elapsed().as_secs_f64(), audio.duration_seconds);
         if cancelled.load(Ordering::Acquire) { return Outcome::Cancelled; }
-        engine_guard.keep = true;
+        engine_guard.keep = memory_policy::current() != Mode::OnDemand;
         let state = delivery.lock().unwrap_or_else(|p| p.into_inner());
         if text.trim().is_empty() && state.ledger.inserted_characters() == 0 {
             return Outcome::Ready(None, "No speech was detected. Try again.".into());
@@ -515,19 +525,22 @@ pub fn start(app: &tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(2)).await;
         if preparation.0.closing.load(Ordering::Acquire) { return; }
-        let overlay = preparation.clone();
-        let _ = preparation.0.app.run_on_main_thread(move || {
-            if let Err(error) = overlay.prepare_overlay() { log::debug!("Dictation indicator preparation: {error}"); }
-        });
-        // A meeting takes priority. Do not queue a warmup behind active work.
-        if let Ok(_capture_gate) = crate::audio::recording_commands::CAPTURE_START_LOCK.try_lock() {
-            if !crate::audio::recording_commands::capture_in_progress() && !preparation.0.closing.load(Ordering::Acquire) {
-                if let Ok(runtime) = runtime(&preparation.0.app) {
-                    let owner = preparation.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let result = crate::local_transcription::prepare_idle_dictation(|| prepare_engine(&runtime, &owner.0.closing));
-                        if let Err(error) = result { log::debug!("Dictation warmup: {error}"); }
-                    }).await;
+        // Defer both the hidden WebView and the model on smaller PCs.
+        if cfg!(windows) && memory_policy::current() == Mode::Preload {
+            let overlay = preparation.clone();
+            let _ = preparation.0.app.run_on_main_thread(move || {
+                if let Err(error) = overlay.prepare_overlay() { log::debug!("Dictation indicator preparation: {error}"); }
+            });
+            // A meeting takes priority. Do not queue a warmup behind active work.
+            if let Ok(_capture_gate) = crate::audio::recording_commands::CAPTURE_START_LOCK.try_lock() {
+                if !crate::audio::recording_commands::capture_in_progress() && !preparation.0.closing.load(Ordering::Acquire) {
+                    if let Ok(runtime) = runtime(&preparation.0.app) {
+                        let owner = preparation.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let result = crate::local_transcription::prepare_idle_dictation(|| prepare_engine(&runtime, &owner.0.closing));
+                            if let Err(error) = result { log::debug!("Dictation warmup: {error}"); }
+                        }).await;
+                    }
                 }
             }
         }
@@ -649,7 +662,18 @@ pub fn dictation_copy(app: tauri::AppHandle, window: tauri::WebviewWindow, sessi
     let (id, text) = { let inner = this.0.inner.lock().map_err(|e| e.to_string())?; same_session(&inner.snapshot, &session_id)?;
         (inner.snapshot.session_id.clone().ok_or("No dictation to copy.")?, inner.snapshot.text.clone().ok_or("No dictation to copy.")?) };
     #[cfg(windows)] windows::copy_text(&text)?;
-    #[cfg(not(windows))] { let _ = text; return Err("Dictation copy is available on Windows.".into()); }
+    #[cfg(target_os = "macos")]
+    {
+        use std::{io::Write, process::{Command, Stdio}};
+        let mut child = Command::new("/usr/bin/pbcopy").env("LANG", "en_US.UTF-8")
+            .stdin(Stdio::piped()).spawn().map_err(|error| error.to_string())?;
+        let written = child.stdin.take().ok_or("Clipboard input was unavailable")?
+            .write_all(text.as_bytes());
+        let status = child.wait().map_err(|error| error.to_string())?;
+        if written.is_err() || !status.success() { return Err("Could not copy the dictation.".into()); }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    { let _ = text; return Err("Dictation copy is unavailable on this platform.".into()); }
     this.update(&id, |s| s.message = Some("Copied. Paste it wherever you need it.".into())); Ok(())
 }
 

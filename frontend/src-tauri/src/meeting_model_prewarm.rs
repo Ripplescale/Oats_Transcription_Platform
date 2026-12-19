@@ -13,6 +13,7 @@ pub(super) struct Startup {
 }
 
 struct PrewarmedWorker {
+    started: std::time::Instant,
     child: WorkerProcess,
     config: Value,
     handoff_path: PathBuf,
@@ -59,7 +60,7 @@ impl Startup {
             .stdout(Stdio::null()).stderr(Stdio::null());
         let mut child = WorkerProcess::spawn(&mut command).map_err(|error| error.to_string())?;
         child.keep_startup_directory(self.directory);
-        *idle = Some(PrewarmedWorker { child, config: self.config, handoff_path });
+        *idle = Some(PrewarmedWorker { child, config: self.config, handoff_path, started: std::time::Instant::now() });
         Ok(())
     }
 }
@@ -70,6 +71,15 @@ pub(super) fn pending() -> bool {
         idle.take();
     }
     idle.is_some()
+}
+
+// The handoff takes this same slot. An adopted meeting can never be evicted.
+pub(super) fn expire(limit: std::time::Duration) {
+    if let Ok(mut idle) = IDLE.lock() {
+        if idle.as_ref().is_some_and(|worker| worker.started.elapsed() >= limit) {
+            idle.take();
+        }
+    }
 }
 
 pub(super) fn release() {
@@ -147,6 +157,7 @@ mod tests {
             let child = WorkerProcess::spawn(&mut command).unwrap();
             let generation = child.generation;
             *IDLE.lock().unwrap() = Some(PrewarmedWorker {
+                started: std::time::Instant::now(),
                 child,
                 config: config.clone(),
                 handoff_path: handoff_path.clone(),

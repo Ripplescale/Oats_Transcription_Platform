@@ -64,15 +64,46 @@ def contained(root: Path, relative: str) -> Path:
     return path
 
 
-def journal_snapshot(session: Path):
-    raw = (session / 'timeline.jsonl').read_bytes()
-    # Ignore a live writer's partial last record; complete malformed records fail.
-    complete = raw[:raw.rfind(b'\n') + 1]
-    rows = [json.loads(line) for line in complete.splitlines() if line.strip()]
-    chunks = {track: [] for track in TRACKS}
-    finalized = False
-    final_time = 0.0
-    for row in rows:
+class _JournalCache:
+    """One job's committed rows. Recheck the prefix before reusing parsed events."""
+
+    def __init__(self):
+        self.rows = []
+        self.chunks = {track: [] for track in TRACKS}
+        self.finalized = False
+        self.final_time = 0.0
+        self.offset = 0
+        self.prefix = hashlib.sha256().digest()
+
+    def read(self, source):
+        verification = hashlib.sha256()
+        remaining = self.offset
+        while remaining:
+            block = source.read(min(remaining, 128 * 1024))
+            if not block:
+                break
+            verification.update(block)
+            remaining -= len(block)
+        if remaining or verification.digest() != self.prefix:
+            raise ValueError('Committed capture journal changed during transcription')
+        for line in source:
+            if not line.endswith(b'\n'):
+                # Leave a live writer's partial record for the next read. Crash
+                # recovery must still verify every byte, including this tail.
+                self.prefix = verification.digest()
+                verification.update(line)
+                return verification.hexdigest()
+            verification.update(line)
+            self.offset += len(line)
+            if line.strip():
+                # JSON decodes the same field names afresh for each line.
+                row = {sys.intern(k): v for k, v in json.loads(line).items()}
+                self.append(row)
+        self.prefix = verification.digest()
+        return verification.hexdigest()
+
+    def append(self, row):
+        chunks = self.chunks
         if row.get('kind') == 'audio_chunk':
             track = row.get('track')
             if track not in chunks:
@@ -85,11 +116,20 @@ def journal_snapshot(session: Path):
             if row['sample_count'] <= 0 or row['sample_rate'] <= 0 or abs((end-start) - row['sample_count']/row['sample_rate']) > .002:
                 raise ValueError('Committed sample count differs from timeline')
             chunks[track].append(row)
-            final_time = max(final_time, end)
+            self.final_time = max(self.final_time, end)
         elif row.get('kind') == 'capture_stopped':
-            final_time = max(final_time, float(row.get('at_seconds', 0)))
+            self.final_time = max(self.final_time, float(row.get('at_seconds', 0)))
         elif row.get('kind') == 'capture_finalized':
-            finalized = True
+            self.finalized = True
+        self.rows.append(row)
+
+
+def journal_snapshot(session: Path, cache=None):
+    if cache is None:
+        cache = _JournalCache()
+    with (session / 'timeline.jsonl').open('rb') as source:
+        journal_sha256 = cache.read(source)
+    finalized, final_time = cache.finalized, cache.final_time
     # Crash recovery keeps the original journal immutable. Only a recovery
     # report bound to those exact bytes may finalize a missing tail marker.
     if not finalized and (session/'metadata.json').is_file():
@@ -97,14 +137,17 @@ def journal_snapshot(session: Path):
         report_path = session/'recovery-verified.json'
         if metadata.get('status') == 'recovered' and report_path.is_file():
             report = read_json(report_path)
-            if report.get('verified') is not True or report.get('source_journal_sha256') != hashlib.sha256(raw).hexdigest():
+            if report.get('verified') is not True or report.get('source_journal_sha256') != journal_sha256:
                 raise ValueError('Recovered recording no longer matches its verified journal')
             duration = report.get('duration_seconds')
             if type(duration) not in (int,float) or not math.isfinite(duration) or duration < final_time:
                 raise ValueError('Invalid recovered duration')
             finalized = True
             final_time = duration
-    return chunks, finalized, final_time, rows
+    # Keep the speaker thread and the current inference pass on their original
+    # lengths while the backlog check reads newer events. Rows are immutable.
+    chunks = {track: rows.copy() for track, rows in cache.chunks.items()}
+    return chunks, finalized, final_time, cache.rows.copy()
 
 
 def window_pcm(session: Path, rows: list[dict], start: float, end: float):
@@ -126,7 +169,9 @@ def window_pcm(session: Path, rows: list[dict], start: float, end: float):
             rate = wav.getframerate()
             if (wav.getnchannels(), wav.getsampwidth(), rate, wav.getnframes()) != (1, 2, row['sample_rate'], row['sample_count']):
                 raise ValueError('Committed WAV metadata differs from journal')
-            audio = np.frombuffer(wav.readframes(wav.getnframes()), dtype='<i2').astype(np.float32) / 32768
+            audio = np.frombuffer(wav.readframes(wav.getnframes()), dtype='<i2')
+            if len(audio) != row['sample_count']:
+                raise ValueError('Committed WAV data is shorter than its frame count')
         # Resample adjacent source chunks together: resetting the filter at every
         # recorder file boundary would add avoidable artifacts each second.
         if spans and rate == spans[-1]['rate'] and abs(row['start_seconds'] - spans[-1]['end']) <= .5/rate:
@@ -137,7 +182,10 @@ def window_pcm(session: Path, rows: list[dict], start: float, end: float):
         bindings.append({'file': row['file'], 'sha256': actual_hash, 'sequence': row['sequence']})
     for span in spans:
         rate = span['rate']
-        audio = np.concatenate(span['parts'])
+        # Keep source chunks as int16 until the continuous filter input is
+        # needed. Release those buffers as each span is converted.
+        audio = np.concatenate(span.pop('parts'), dtype=np.float32)
+        audio /= 32768
         divisor = math.gcd(rate, 16000)
         converted = resample_poly(audio, 16000 // divisor, rate // divisor) if rate != 16000 else audio
         offset = round((span['start'] - start) * 16000)
@@ -148,8 +196,7 @@ def window_pcm(session: Path, rows: list[dict], start: float, end: float):
         occupied = covered[left:right]
         overlaps += int(occupied.sum())
         # Do not double-amplify callback jitter; earliest committed audio wins.
-        view = values[left:right]
-        view[~occupied] = segment[~occupied]
+        np.copyto(values[left:right], segment, where=~occupied)
         covered[left:right] = True
     return values, covered, bindings, overlaps
 
@@ -723,6 +770,7 @@ def run_locked(config_path: Path, request_path: Path):
     speakers = None
     from sttbench.call_names import CallNames
     call_names = CallNames(session)
+    journal = _JournalCache()
     try:
         if model == 'trelis' and config.get('callhome_model') and not stop.exists():
             status.pop('live_speaker_error', None)
@@ -748,7 +796,7 @@ def run_locked(config_path: Path, request_path: Path):
         while True:
             if stop.exists() or not parent_alive():
                 status['state'] = 'stopped'; break
-            rows, finalized, final_time, events = journal_snapshot(session)
+            rows, finalized, final_time, events = journal_snapshot(session, journal)
             progressed = False
             available = {track: (final_time if finalized and rows[track] else max((r['end_seconds'] for r in rows[track]), default=0)) for track in TRACKS}
             if speakers is not None:
@@ -796,7 +844,7 @@ def run_locked(config_path: Path, request_path: Path):
                     speakers.annotate(status)
                 write_json(status_path, status)
                 # Inference can be slower than capture; refresh the backlog clock.
-                fresh_rows, fresh_finalized, fresh_end, _ = journal_snapshot(session)
+                fresh_rows, fresh_finalized, fresh_end, _ = journal_snapshot(session, journal)
                 fresh_available = {t: (fresh_end if fresh_finalized and fresh_rows[t] else max((r['end_seconds'] for r in fresh_rows[t]), default=0)) for t in TRACKS}
                 status['available_audio_seconds'] = max(fresh_available.values())
                 status['processed_audio_seconds'] = min((status['cursors'].get(t,0) for t in TRACKS if fresh_available[t]), default=0)

@@ -301,6 +301,7 @@ fn worker_activity(children: &mut WorkerChildren) -> Result<WorkerActivity, std:
 pub(crate) fn start_meeting_model_prewarm() {
     tauri::async_runtime::spawn_blocking(|| {
         let result = (|| -> Result<(), String> {
+            if crate::memory_policy::current() != crate::memory_policy::Mode::Preload { return Ok(()); }
             let Some(startup) = meeting_model_prewarm::Startup::prepare(&config_path()?)? else { return Ok(()); };
             let _update_start = crate::updates::start_lease()?;
             let Ok(mut children) = CHILDREN.try_lock() else { return Ok(()); };
@@ -314,6 +315,11 @@ pub(crate) fn start_meeting_model_prewarm() {
         })();
         if let Err(error) = result { log::debug!("Meeting model preload: {error}"); }
     });
+}
+
+#[cfg(windows)]
+pub(crate) fn expire_meeting_model_prewarm(limit: std::time::Duration) {
+    meeting_model_prewarm::expire(limit);
 }
 
 #[cfg(windows)]

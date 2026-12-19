@@ -108,6 +108,24 @@ class LocalWorkerTests(unittest.TestCase):
             worker.write_json(checkpoint, {'timing':float('nan')})
         self.assertEqual(checkpoint.read_bytes(), previous)
 
+    def test_checkpoint_streams_long_lists_and_preserves_exact_bytes(self):
+        from io import StringIO
+        from sttbench.manifest import _write_checkpoint
+        class BoundedWriter(StringIO):
+            def write(self, part):
+                if len(part) > 2048:
+                    raise AssertionError('The checkpoint buffered multiple transcript segments')
+                return super().write(part)
+
+        status = {'state': 'running', 'segments': [
+            {'id': index, 'text': 'नाम "quoted"\n' * 50, 'warnings': [], 'timing': {'seconds': 0.2}}
+            for index in range(100)],
+            'superseded_segments': [{'id': 100}, {'id': 101}], 'pending': [], 'error': None}
+        stream = BoundedWriter()
+        _write_checkpoint(stream, status)
+        self.assertEqual(stream.getvalue(), json.dumps(status, ensure_ascii=False, allow_nan=False,
+                                                       separators=(',', ':')) + '\n')
+
     def test_partial_tail_is_ignored_but_missing_chunk_fails(self):
         row = self.chunk(0, np.zeros(16000))
         self.journal([row], b'{"kind":')
@@ -117,6 +135,34 @@ class LocalWorkerTests(unittest.TestCase):
             worker.journal_snapshot(self.session)
         self.journal([row], b'{broken}\n')
         with self.assertRaises(json.JSONDecodeError): worker.journal_snapshot(self.session)
+
+    def test_worker_reuses_committed_rows_and_only_publishes_complete_lines(self):
+        first = self.chunk(0, np.ones(16000))
+        second = self.chunk(1, np.ones(16000))
+        cache = worker._JournalCache()
+        self.journal([first], json.dumps(second).encode()[:20])
+        original = worker.journal_snapshot(self.session, cache)
+        self.journal([first, second, {'kind': 'capture_finalized'}])
+        current = worker.journal_snapshot(self.session, cache)
+        self.assertEqual(current, worker.journal_snapshot(self.session))
+        self.assertIs(original[0]['microphone'][0], current[0]['microphone'][0])
+        self.assertEqual(len(original[0]['microphone']), 1)
+        self.assertEqual(original[3], [first])
+        self.assertFalse(original[1])
+        self.assertTrue(current[1])
+        self.journal([first, second, {'kind': 'capture_finalized'}], b'not JSON\n')
+        with self.assertRaises(json.JSONDecodeError):
+            worker.journal_snapshot(self.session, cache)
+
+    def test_worker_rejects_truncation_or_same_size_rewrite_of_committed_bytes(self):
+        row = self.chunk(0, np.ones(16000))
+        for replacement in ([], [{**row, 'sha256': 'a' * 64}]):
+            cache = worker._JournalCache()
+            self.journal([row])
+            worker.journal_snapshot(self.session, cache)
+            self.journal(replacement)
+            with self.assertRaisesRegex(ValueError, 'journal changed'):
+                worker.journal_snapshot(self.session, cache)
 
     def test_source_hash_and_containment_are_enforced(self):
         row = self.chunk(0, np.zeros(16000))
@@ -147,6 +193,22 @@ class LocalWorkerTests(unittest.TestCase):
         expected = np.clip(np.rint(resample_poly(values.astype(np.float32)/32768,1,3)*32768),-32768,32767).astype('<i2')
         np.testing.assert_array_equal(actual, expected)
         self.assertEqual(report['uncovered_seconds'], 0)
+
+    def test_window_preserves_int16_extremes_and_earliest_audio_in_an_overlap(self):
+        samples = np.array([-32768, -1, 0, 1, 32767], dtype='<i2')
+        rows = [self.chunk(0, samples), self.chunk(1, -samples[1:], start=1/16000)]
+        values, covered, _, overlaps = worker.window_pcm(self.session, rows, 0, 5/16000)
+        np.testing.assert_array_equal(values, samples.astype(np.float32) / 32768)
+        self.assertTrue(covered.all())
+        self.assertEqual(overlaps, 4)
+
+    def test_window_refuses_truncated_wav_even_when_digest_matches(self):
+        row = self.chunk(0, np.ones(16000))
+        path = self.session / row['file']
+        path.write_bytes(path.read_bytes()[:-2])
+        row['sha256'] = file_digest(path)
+        with self.assertRaisesRegex(ValueError, 'shorter than'):
+            worker.window_pcm(self.session, [row], 0, 1)
 
     def test_gap_is_kept_as_silence_and_overlap_is_flagged(self):
         rows = [self.chunk(0,np.ones(16000)*1000,start=1),self.chunk(1,np.ones(16000)*2000,start=1.5)]
@@ -682,14 +744,14 @@ class LocalWorkerTests(unittest.TestCase):
         def infer(*args):
             calls.append(1)
             return {'status':'ok', 'text':self.recovery_text}
-        def journal(session):
+        def journal(session, cache):
             if calls:
                 saved = read_json(request.parent/'status.json')
                 self.assertEqual(saved['segments'][0]['text'], self.recovery_text)
                 self.assertEqual(saved['segments_revision'], 1)
                 self.assertEqual(saved['cursors']['microphone'], 20)
                 checked.append(1)
-            return original_snapshot(session)
+            return original_snapshot(session, cache)
         with patch.object(worker, 'journal_snapshot', side_effect=journal):
             result = self.run_synthetic(config, request, infer)
         self.assertTrue(checked)

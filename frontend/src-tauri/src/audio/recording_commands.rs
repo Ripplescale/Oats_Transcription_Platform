@@ -251,6 +251,11 @@ fn resolve_mic_or_default<R: Runtime>(
 /// devices are Pulse/ALSA monitor *inputs* tagged Output, so output_devices()
 /// would false-negative them. stream.rs still hard-fails on a missing device.
 fn resolve_system_or_default(requested_name: Option<&str>) -> Option<Arc<super::AudioDevice>> {
+    // Core Audio captures a global mix following the current output. Keep
+    // the wake and disconnect monitor on that device even after a route change.
+    #[cfg(target_os = "macos")]
+    let _ = requested_name;
+    #[cfg(not(target_os = "macos"))]
     if let Some(name) = requested_name {
         match parse_audio_device(name) {
             Ok(device) => {
@@ -279,9 +284,11 @@ fn resolve_system_or_default(requested_name: Option<&str>) -> Option<Arc<super::
 /// Wake idle audio hardware before checking microphone callbacks, and finish
 /// validation before creating any recording resources.
 #[cfg(target_os = "macos")]
-async fn prepare_audio_for_recording(
+async fn prepare_audio_for_recording<R: Runtime>(
+    app: &AppHandle<R>,
+    requested_mic: Option<&str>,
     system_device: Option<&super::AudioDevice>,
-) -> Result<(), String> {
+) -> Result<Option<Arc<super::AudioDevice>>, String> {
     use cpal::traits::{DeviceTrait, HostTrait};
 
     let wake_name = system_device
@@ -297,11 +304,20 @@ async fn prepare_audio_for_recording(
         }
     }
 
-    if let Err(e) = super::devices::verify_microphone_access().await {
-        error!("Microphone access verification failed: {}", e);
-        return Err(format!("Microphone access required: {}", e));
+    let mic = resolve_mic_or_default(app, requested_mic);
+    if let Some(input) = &mic {
+        if let Err(e) = super::devices::verify_microphone_access(input.name.clone()).await {
+            if system_device.is_none() {
+                return Err(format!("Microphone unavailable: {e}"));
+            }
+            warn!("Microphone unavailable, trying system audio only: {e}");
+            let _ = app.emit("mic-unavailable", serde_json::json!({
+                "reason":"microphone_access_failed", "system_audio_only":true
+            }));
+            return Ok(None);
+        }
     }
-    Ok(())
+    Ok(mic)
 }
 
 // ============================================================================
@@ -366,10 +382,9 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     let system_device = resolve_system_or_default(preferred_system_name.as_deref());
 
     #[cfg(target_os = "macos")]
-    prepare_audio_for_recording(system_device.as_deref()).await?;
-
-    #[cfg(target_os = "macos")]
-    let microphone_device = resolve_mic_or_default(&app, preferred_mic_name.as_deref());
+    let microphone_device = prepare_audio_for_recording(
+        &app, preferred_mic_name.as_deref(), system_device.as_deref(),
+    ).await?;
 
     // Async-first approach - no more blocking operations!
     info!("🚀 Starting async recording initialization");
@@ -531,10 +546,9 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     let system_device = resolve_system_or_default(system_device_name.as_deref());
 
     #[cfg(target_os = "macos")]
-    prepare_audio_for_recording(system_device.as_deref()).await?;
-
-    #[cfg(target_os = "macos")]
-    let mic_device = resolve_mic_or_default(&app, mic_device_name.as_deref());
+    let mic_device = prepare_audio_for_recording(
+        &app, mic_device_name.as_deref(), system_device.as_deref(),
+    ).await?;
 
     // Async-first approach for custom devices - no more blocking operations!
     info!("🚀 Starting async recording initialization with custom devices");
@@ -772,9 +786,9 @@ async fn finish_recording<R: Runtime>(app: AppHandle<R>, mut manager: RecordingM
 }
 
 fn device_recovery_in_progress() -> bool {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     let system = SYSTEM_SWAP_IN_PROGRESS.load(Ordering::SeqCst);
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let system = false;
     MIC_SWAP_IN_PROGRESS.load(Ordering::SeqCst) || system
 }
@@ -1168,7 +1182,7 @@ fn spawn_device_event_processor<R: Runtime>(
                     // when the active microphone dies, fall back to the
                     // system default input. Triggered after the device
                     // monitor's polling threshold fires.
-                    #[cfg(target_os = "windows")]
+                    #[cfg(any(target_os = "windows", target_os = "macos"))]
                     if matches!(device_type, DeviceMonitorType::SystemAudio) {
                         let app = app.clone(); let session = session.clone(); let name = device_name.clone();
                         tokio::spawn(async move { recover_system_device(app, session, name).await; });
@@ -1428,10 +1442,10 @@ async fn trigger_mic_fallback_to_default<R: Runtime>(
 }
 
 // Loopback recovery mirrors microphone recovery, with a separate bounded guard.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 static SYSTEM_SWAP_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 async fn recover_system_device<R: Runtime>(app: AppHandle<R>, session: Arc<super::RecordingState>, disconnected: String) {
     if SYSTEM_SWAP_IN_PROGRESS.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() { return; }
     struct Guard;
@@ -1457,7 +1471,7 @@ async fn recover_system_device<R: Runtime>(app: AppHandle<R>, session: Arc<super
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 async fn swap_system_to_default(session: &Arc<super::RecordingState>) -> Result<String, String> {
     let old = {
         let mut guard = RECORDING_MANAGER.lock().unwrap();

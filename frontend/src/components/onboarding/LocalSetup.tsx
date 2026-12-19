@@ -5,6 +5,7 @@ import type { LocalProfile } from '@/lib/local-transcription-workflow';
 import { localActiveProfile, localModelName } from '@/lib/local-transcription-languages';
 import { useOnboarding } from '@/contexts/OnboardingContext';
 import { Button } from '@/components/ui/button';
+import { MacSpeechSetup, macBuild } from '@/components/MacSpeechSetup';
 import { Brand } from '@/components/Brand';
 
 export function LocalSetup({ onComplete }: { onComplete: () => void }) {
@@ -27,7 +28,8 @@ export function LocalSetup({ onComplete }: { onComplete: () => void }) {
   return <main className="mx-auto my-10 max-w-xl p-9 space-y-6 xx-paper">
     <Brand tagline />
     <h1 className="xx-heading text-3xl">A home for your conversations.</h1>
-    <p className="text-gray-600 leading-7">Record microphone and system audio. Choose a language before recording or set up Auto in Transcription settings. Live Trelis starts with two 5-second windows, then uses 10-second windows. You can choose a fixed window length for another Trelis version of a saved recording.</p>
+    <p className="text-gray-600 leading-7">Record microphone and system audio. Choose a language before recording or set up Auto in Transcription settings. {!macBuild && 'Live Trelis starts with two 5-second windows, then uses 10-second windows.'} You can choose a fixed window length for another Trelis version of a saved recording.</p>
+    <MacSpeechSetup onReady={() => void check()} />
     <ul className="list-disc pl-5 space-y-3 text-sm text-gray-700"><li>Audio recording works independently of transcription workers.</li><li>Transcripts keep the recognized text in its original script.</li><li>Summary models are not downloaded. You choose when to copy or attach a transcript in Claude.</li></ul>
     <div className="rounded-xl border border-[var(--xx-border)] bg-[var(--xx-canvas)] p-4 space-y-3">
       <h2 className="xx-eyebrow">Models on this device</h2>

@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: oats-mac-${{ github.ref }}
+  group: oats-mac-preview-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -40,7 +40,7 @@ jobs:
           rustup default stable
           npm install --global pnpm@9.15.9 --ignore-scripts --no-audit --no-fund
           pnpm --dir frontend install --frozen-lockfile
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: |
             ~/.cargo/registry
@@ -48,9 +48,18 @@ jobs:
             target/release
           key: mac-${{ matrix.arch }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
           restore-keys: mac-${{ matrix.arch }}-${{ hashFiles('Cargo.lock') }}-
+      - name: Stage private Python and speech installer
+        run: bash scripts/prepare-macos.sh
+      - name: Verify Python and speech dependencies
+        id: speech
+        continue-on-error: true
+        run: bash scripts/prepare-macos.sh --check
       - name: Build native application
         working-directory: frontend
         run: pnpm exec tauri build --bundles app,dmg -- --locked
+      - name: Require working local speech libraries
+        if: steps.speech.outcome != 'success'
+        run: exit 1
       - name: Check application architecture, signature and DMG
         run: |
           app=target/release/bundle/macos/oats.app
@@ -62,7 +71,7 @@ jobs:
           cd preview
           hdiutil verify *.dmg
           shasum -a 256 *.dmg > SHA256SUMS
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: Oats-Mac-${{ matrix.arch }}
           path: preview/

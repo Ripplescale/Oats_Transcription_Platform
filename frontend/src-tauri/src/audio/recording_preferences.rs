@@ -41,25 +41,12 @@ impl Default for RecordingPreferences {
 
 /// Get the default recordings folder based on platform
 pub fn get_default_recordings_folder() -> PathBuf {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
         // Source recordings stay local; existing Music recordings are untouched.
         crate::local_workspace::data_root()
             .expect("A local STTApp data directory is required")
             .join("recordings")
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        // macOS: ~/Movies/meetily-recordings
-        if let Some(movies_dir) = dirs::video_dir() {
-            movies_dir.join("meetily-recordings")
-        } else {
-            // Fallback to Documents if Movies folder is not available
-            dirs::document_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join("meetily-recordings")
-        }
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -353,20 +340,13 @@ pub async fn get_audio_backend_info() -> Result<Vec<BackendInfo>, String> {
     {
         use crate::audio::capture::AudioCaptureBackend;
 
-        let backends = vec![
-            BackendInfo {
-                id: AudioCaptureBackend::ScreenCaptureKit.to_string(),
-                name: AudioCaptureBackend::ScreenCaptureKit.name().to_string(),
-                description: AudioCaptureBackend::ScreenCaptureKit
-                    .description()
-                    .to_string(),
-            },
-            BackendInfo {
-                id: AudioCaptureBackend::CoreAudio.to_string(),
-                name: AudioCaptureBackend::CoreAudio.name().to_string(),
-                description: AudioCaptureBackend::CoreAudio.description().to_string(),
-            },
-        ];
+        let backends = AudioCaptureBackend::available_backends().into_iter()
+            .map(|backend| BackendInfo {
+                id: backend.to_string(),
+                name: backend.name().to_string(),
+                description: backend.description().to_string(),
+            })
+            .collect();
         Ok(backends)
     }
 

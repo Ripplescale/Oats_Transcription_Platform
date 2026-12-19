@@ -247,6 +247,10 @@ impl RecordingState {
         *self.capture_sink.lock().unwrap() = Some(sink);
     }
 
+    pub fn has_capture_sink(&self) -> bool {
+        self.capture_sink.lock().unwrap().is_some()
+    }
+
     pub fn capture_source(&self, track: &str, rate: u32, timestamp: f64, samples: &[f32]) -> bool {
         let reached_limit = rate > 0 && timestamp + samples.len() as f64 / rate as f64 >= super::durable_capture::MAX_CAPTURE_SECONDS;
         let captured = if let Some(sink) = self.capture_sink.lock().unwrap().as_ref() {
@@ -478,7 +482,9 @@ mod limit_tests {
         let root = tempfile::tempdir().unwrap();
         let mut recorder = super::super::durable_capture::DurableRecorder::start(root.path(), None, None, None).unwrap();
         let state = RecordingState::new();
+        assert!(!state.has_capture_sink());
         state.set_capture_sink(recorder.sink.clone());
+        assert!(state.has_capture_sink());
         state.start_recording().unwrap();
         for _ in 0..20 { state.report_error(AudioError::DeviceDisconnected); }
         assert!(state.is_recording());

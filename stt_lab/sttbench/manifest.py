@@ -38,11 +38,38 @@ def read_json(path: Path) -> Any:
                       parse_constant=lambda value: (_ for _ in ()).throw(ValueError(f"Invalid number: {value}")))
 
 
+def _write_checkpoint(stream, document: dict) -> None:
+    """Emit one segment at a time with the same compact UTF-8 representation."""
+    # Keep the fast JSON encoder for each nested record. Encoding the full
+    # checkpoint at once temporarily duplicates the entire meeting's history.
+    encode = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode
+    stream.write('{')
+    for index, (key, value) in enumerate(document.items()):
+        if index:
+            stream.write(',')
+        stream.write(encode(key))
+        stream.write(':')
+        if isinstance(value, list):
+            stream.write('[')
+            for position, record in enumerate(value):
+                if position:
+                    stream.write(',')
+                stream.write(encode(record))
+            stream.write(']')
+        else:
+            stream.write(encode(value))
+    stream.write('}\n')
+
+
 def write_json(path: Path, value: Any, *, compact: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".tmp")
-    formatting = {'indent': None, 'separators': (',', ':')} if compact else {'indent': 2}
-    temporary.write_text(json.dumps(value, ensure_ascii=False, allow_nan=False, **formatting) + "\n", encoding="utf-8")
+    if compact and isinstance(value, dict) and all(isinstance(key, str) for key in value):
+        with temporary.open('w', encoding='utf-8') as stream:
+            _write_checkpoint(stream, value)
+    else:
+        formatting = {'indent': None, 'separators': (',', ':')} if compact else {'indent': 2}
+        temporary.write_text(json.dumps(value, ensure_ascii=False, allow_nan=False, **formatting) + "\n", encoding="utf-8")
     # Windows readers and antivirus may briefly deny replacement even after
     # the writer has closed its file. Keep the old complete JSON until replace
     # succeeds; never fall back to truncating it in place.

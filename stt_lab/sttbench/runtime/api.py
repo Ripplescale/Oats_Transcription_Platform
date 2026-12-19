@@ -158,8 +158,10 @@ def _decoding(spec: dict) -> dict:
 
 def _device_dtype(torch, config):
     device = config.get("device", "cpu")
-    if device not in ("cpu", "cuda", "cuda:0", "xpu", "xpu:0"):
-        raise RuntimeFailure("device_unsupported", "Python adapters support explicit cpu, cuda[:0], or xpu[:0] devices.", "unavailable")
+    if device not in ("cpu", "cuda", "cuda:0", "xpu", "xpu:0", "mps"):
+        raise RuntimeFailure("device_unsupported", "Python adapters support explicit cpu, cuda[:0], xpu[:0], or mps devices.", "unavailable")
+    if device == "mps" and not (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()):
+        raise RuntimeFailure("device_unavailable", "Apple Metal was requested but is unavailable. Run speech setup again.", "unavailable")
     if device.startswith("cuda") and not torch.cuda.is_available():
         raise RuntimeFailure("device_unavailable", "CUDA was requested but is unavailable.", "unavailable")
     if device.startswith("xpu") and not (hasattr(torch, "xpu") and torch.xpu.is_available()):

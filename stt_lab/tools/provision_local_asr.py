@@ -38,7 +38,8 @@ def sha256(path):
 
 def curl(*args):
     return subprocess.run(
-        ["curl.exe", "--fail", "--silent", "--show-error", "--location",
+        ["curl.exe" if os.name == "nt" else "/usr/bin/curl", "--disable",
+         "--proto", "=https", "--proto-redir", "=https", "--fail", "--silent", "--show-error", "--location",
          "--connect-timeout", "20", "--max-time", "900", "--retry", "2", *args],
         check=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
@@ -129,14 +130,14 @@ def stage_indic(benchmark, assets):
     if missing := needed.difference(tree):
         raise ValueError(f"Pinned IndicConformer export is missing {sorted(missing)}")
     target = assets / "indicconformer"
-    seed = benchmark / "assets/models/indicconformer"
+    seed = benchmark / "assets/models/indicconformer" if benchmark is not None else None
     base = f"{INDIC_BASE}/resolve/{INDIC_REVISION}"
     tokens = stage_file(target / "tokens.txt", lambda path: hf_file_matches(path, tree["tokens.txt"]),
                         seed=seed / "tokens.txt", url=f"{base}/tokens.txt")
     languages = {}
     for language, name in model_names.items():
         digest = stage_file(target / name, lambda path: hf_file_matches(path, tree[name]),
-                            seed=seed / "model.int8.onnx" if language == "ta" else None,
+                            seed=seed / "model.int8.onnx" if seed and language == "ta" else None,
                             url=f"{base}/{name}")
         languages[language] = {
             "artifact_path": str(target), "files": {"model": name, "tokens": "tokens.txt"},

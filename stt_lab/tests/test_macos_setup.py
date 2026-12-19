@@ -1,0 +1,117 @@
+"""Offline installation checks using synthetic package bytes and no audio devices."""
+import hashlib
+import io
+from pathlib import Path
+import sys
+import tarfile
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+import wave
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import setup_macos as setup
+from sttbench.manifest import read_json
+from sttbench.runtime import api
+
+
+class MacSetupTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="Oats setup test ")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+
+    def test_metal_requires_hardware_and_cpu_is_explicit(self):
+        metal = setup.trelis_config("/tmp/trelis", True)
+        cpu = setup.trelis_config("/tmp/trelis", False)
+        torch = SimpleNamespace(float16="half", float32="float", set_num_threads=lambda n: None,
+                                backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: False)))
+        self.assertEqual(api._device_dtype(torch, cpu), ("cpu", "float", "float32"))
+        with self.assertRaises(api.RuntimeFailure):
+            api._device_dtype(torch, metal)
+        torch.backends.mps.is_available = lambda: True
+        self.assertEqual(api._device_dtype(torch, metal), ("mps", "half", "float16"))
+        self.assertFalse(metal["meeting_direct_openvino"])
+
+    def test_setup_smokes_the_real_routes_before_atomic_activation(self):
+        model = self.root / "model"
+        model.mkdir()
+        with patch.object(setup.model_assets, "fetch", return_value={"artifact_path": str(model)}), \
+             patch.object(setup.worker, "install_speech_gate", return_value={}), \
+             patch.object(setup, "disable_network"), \
+             patch.object(setup, "transcribe", return_value={"status": "ok"}) as run:
+            setup.provision(self.root, False, True)
+            config = read_json(self.root / "runtime.json")
+            self.assertTrue(Path(config["worker_script"]).is_file())
+            self.assertTrue(Path(config["registry_path"]).is_file())
+            self.assertEqual(config["models"]["trelis"]["device"], "mps")
+            self.assertFalse(config["network_inference"])
+            spec, _, options = run.call_args.args
+            self.assertTrue(spec["decoding"]["mixed_code"])
+            self.assertEqual(options["max_new_tokens"], 2)
+            self.assertNotIn("max_new_tokens", config["models"]["trelis"])
+            self.assertFalse(options["reuse_model"])
+
+            run.return_value = {"status": "failed", "error": "synthetic model failure"}
+            with self.assertRaisesRegex(RuntimeError, "synthetic model failure"):
+                setup.provision(self.root, False, False)
+            self.assertEqual(config, read_json(self.root / "runtime.json"))
+
+            run.return_value = {"status": "ok"}
+            setup.provision(self.root, False, False)
+            self.assertEqual(read_json(self.root / "runtime.json")["models"]["trelis"]["device"], "cpu")
+            self.assertEqual(read_json(next((self.root / "runtime").glob("previous-*.json"))), config)
+
+    def test_multilingual_smoke_checks_each_installed_family(self):
+        config = {"registry_path": str(setup.TOOLS.parent / "models.json"),
+                  "models": {"trelis": setup.trelis_config("trelis", False),
+                             "nemotron": {"backend": "sherpa_onnx", "languages": {"ja": {"files": {}}}},
+                             "indicconformer": {"backend": "sherpa_onnx", "languages": {"ta": {"files": {}}}}}}
+        checked = []
+
+        def transcribe(spec, wav, runtime):
+            with wave.open(str(wav), "rb") as audio:
+                self.assertEqual((audio.getframerate(), audio.getnframes()), (16000, 16000))
+            checked.append((spec["id"], spec["decoding"]["language"]))
+            return {"status": "ok"}
+
+        with patch.object(setup, "transcribe", side_effect=transcribe):
+            setup.smoke_test(config, self.root)
+        self.assertEqual(checked, [("trelis", "hi"), ("nemotron", "ja"), ("indicconformer", "ta")])
+
+    def test_nemotron_uses_only_verified_regular_files_and_reuses_assets(self):
+        files = setup.multilingual.NEMOTRON_FILES
+        hashes = {key: hashlib.sha256(key.encode()).hexdigest() for key in files}
+
+        def download(opener, url, path, entry):
+            self.assertEqual(entry, setup.NEMOTRON_ARCHIVE)
+            with tarfile.open(path, "w:bz2") as archive:
+                for key, name in [*files.items(), ("noise", "../../extra")]:
+                    item = tarfile.TarInfo(f"{setup.NEMOTRON}/{name}")
+                    item.size = len(key)
+                    archive.addfile(item, io.BytesIO(key.encode()))
+
+        with patch.object(setup.model_assets, "download_file", side_effect=download) as get, \
+             patch.object(setup, "NEMOTRON_SHA256", hashes):
+            assets = self.root / "assets"
+            receipts = setup.install_nemotron(assets)
+            self.assertEqual(len(receipts), 26)
+            self.assertEqual(receipts, setup.install_nemotron(assets))
+            self.assertFalse((self.root / "extra").exists())
+            get.assert_called_once()
+            (assets / setup.NEMOTRON / files["tokens"]).write_bytes(b"corrupt")
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                setup.install_nemotron(assets)
+
+    def test_dependencies_are_hash_pinned_for_each_native_architecture(self):
+        pins = [line for line in setup.LOCK.read_text().splitlines() if line and not line.startswith("#")]
+        for line in pins:
+            self.assertRegex(line, r"^[\w.-]+==[\d.]+.* --hash=sha256:[0-9a-f]{64}$")
+        self.assertEqual(sum(line.startswith("torch==") for line in pins), 2)
+        for arch in ("arm64", "x86_64"):
+            self.assertTrue(any(line.startswith("torch==") and arch in line for line in pins))
+
+
+if __name__ == "__main__":
+    unittest.main()

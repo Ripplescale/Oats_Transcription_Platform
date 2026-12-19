@@ -58,6 +58,8 @@ pub mod state;
 pub mod summary;
 pub mod tray;
 mod meeting_detection;
+mod memory_policy;
+mod mac_setup;
 mod dictation;
 mod updates;
 mod runtime_workdirs;
@@ -603,6 +605,8 @@ pub fn run() {
             updates::updates_check,
             updates::updates_download,
             updates::updates_install,
+            mac_setup::mac_setup_status,
+            mac_setup::install_mac_speech,
             dictation::dictation_status,
             dictation::dictation_toggle,
             dictation::dictation_cancel,

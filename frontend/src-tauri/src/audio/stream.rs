@@ -15,13 +15,23 @@ use super::capture::CoreAudioCapture;
 
 /// Stream backend implementation
 pub enum StreamBackend {
-    /// CPAL-based stream (ScreenCaptureKit or default)
+    /// CPAL microphone or platform loopback
     Cpal(Stream),
     /// Core Audio direct implementation (macOS only)
     #[cfg(target_os = "macos")]
-    CoreAudio {
-        task: Option<tokio::task::JoinHandle<()>>,
-    },
+    CoreAudio(CoreAudioTask),
+}
+
+// Dropping a JoinHandle detaches its task. A stream discarded during a stop
+// or device swap must also release its tap, even when no samples arrive.
+#[cfg(target_os = "macos")]
+pub struct CoreAudioTask(tokio::task::JoinHandle<()>);
+
+#[cfg(target_os = "macos")]
+impl Drop for CoreAudioTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 // SAFETY: While Stream doesn't implement Send, we ensure it's only accessed
@@ -61,48 +71,16 @@ impl AudioStream {
         info!("🎵 Stream: Creating audio stream for device: {} with backend: {:?}, device_type: {:?}",
               device.name, backend_type, device_type);
 
-        // For system audio devices, use the selected backend
-        // For microphone devices, always use CPAL
+        // CPAL cannot open an ordinary Mac speaker as a loopback input.
         #[cfg(target_os = "macos")]
-        let use_core_audio = device_type == DeviceType::System
-            && backend_type == AudioCaptureBackend::CoreAudio;
-
-        #[cfg(not(target_os = "macos"))]
-        let use_core_audio = false;
-
-        #[cfg(target_os = "macos")]
-        info!("🎵 Stream: use_core_audio = {}, device_type == System: {}, backend == CoreAudio: {}",
-              use_core_audio,
-              device_type == DeviceType::System,
-              backend_type == AudioCaptureBackend::CoreAudio);
-
-        #[cfg(not(target_os = "macos"))]
-        info!("🎵 Stream: use_core_audio = {}, device_type == System: {}",
-              use_core_audio,
-              device_type == DeviceType::System);
-
-        #[cfg(target_os = "macos")]
-        if use_core_audio {
-            info!("🎵 Stream: Using Core Audio backend (cidre) for system audio");
+        if device_type == DeviceType::System {
             return Self::create_core_audio_stream(device, state, device_type, recording_sender).await;
         }
 
-        // Default path: use CPAL
-        #[cfg(target_os = "macos")]
-        let backend_name = if backend_type == AudioCaptureBackend::ScreenCaptureKit {
-            "ScreenCaptureKit"
-        } else {
-            "CPAL (default)"
-        };
-
-        #[cfg(not(target_os = "macos"))]
-        let backend_name = "CPAL";
-
-        info!("🎵 Stream: Using CPAL backend ({}) for device: {}", backend_name, device.name);
         Self::create_cpal_stream(device, state, device_type, recording_sender).await
     }
 
-    /// Create a CPAL-based stream (ScreenCaptureKit on macOS)
+    /// Create a CPAL-based stream.
     async fn create_cpal_stream(
         device: Arc<AudioDevice>,
         state: Arc<RecordingState>,
@@ -148,89 +126,41 @@ impl AudioStream {
         device_type: DeviceType,
         recording_sender: Option<mpsc::UnboundedSender<super::recording_state::AudioChunk>>,
     ) -> Result<Self> {
-        info!("🔊 Stream: Creating Core Audio stream for device: {}", device.name);
-
-        // Create Core Audio capture
-        info!("🔊 Stream: Calling CoreAudioCapture::new()...");
-        let capture_impl = CoreAudioCapture::new()
-            .map_err(|e| {
-                error!("❌ Stream: CoreAudioCapture::new() failed: {}", e);
-                anyhow::anyhow!("Failed to create Core Audio capture: {}", e)
-            })?;
-
-        info!("✅ Stream: CoreAudioCapture created, calling stream()...");
-        let core_stream = capture_impl.stream()
-            .map_err(|e| {
-                error!("❌ Stream: capture_impl.stream() failed: {}", e);
-                anyhow::anyhow!("Failed to create Core Audio stream: {}", e)
-            })?;
-
-        let sample_rate = core_stream.sample_rate();
-        info!("✅ Stream: Core Audio stream created with sample rate: {} Hz", sample_rate);
-
-        // Create audio capture processor for pipeline integration
-        // CRITICAL: Core Audio tap is MONO (with_mono_global_tap_excluding_processes)
-        let capture = AudioCapture::new(
-            device.clone(),
-            state.clone(),
-            sample_rate,
-            1, // Core Audio tap is MONO (not stereo!)
-            device_type,
-            recording_sender,
-        );
-
-        // Spawn task to process Core Audio stream samples
-        // The stream needs to be polled continuously to produce samples
-        let device_name = device.name.clone();
-        info!("🔊 Stream: Spawning tokio task to poll Core Audio stream...");
-        let task = tokio::spawn({
-            let capture = capture.clone();
-            let mut stream = core_stream;
-
-            async move {
-                use futures_util::StreamExt;
-
-                let mut buffer = Vec::new();
-                let mut frame_count = 0;
-                let frames_per_chunk = 1024; // Process in chunks of 1024 samples
-
-                info!("✅ Stream: Core Audio processing task started for {}", device_name);
-
-                let mut _sample_count = 0u64;
-                while let Some(sample) = stream.next().await {
-                    _sample_count += 1;
-                    // if _sample_count % 48000 == 0 {
-                    //     info!("📊 Stream: Received {} samples from Core Audio stream", _sample_count);
-                    // }
-
-                    buffer.push(sample);
-                    frame_count += 1;
-
-                    // Process when we have enough samples
-                    if frame_count >= frames_per_chunk {
-                        capture.process_audio_data(&buffer);
-                        buffer.clear();
-                        frame_count = 0;
+        // Device startup can block on the first macOS permission prompt.
+        let mut stream = tokio::task::spawn_blocking(|| CoreAudioCapture::new()?.stream()).await??;
+        let source = device.clone();
+        let task = tokio::spawn(async move {
+            let make_capture = |rate| AudioCapture::new(
+                source.clone(), state.clone(), rate, 1, device_type.clone(), recording_sender.clone(),
+            );
+            let mut rate = stream.sample_rate();
+            let mut capture = make_capture(rate);
+            let mut buffer = [0.0; 1024];
+            let mut warned_about_loss = false;
+            while state.is_recording() {
+                let count = stream.read_samples(&mut buffer).await;
+                let current = stream.sample_rate();
+                if current != rate {
+                    state.capture_event("sample_rate_changed", serde_json::json!({
+                        "track":"system", "from":rate, "to":current
+                    }));
+                    rate = current;
+                    capture = make_capture(rate);
+                }
+                let dropped = stream.take_dropped_samples();
+                if dropped > 0 && state.is_active() {
+                    state.capture_event("tap_overflow", serde_json::json!({
+                        "track":"system", "dropped_samples":dropped, "sample_rate":rate
+                    }));
+                    if !warned_about_loss {
+                        state.report_error(super::recording_state::AudioError::BufferOverflow);
+                        warned_about_loss = true;
                     }
                 }
-
-                // Process any remaining samples
-                if !buffer.is_empty() {
-                    capture.process_audio_data(&buffer);
-                }
-
-                info!("⚠️ Stream: Core Audio processing task ended for {}", device_name);
+                capture.process_audio_data(&buffer[..count]);
             }
         });
-
-        info!("✅ Stream: Core Audio stream fully initialized for device: {}", device.name);
-
-        Ok(Self {
-            device: device.clone(),
-            backend: StreamBackend::CoreAudio {
-                task: Some(task),
-            },
-        })
+        Ok(Self { device, backend: StreamBackend::CoreAudio(CoreAudioTask(task)) })
     }
 
     /// Build stream based on sample format
@@ -340,17 +270,7 @@ impl AudioStream {
                 drop(stream);
             }
             #[cfg(target_os = "macos")]
-            StreamBackend::CoreAudio { task } => {
-                // Abort the processing task and wait briefly for cleanup
-                if let Some(task_handle) = task {
-                    info!("Aborting Core Audio task...");
-                    task_handle.abort();
-                    // Give the runtime a moment to clean up the aborted task
-                    // This helps ensure Arc references in the closure are dropped
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                    info!("Core Audio task aborted");
-                }
-            }
+            StreamBackend::CoreAudio(task) => drop(task),
         }
 
         // Explicitly drop self.device Arc reference

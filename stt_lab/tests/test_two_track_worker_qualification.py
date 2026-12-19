@@ -104,7 +104,7 @@ class TwoTrackQualificationTests(unittest.TestCase):
             replay.append(session / 'timeline.jsonl', {'kind': 'capture_stopped', 'at_seconds': 25})
             replay.append(session / 'timeline.jsonl', {'kind': 'capture_finalized'})
             registry = root / 'models.json'
-            replay.write_json(registry, {'models': [{'id': 'trelis', 'decoding': {}}]})
+            replay.write_json(registry, {'models': [{'id': 'trelis', 'decoding': {}, 'language_modes': ['hinglish']}]})
             config = root / 'config.json'
             replay.write_json(config, {'registry_path': str(registry), 'models': {'trelis': {}}})
             job = root / 'job'; job.mkdir(); request = job / 'request.json'
