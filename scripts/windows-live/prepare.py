@@ -75,7 +75,9 @@ def install_python(stage: Path, scratch: Path) -> None:
         dest = python / "Lib/site-packages" / package.name
         dest.parent.mkdir(parents=True, exist_ok=True)
         if package.is_dir():
-            shutil.copytree(package, dest, ignore=shutil.ignore_patterns("__pycache__", "tests", "*.pyc"))
+            # NumPy loads extension helpers from numpy._core.tests at
+            # import time. Preserve the complete pinned package layout.
+            shutil.copytree(package, dest, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         else:
             shutil.copyfile(package, dest)
     # A PC without Visual Studio may not have the Microsoft runtime on PATH.
