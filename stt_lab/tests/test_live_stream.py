@@ -216,6 +216,46 @@ class StreamingTest(unittest.TestCase):
         with self.assertRaises((FileNotFoundError, ValueError)):
             live_english.verify(self.root)
 
+    def test_catch_up_restores_only_the_busy_decode_thread(self):
+        levels = []
+        def change(level):
+            levels.append(level)
+            return True
+        with patch.object(live_stream, "_windows_call_thread", return_value=change) as available:
+            with live_stream.catch_up(False):
+                available.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError, "decoder stopped"):
+                with live_stream.catch_up(True):
+                    self.assertEqual(levels, [1])
+                    raise RuntimeError("decoder stopped")
+            self.assertEqual(levels, [1, 0])
+            with live_stream.catch_up(True):
+                self.assertEqual(levels[-1], 1)
+        self.assertEqual(levels, [1, 0, 1, 0])
+
+    def test_catch_up_is_optional_when_windows_disallows_it(self):
+        for action in (None, lambda level: False, OSError("scheduling disabled")):
+            with patch.object(live_stream, "_windows_call_thread", return_value=action,
+                              side_effect=action if isinstance(action, OSError) else None):
+                with live_stream.catch_up(True):
+                    pass
+
+    def test_catch_up_needs_an_extra_packet_on_a_live_call(self):
+        for index in range(3):
+            for name in worker.TRACKS:
+                self.chunk(name, index)
+        levels = []
+        def change(level):
+            levels.append(level)
+            return True
+        def finish(_):
+            self.finalize(3)
+        with patch.object(live_stream, "_windows_call_thread", return_value=change):
+            result = self.process(finish)
+        self.assertEqual(levels, [1, 0, 1, 0])
+        self.assertEqual(result["cursors"], dict.fromkeys(worker.TRACKS, 3))
+        self.assertEqual(self.loaded, 1)
+
     def test_busy_snapshot_never_stops_the_decoder(self):
         for i in range(22):
             for name in worker.TRACKS:

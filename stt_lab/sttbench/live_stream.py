@@ -5,9 +5,11 @@ decoder state and replays the current utterance from its last committed cursor.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from functools import lru_cache
 import importlib.metadata
 from pathlib import Path
+import sys
 import wave
 
 from sttbench.manifest import file_digest
@@ -33,6 +35,45 @@ def _filter_48k():
 def decimate_48k(pcm):
     import numpy as np
     return np.convolve(pcm, _filter_48k(), mode="full")[30:30 + len(pcm):3]
+
+
+def _windows_call_thread():
+    """Return a priority setter for this thread only, when at least two CPUs are allowed."""
+    if sys.platform != "win32":
+        return None
+    import ctypes as ct
+    kernel = ct.windll.kernel32
+    process = ct.c_void_p(kernel.GetCurrentProcess())
+    thread = ct.c_void_p(kernel.GetCurrentThread())
+    allowed, system = ct.c_size_t(0), ct.c_size_t(0)
+    if (kernel.GetPriorityClass(process) != 0x20 or kernel.GetThreadPriority(thread) != 0
+            or not kernel.GetProcessAffinityMask(process, ct.byref(allowed), ct.byref(system))
+            or allowed.value.bit_count() < 2):
+        return None
+    return lambda level: kernel.SetThreadPriority(thread, level)
+
+
+@contextmanager
+def catch_up(late):
+    """Temporarily favor one live decoding step. Leave all other work at normal priority."""
+    setter = None
+    if late:
+        try:
+            candidate = _windows_call_thread()
+            if candidate is not None and candidate(1):  # THREAD_PRIORITY_ABOVE_NORMAL
+                setter = candidate
+        except (AttributeError, OSError):
+            # A host may disallow scheduling hints. Always transcribe.
+            pass
+    try:
+        yield
+    finally:
+        if setter is not None:
+            try:
+                if not setter(0):  # THREAD_PRIORITY_NORMAL, including cancellation
+                    setter(0)
+            except OSError:
+                print("Could not restore the worker thread priority", file=sys.stderr, flush=True)
 
 
 class QuietSpeech:

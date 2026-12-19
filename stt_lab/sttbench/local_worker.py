@@ -793,7 +793,7 @@ def job_model(config, request):
 
 def _run_streaming(status, job, spec, runtime, session, journal, call_names, speakers, keep_running):
     """Feed each source once per tick. Resume only from its last sealed utterance."""
-    from sttbench.live_stream import Decoder, Track, RATE
+    from sttbench.live_stream import Decoder, Track, RATE, catch_up
 
     status_path = job / 'status.json'
     status.update(state='running', phase='loading_model', live_engine=spec['id'], stream_id=os.urandom(16).hex())
@@ -835,8 +835,13 @@ def _run_streaming(status, job, spec, runtime, session, journal, call_names, spe
         resumed = bool(pending) and status['state'] == 'waiting_for_audio'
         if pending:
             started = time.monotonic()
-            if not decoder.decode(pending, keep_running):
-                break
+            # If another whole second is already waiting, give just this
+            # decoding step a small Windows scheduling hint. Keep both
+            # tracks, speaker estimates, output quality and every sample.
+            late = not final and any(available[t.name] - t.end >= 1 - .5 / RATE for t in pending)
+            with catch_up(late):
+                if not decoder.decode(pending, keep_running):
+                    break
             last_input = time.monotonic()
             status.update(state='running', phase='streaming')
             for track in pending:
