@@ -33,9 +33,31 @@ jobs:
             afconvert "$RUNNER_TEMP/$part.aiff" "$RUNNER_TEMP/$part.wav" -f WAVE -d LEI16@16000 -c 1
           done
           passed=0
-          for threads in 2 1 4; do
-            if "$py" -I -B scripts/profile-live-stream.py --lab "$dest/stt_lab" --stage "$RUNNER_TEMP/models" --threads "$threads" --microphone "$RUNNER_TEMP/mic.wav" --system "$RUNNER_TEMP/far.wav"; then
-              passed=1
-            fi
+          for tag in 2023-06-26 20M-2023-02-17; do
+            name="sherpa-onnx-streaming-zipformer-en-$tag"
+            file="$RUNNER_TEMP/$name.tar.bz2"
+            curl --proto '=https' -fLsS --retry 3 "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$name.tar.bz2" -o "$file"
+            echo "Stream timing archive $(shasum -a 256 "$file")"
+            "$py" -I -B - "$file" "$name" <<'PY'
+          import pathlib, sys, tarfile
+          path, name = pathlib.Path(sys.argv[1]), sys.argv[2]
+          expected = 310414022 if name.endswith("2023-06-26") else 127887156
+          assert path.stat().st_size == expected
+          folder = path.parent / name
+          folder.mkdir()
+          with tarfile.open(path, "r|bz2") as archive:
+              for member in archive:
+                  leaf = pathlib.Path(member.name).name
+                  if member.isfile() and member.name.removeprefix("./") == name + "/" + leaf and (
+                          leaf == "tokens.txt" or leaf.endswith(".int8.onnx")):
+                      assert 0 < member.size < 100 * 2**20
+                      with (folder / leaf).open("xb") as dest:
+                          dest.write(archive.extractfile(member).read())
+          PY
+            for threads in 1 2; do
+              if "$py" -I -B scripts/profile-live-stream.py --lab "$dest/stt_lab" --english "$RUNNER_TEMP/$name" --threads "$threads" --microphone "$RUNNER_TEMP/mic.wav" --system "$RUNNER_TEMP/far.wav"; then
+                passed=1
+              fi
+            done
           done
           test "$passed" = 1
