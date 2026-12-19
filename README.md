@@ -29,6 +29,7 @@ Record a call and take notes, or speak into the app where you are already writin
 
 ### Record and take notes
 
+- **Import a recording.** On Home, drop one file onto the window or click **Import**. Choose the spoken language and select **Transcribe**. Oats keeps a local copy in a new note in the selected folder. The file stays on your computer and the language choice applies only to this note. A mixed recording is treated as one audio source.
 - **Capture both sides of a call.** Microphone and computer audio are recorded separately, with timing information for playback and recovery.
 - **Write while recording.** Notes autosave independently of transcription. You can return to Home and browse other notes while a meeting continues recording.
 - **Choose when to transcribe.** A compatible Intel GPU supports Trelis updates during recording. Nemotron offers 20-second recording windows for 26 languages, including Japanese, Spanish, German, and French. CPU Trelis, IndicConformer, and deferred sessions run once the recording is saved.

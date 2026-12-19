@@ -45,6 +45,52 @@ test('same-count context recovery revision reimports the selected text and survi
   assert.equal(f.live().importedRevision, 3);
 });
 
+test('imports use the selected language and preserve live defaults through reload', async () => {
+  for (const [language, profile] of [['english', 'trelis-10'], ['hinglish', 'trelis-10'], ['ja', 'nemotron-20'], ['ta', 'indicconformer-20']]) {
+    const f = fixture();
+    f.workflow.setPreferences({ ...f.workflow.state.preferences, detectLanguage: true });
+    const before = clone(f.workflow.state.preferences);
+    const note = await f.workflow.importRecording('call.m4a', language, 'folder-1');
+    assert.equal(note.id, 'imported-note');
+    assert.equal(note.folderWarning, undefined);
+    assert.equal(f.final(second).preferences.profile, profile);
+    assert.equal(f.final(second).recording, false);
+    assert.equal(f.count('detect_local_recording_language'), 0);
+    assert.equal(f.calls.find(call => call.command === 'start_local_transcription').args.languageMode, language);
+    assert.equal(f.calls.find(call => call.command === 'move_meeting_to_project').args.projectId, 'folder-1');
+    assert.deepEqual(clone(f.workflow.state.preferences), before);
+    assert.equal(f.stops.length, 0);
+    f.status(f.final(second), { state: 'complete', segments: [segment()] });
+    await f.workflow.tick();
+    assert.equal(f.bindings.get(note.id), f.final(second).job.job_id);
+    f.reload(); await f.workflow.refreshAfterReload(null);
+    assert.equal(f.count('start_local_transcription'), 1);
+    assert.equal(f.final(second).preferences.languageMode, language);
+  }
+});
+
+test('unavailable models and invalid recordings never start jobs or create workflow entries', async () => {
+  const f = fixture();
+  await assert.rejects(f.workflow.importRecording('call.mp3', 'kn', null), /Kannada/);
+  assert.equal(f.count('import_recording_file'), 0);
+  await assert.rejects(f.workflow.importRecording('broken.wav', 'hindi', null), /Invalid audio/);
+  assert.equal(f.workflow.state.runs.length, 0);
+  assert.equal(f.jobs.size, 0);
+});
+
+test('an import waits for an active job and survives a folder disappearing', async () => {
+  const f = fixture();
+  await f.workflow.captureStarted(capture);
+  await f.workflow.captureStopped(capture);
+  const note = await f.workflow.importRecording('call.mp3', 'fr', 'removed');
+  assert.match(note.folderWarning, /Unfiled/);
+  assert.equal(f.count('start_local_transcription'), 1);
+  f.status(f.live(), { state: 'complete', segments: [segment()] });
+  await f.workflow.tick();
+  assert.equal(f.final(second).job.profile, 'nemotron-20');
+  assert.equal(f.count('import_recording_file'), 1);
+});
+
 function fixture(previous) {
   const calls = [], imports = [], stops = [], jobs = new Map(), speakers = new Map(), meetings = new Map(), bindings = new Map();
   const importFailures = new Set(), startFailures = new Set();
@@ -62,6 +108,14 @@ function fixture(previous) {
           { id: 'indicconformer-20', available: true, recommended_timing: 'after-recording', live_replay_supported: false, available_language_modes: ['ta', 'ur'] },
           { id: 'apex-20', available: true },
         ];
+      }
+      if (command === 'import_recording_file') {
+        if (args.path === 'broken.wav') throw new Error('Invalid audio');
+        return { capture: second, meeting_id: 'imported-note', title: 'call' };
+      }
+      if (command === 'move_meeting_to_project') {
+        if (args.projectId === 'removed') throw new Error('Folder removed');
+        return {};
       }
       if (command === 'api_delete_meeting') {
         if (deletionGate) await deletionGate;
@@ -698,6 +752,65 @@ test('duplicate capture events cannot launch two ASR jobs', async () => {
   assert.equal(f.count('start_local_transcription'), 2);
   release(); await started; f.gateStarts(undefined); await f.workflow.tick();
   assert.ok(f.live(second).job); assert.equal(f.live(third).job, undefined);
+});
+
+test('Home imports one dropped or picked file only after confirming a spoken language', async () => {
+  const React = require('react');
+  const { create, act } = require('react-test-renderer');
+  const f = fixture();
+  const source = fs.readFileSync(path.join(__dirname, '../../src/components/RecordingImport.tsx'), 'utf8');
+  const compiled = ts.transpileModule(source, { compilerOptions: {
+    target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX,
+  } });
+  const listeners = new Set(), notices = [], opened = [];
+  let picked = null;
+  const panel = {
+    window: { __TAURI_INTERNALS__: {} }, document: { querySelector: () => null }, exports: {},
+    require: id => {
+      if (id === '@tauri-apps/api/webview') return { getCurrentWebview: () => ({
+        onDragDropEvent: async callback => { listeners.add(callback); return () => listeners.delete(callback); },
+      }) };
+      if (id === '@tauri-apps/api/core') return { invoke: async command => { assert.equal(command, 'choose_recording_file'); return picked; } };
+      if (id === 'lucide-react') return { Upload: 'svg', FileAudio: 'svg' };
+      if (id === 'sonner') return { toast: { error: message => notices.push(message) } };
+      if (id === '@/components/ui/dialog') return {
+        Dialog: ({ open, children }) => open ? children : null, DialogContent: 'section', DialogDescription: 'p', DialogTitle: 'h2',
+      };
+      if (id === '@/contexts/LocalWorkflowContext') return { useLocalWorkflow: () => ({ state: f.workflow.state, workflow: f.workflow }) };
+      if (id === '@/lib/local-transcription-workflow') return workflowExports;
+      if (id === '@/lib/local-transcription-languages') return languages;
+      return require(id);
+    },
+  };
+  vm.runInNewContext(compiled.outputText, panel);
+  const view = disabled => React.createElement(panel.exports.RecordingImport, { disabled, projectId: null, onImported: note => opened.push(note) });
+  let renderer;
+  await act(async () => { renderer = create(view(true)); });
+  assert.equal(listeners.size, 0);
+  await act(async () => { renderer.update(view(false)); });
+  const button = () => renderer.root.findByProps({ 'aria-label': 'Import recording' });
+  await act(async () => { button().props.onClick(); });
+  assert.equal(renderer.root.findAllByType('select').length, 0);
+  picked = 'C:\\Calls\\plan.mp3';
+  await act(async () => { button().props.onClick(); });
+  assert.match(JSON.stringify(renderer.toJSON()), /plan.mp3/);
+  await act(async () => { renderer.root.findByType('section').findAllByType('button')[0].props.onClick(); });
+  assert.equal(listeners.size, 1);
+  const drop = paths => act(async () => { for (const listener of listeners) listener({ payload: { type: 'drop', paths } }); });
+  await drop(['a.wav', 'b.wav']);
+  assert.match(notices[0], /one recording/i);
+  await drop(['C:\\Calls\\sales.m4a']);
+  assert.equal(f.count('import_recording_file'), 0);
+  assert.equal(listeners.size, 0);
+  await act(async () => { renderer.root.findByType('select').props.onChange({ target: { value: 'ja' } }); });
+  const confirm = renderer.root.findByType('section').findAllByType('button')[1];
+  assert.equal(confirm.props.disabled, false);
+  await act(async () => { confirm.props.onClick(); confirm.props.onClick(); });
+  assert.equal(opened.length, 1);
+  assert.equal(f.count('import_recording_file'), 1);
+  assert.equal(f.final(second).preferences.languageMode, 'ja');
+  await act(async () => renderer.unmount());
+  assert.equal(listeners.size, 0);
 });
 
 test('rendered transcription controls respect running jobs and live profile availability', async () => {

@@ -1,6 +1,6 @@
 [package]
 name = "xx"
-version = "0.9.1"
+version = "0.9.2"
 description = "I listen and I don't judge"
 authors = ["Sujith S"]
 license = "MIT"

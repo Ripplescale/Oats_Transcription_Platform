@@ -179,7 +179,7 @@ export function TranscriptWorkspacePanel({ meeting, review, hasMore, isLoadingMo
           </DropdownMenuContent>
         </DropdownMenu>
       </div>
-      {isDev && <p className="xx-transcript-source-help">Computer audio appears on the left and microphone audio on the right. Speaker numbers are estimates for this meeting.</p>}
+      {isDev && <p className="xx-transcript-source-help">{run?.importedFile ? 'This recording was imported as one audio track.' : 'Computer audio appears on the left and microphone audio on the right.'} Speaker numbers are estimates for this meeting.</p>}
       {!!keptCorrections.length && <details className="text-xs leading-6 text-amber-800">
         <summary className="cursor-pointer">{keptCorrections.length} earlier {keptCorrections.length === 1 ? 'correction kept' : 'corrections kept'} for review</summary>
         <p className="mt-2">Recognition changed after these corrections were written. They are kept as reference and have not been applied to the selected transcript.</p>
@@ -225,7 +225,7 @@ export function TranscriptWorkspacePanel({ meeting, review, hasMore, isLoadingMo
         const corrected = hasTranscriptCorrection(segment, review.workspace.corrections);
         const track = segment.source_track ?? review.workspace.segment_metadata?.[segment.id]?.source_track;
         const channel = track === 'system' || track === 'microphone' ? track : 'unknown';
-        const sourceLabel = channel === 'system' ? 'Computer audio' : channel === 'microphone' ? 'Microphone' : 'Source unavailable';
+        const sourceLabel = run?.importedFile ? 'Imported recording' : channel === 'system' ? 'Computer audio' : channel === 'microphone' ? 'Microphone' : 'Source unavailable';
         const metadata = review.workspace.segment_metadata?.[segment.id];
         const speakers = review.workspace.speaker_metadata?.segment_assignments?.[segment.id];
         const stale = review.workspace.corrections.some(item => item.segment_id === segment.id && item.original_text !== segment.text);
