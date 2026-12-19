@@ -1,0 +1,37 @@
+name: Check long live transcript updates
+on:
+  push:
+    branches: [codex/oats-mac-low-memory]
+    paths:
+      - '.github/workflows/verify-live-import.yml'
+      - 'scripts/measure-live-import.py'
+      - 'frontend/src-tauri/src/local_transcription.rs'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: github.ref == 'refs/heads/codex/oats-mac-low-memory'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2022, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 91699916884d70075604d6e2c48842f6e77859ca
+          path: previous
+          persist-credentials: false
+          sparse-checkout: frontend/src-tauri/src
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Test actual import functions on a temporary in-memory database
+        run: python -I -B scripts/measure-live-import.py previous

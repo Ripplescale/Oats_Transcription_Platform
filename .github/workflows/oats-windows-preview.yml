@@ -12,6 +12,7 @@ on:
     branches: [codex/oats-mac-low-memory]
     paths:
       - .github/workflows/oats-windows-preview.yml
+      - frontend/src-tauri/src/local_transcription.rs
       - scripts/windows-live-preview-revision.txt
       - 'scripts/windows-live/**'
 
