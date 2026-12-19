@@ -1,0 +1,41 @@
+name: Time two simultaneous speech streams
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/oats-mac-low-memory]
+    paths: ['scripts/profile-live-stream.py', '.github/workflows/live-stream-timing.yml']
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Measure streaming ASR on two synthetic tracks
+        run: |
+          set -euo pipefail
+          bash scripts/prepare-macos.sh
+          dest="$PWD/frontend/src-tauri/binaries/mac-setup"
+          tar -xzf "$dest/python.tar.gz" -C "$RUNNER_TEMP"
+          py="$RUNNER_TEMP/python/bin/python3"
+          grep -E '^(numpy|scipy|sherpa-onnx|sherpa-onnx-core|certifi)==' "$dest/stt_lab/tools/macos-py312.lock.txt" > "$RUNNER_TEMP/speech.lock"
+          "$py" -I -m pip --isolated install --disable-pip-version-check --only-binary=:all: --require-hashes -r "$RUNNER_TEMP/speech.lock"
+          say -r 145 -o "$RUNNER_TEMP/mic.aiff" "The meeting starts at nine on Monday. Please bring the sales report and the new budget. We need to check the numbers."
+          say -r 159 -o "$RUNNER_TEMP/far.aiff" "We can deliver the first order on Friday. Please confirm the price and the shipping address. We will update the customer."
+          for part in mic far; do
+            afconvert "$RUNNER_TEMP/$part.aiff" "$RUNNER_TEMP/$part.wav" -f WAVE -d LEI16@16000 -c 1
+          done
+          passed=0
+          for threads in 2 1 4; do
+            if "$py" -I -B scripts/profile-live-stream.py --lab "$dest/stt_lab" --stage "$RUNNER_TEMP/models" --threads "$threads" --microphone "$RUNNER_TEMP/mic.wav" --system "$RUNNER_TEMP/far.wav"; then
+              passed=1
+            fi
+          done
+          test "$passed" = 1
