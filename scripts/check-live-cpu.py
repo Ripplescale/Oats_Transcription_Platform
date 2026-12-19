@@ -29,10 +29,13 @@ def prepare():
     config = root / "runtime.json"
     python = setup["read"](config)["python_executable"]
     speaker = assets / "resources/callhome/ls_eend_callhome_step.onnx"
-    # Run a second pair in reverse order so cache warming cannot favor the change.
+    print("Launcher priority class", ct.windll.kernel32.GetPriorityClass(
+          ct.c_void_p(ct.windll.kernel32.GetCurrentProcess())), flush=True)
+    # Compare the normal Windows process class even if the CI agent runs
+    # with a different priority. Reverse order to account for cache warming.
     for mode in ("normal", "catch-up", "catch-up", "normal"):
         subprocess.run([python, "-I", "-B", HERE, mode, config, speaker, *audio], cwd=base,
-                       check=True, timeout=180)
+                       check=True, timeout=180, creationflags=subprocess.NORMAL_PRIORITY_CLASS)
 
 
 def share_processor():
@@ -78,7 +81,19 @@ def test():
     from sttbench import live_stream
     kernel = ct.windll.kernel32
     thread = ct.c_void_p(kernel.GetCurrentThread())
-    assert kernel.GetThreadPriority(thread) == 0
+    def settings():
+        process = ct.c_void_p(kernel.GetCurrentProcess())
+        allowed, system = ct.c_size_t(0), ct.c_size_t(0)
+        ok = kernel.GetProcessAffinityMask(process, ct.byref(allowed), ct.byref(system))
+        return dict(process_class=kernel.GetPriorityClass(process), level=kernel.GetThreadPriority(thread),
+                    allowed_cpus=allowed.value.bit_count() if ok else 0,
+                    hint_available=live_stream._windows_call_thread() is not None)
+
+    print("Thread settings", settings(), flush=True)
+    assert kernel.GetThreadPriority(thread) == 0, settings()
+    with live_stream.catch_up(True):
+        assert kernel.GetThreadPriority(thread) == 1, settings()
+    assert kernel.GetThreadPriority(thread) == 0, settings()
     script = TOOLS / "qualify-live-call.py"
     sys.argv = [str(script), "--lab", str(LAB), "--config", config, "--callhome", speaker,
                 "--microphone", mic, "--system", far, "--marks", str(Path(mic).parent),
@@ -90,20 +105,22 @@ def test():
     @contextlib.contextmanager
     def observe(late):
         nonlocal comparison
-        assert kernel.GetThreadPriority(thread) == 0
+        assert kernel.GetThreadPriority(thread) == 0, ("before", settings(), counters)
         if counters["packets"] == 9:
             # The model and both streams have started. Constrain just the
             # recognition thread and compare the same 60s of competition.
             share_processor()
-            comparison = subprocess.Popen([sys.executable, "-I", "-B", HERE, "compress", mic])
+            print("Pinned thread settings", settings(), flush=True)
+            comparison = subprocess.Popen([sys.executable, "-I", "-B", HERE, "compress", mic],
+                                          creationflags=subprocess.NORMAL_PRIORITY_CLASS)
         counters["packets"] += 1
         counters["late"] += int(late)
         with hint(late and mode == "catch-up"):
             level = kernel.GetThreadPriority(thread)
-            assert level == int(late and mode == "catch-up")
+            assert level == int(late and mode == "catch-up"), ("during", level, late, settings(), counters)
             counters["helped"] += level
             yield
-        assert kernel.GetThreadPriority(thread) == 0
+        assert kernel.GetThreadPriority(thread) == 0, ("after", settings(), counters)
 
     live_stream.catch_up = observe
     print("Trial mode", mode, flush=True)
