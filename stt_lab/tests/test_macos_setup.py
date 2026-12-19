@@ -32,8 +32,14 @@ class MacSetupTests(unittest.TestCase):
     def test_setup_smokes_the_real_routes_before_atomic_activation(self):
         model = self.root / "model"
         model.mkdir()
+        files = setup.multilingual.NEMOTRON_FILES
+        for role, filename in files.items():
+            (model / filename).write_bytes(role.encode())
+        receipt = {"artifact_path": str(model), "files": files, "source_revision": "560ms-int8-2026-06-11",
+                   "sha256": {key: hashlib.sha256(key.encode()).hexdigest() for key in files}}
         with patch.object(setup.model_assets, "fetch", return_value={"artifact_path": str(model)}), \
              patch.object(setup.worker, "install_speech_gate", return_value={}), \
+             patch.object(setup, "install_nemotron", return_value={"ja": receipt}), \
              patch.object(setup, "disable_network"), \
              patch.object(setup, "transcribe", return_value={"status": "ok"}) as run:
             setup.provision(self.root, False, True)
@@ -43,7 +49,9 @@ class MacSetupTests(unittest.TestCase):
             self.assertEqual(config["models"]["trelis"]["device"], "cpu")
             self.assertTrue(config["models"]["trelis"]["mac_live_ready"])
             self.assertFalse(config["network_inference"])
-            spec, _, options = run.call_args.args
+            self.assertEqual([call.args[0]["id"] for call in run.call_args_list], ["trelis", "nemotron"])
+            self.assertIn("ja", config["models"]["nemotron"]["languages"])
+            spec, _, options = run.call_args_list[0].args
             self.assertTrue(spec["decoding"]["mixed_code"])
             self.assertEqual(options["max_new_tokens"], 2)
             self.assertNotIn("max_new_tokens", config["models"]["trelis"])

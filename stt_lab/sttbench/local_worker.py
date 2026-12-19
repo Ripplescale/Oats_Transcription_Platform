@@ -26,7 +26,7 @@ from sttbench.runtime.api import warmup
 from sttbench.speech_gate import assess_window
 
 PROFILES = {f'trelis-{seconds}': ('trelis', seconds) for seconds in (5, 10, 15, 20)}
-PROFILES.update({'trelis-auto': ('trelis', 10), 'nemotron-20': ('nemotron', 20), 'indicconformer-20': ('indicconformer', 20)})
+PROFILES.update({'trelis-auto': ('trelis', 10), 'nemotron-live': ('nemotron', 1), 'nemotron-20': ('nemotron', 20), 'indicconformer-20': ('indicconformer', 20)})
 TRACKS = ('microphone', 'system')
 
 
@@ -150,9 +150,8 @@ def journal_snapshot(session: Path, cache=None):
     return chunks, finalized, final_time, cache.rows.copy()
 
 
-def window_pcm(session: Path, rows: list[dict], start: float, end: float):
+def window_pcm(session: Path, rows: list[dict], start: float, end: float, *, live=False):
     import numpy as np
-    from scipy.signal import resample_poly
     n = round((end - start) * 16000)
     values = np.zeros(n, dtype=np.float32)
     covered = np.zeros(n, dtype=np.bool_)
@@ -187,7 +186,14 @@ def window_pcm(session: Path, rows: list[dict], start: float, end: float):
         audio = np.concatenate(span.pop('parts'), dtype=np.float32)
         audio /= 32768
         divisor = math.gcd(rate, 16000)
-        converted = resample_poly(audio, 16000 // divisor, rate // divisor) if rate != 16000 else audio
+        if live and rate == 48000:
+            from sttbench.live_stream import decimate_48k
+            converted = decimate_48k(audio)
+        elif rate != 16000:
+            from scipy.signal import resample_poly
+            converted = resample_poly(audio, 16000 // divisor, rate // divisor)
+        else:
+            converted = audio
         offset = round((span['start'] - start) * 16000)
         left, right = max(0, offset), min(n, offset + len(converted))
         if right <= left:
@@ -706,11 +712,46 @@ def prewarm_then_run(config_path: Path, handoff_path: Path):
     return 0
 
 
+def streaming_request(config, request):
+    # The public 20-second profile also describes the maximum length of
+    # one saved streaming utterance. Older jobs own their previous worker.
+    if request['profile'] == 'nemotron-live':
+        return True
+    if request['profile'] != 'nemotron-20' or request.get('workflow_role') != 'live-final':
+        return False
+    packs = config['models']['nemotron'].get('languages', {})
+    mode = request['language_mode']
+    entry = (packs.get('ja') or packs.get('es')) if mode in ('english', 'hinglish', 'hindi') else packs.get(mode)
+    return bool(entry and entry.get('source_revision') == '560ms-int8-2026-06-11')
+
+
 def job_model(config, request):
     model, _ = PROFILES[request['profile']]
     language = request['language_mode']
     registry = read_json(Path(config['registry_path']))
     spec = copy.deepcopy(next(m for m in registry['models'] if m['id'] == model))
+    if streaming_request(config, request):
+        if language == "english" and config.get("preview_english_path"):
+            from sttbench.live_english import SPEC, options
+            return copy.deepcopy(SPEC), options(config["preview_english_path"])
+        # The shared multilingual export already ships with Windows. Resolve
+        # the installed receipt without adding aliases to historical registries.
+        prompts = {**spec['language_prompts'], **spec['live_language_prompts']}
+        if language not in prompts:
+            raise ValueError(f'Live transcription does not support {language}')
+        runtime = copy.deepcopy(config['models'][model])
+        packs = runtime.pop('languages')
+        entry = packs.get(language) if language in spec['language_modes'] else (packs.get('ja') or packs.get('es'))
+        if not entry or entry.get('source_revision') != '560ms-int8-2026-06-11':
+            raise ValueError('Install the multilingual Nemotron 3.5 speech pack for live transcription')
+        runtime.update(entry)
+        if runtime['backend'] != 'sherpa_onnx':
+            raise ValueError('Live transcription requires the local Sherpa recognizer')
+        runtime['threads'] = min(2, max(1, os.cpu_count() or 1))
+        spec['language_prompts'] = prompts
+        spec['language_modes'] = list(prompts)
+        spec['decoding'] = {'task': 'transcribe', 'language': language}
+        return spec, runtime
     if language not in spec['language_modes']:
         raise ValueError(f'{model} does not serve language {language}')
     runtime = copy.deepcopy(config['models'][model])
@@ -728,6 +769,100 @@ def job_model(config, request):
     return spec, runtime
 
 
+def _run_streaming(status, job, spec, runtime, session, journal, call_names, speakers, keep_running):
+    """Feed each source once per tick. Resume only from its last sealed utterance."""
+    from sttbench.live_stream import Decoder, Track, RATE
+
+    status_path = job / 'status.json'
+    status.update(state='running', phase='loading_model', live_engine=spec['id'], stream_id=os.urandom(16).hex())
+    write_json(status_path, status)
+    started = time.monotonic()
+    decoder = Decoder(spec, runtime)
+    status['model_startup'] = {'status': 'ok', 'timing': {'load_seconds': time.monotonic()-started},
+                               'provenance': {'backend': 'sherpa_onnx', 'device': 'cpu',
+                                              'language_prompt': decoder.prompt}}
+    tracks = {name: Track(name, status['cursors'].get(name, 0)) for name in TRACKS}
+    status['phase'] = 'streaming'
+    write_json(status_path, status)
+    last_input = time.monotonic()
+    revision = status['segments_revision']
+    while keep_running():
+        rows, final, duration, events = journal_snapshot(session, journal)
+        available = {name: duration if final and rows[name] else max(
+            (row['end_seconds'] for row in rows[name]), default=0) for name in TRACKS}
+        if speakers is not None:
+            speakers.offer(rows['system'], available['system'], final)
+            speakers.annotate(status)
+        call_names.annotate(status)
+        pending = []
+        for name, track in tracks.items():
+            limit = available[name]
+            if limit + .5 / RATE < track.end:
+                raise ValueError('Live cursor is beyond committed audio')
+            # A recording may be finalized without any additional audio.
+            if limit >= track.end + 1 or (final and limit - track.end >= .5 / RATE):
+                end = min(track.end + 1, limit)
+                block = window_pcm(session, rows[name], track.end, end, live=True)
+                track.feed(decoder, end, block)
+                pending.append(track)
+            if final and limit - track.end < .5 / RATE and track.end > track.start:
+                track.close()
+                if track not in pending:
+                    pending.append(track)
+        resumed = bool(pending) and status['state'] == 'waiting_for_audio'
+        if pending:
+            started = time.monotonic()
+            if not decoder.decode(pending, keep_running):
+                break
+            last_input = time.monotonic()
+            status.update(state='running', phase='streaming')
+            for track in pending:
+                track.inference_seconds += last_input - started
+                if not track.closing:
+                    continue
+                result, audio = track.finish(decoder, job)
+                flags = recognition_flags(result, audio, track.end - track.start)
+                evaluated = {'text': result['text'], 'audio': audio, 'quality_flags': flags,
+                             'result': result, 'original_result': result, 'alternative': None}
+                segment_id = track.partial(status['job_id'])['id']
+                status['segments'].append(_segment_record(segment_id, track.name, status['profile'],
+                    spec['id'], track.start, track.end, evaluated))
+                status['cursors'][track.name] = track.end
+                tracks[track.name] = Track(track.name, track.end)
+                _selection_changed(status)
+            call_names.annotate(status)
+            if speakers is not None:
+                speakers.annotate(status)
+        status['capture_finalized'] = final
+        status['capture_event_count'] = len(events)
+        status['available_audio_seconds'] = max(available.values())
+        status['processed_audio_seconds'] = min((t.end for t in tracks.values() if available[t.name]), default=0)
+        status['backlog_seconds'] = max(0., *(available[t.name]-t.end for t in tracks.values()))
+        if final and all(status['cursors'].get(name, 0) >= end - .5 / RATE for name, end in available.items()):
+            status.update(state='complete', phase='complete')
+            return
+        if not keep_running():
+            break
+        idle = not pending and time.monotonic() - last_input > 3 and status['state'] != 'waiting_for_audio'
+        if idle:
+            status.update(state='waiting_for_audio', phase='waiting_for_audio')
+        if resumed or idle or revision != status['segments_revision']:
+            # Durable history is written only on a new segment or metadata change.
+            revision = status['segments_revision']
+            status['updated_at'] = datetime.now(timezone.utc).isoformat()
+            write_json(status_path, status)
+        if pending:
+            # Provisional text never enters a transcript, export or correction.
+            # The revision and run nonce prevent a stale preview on crash/resume.
+            progress = {key: status[key] for key in ('job_id', 'stream_id', 'segments_revision',
+                        'available_audio_seconds', 'processed_audio_seconds', 'backlog_seconds')}
+            progress['live_partials'] = [t.partial(status['job_id']) for t in tracks.values() if t.visible_text()]
+            write_json(job / 'live-progress.json', progress)
+        else:
+            time.sleep(.2)
+    status['state'] = 'stopped'
+
+
 def run_locked(config_path: Path, request_path: Path):
     config = read_json(config_path)
     request = read_json(request_path)
@@ -740,6 +875,11 @@ def run_locked(config_path: Path, request_path: Path):
     if model == 'trelis':
         identity.update(speech_gate=config.get('speech_gate'),
                         speech_gate_worker_sha256=file_digest(Path(__file__).with_name('speech_gate.py')))
+    streaming = streaming_request(config, request)
+    if streaming:
+        identity['streaming_worker_sha256'] = file_digest(Path(__file__).with_name('live_stream.py'))
+        if spec['id'] == 'zipformer':
+            identity['english_worker_sha256'] = file_digest(Path(__file__).with_name('live_english.py'))
     identity_hash = digest(identity)
     status_path = job/'status.json'
     status = read_json(status_path) if status_path.exists() else {
@@ -772,13 +912,19 @@ def run_locked(config_path: Path, request_path: Path):
     call_names = CallNames(session)
     journal = _JournalCache()
     try:
-        if model == 'trelis' and config.get('callhome_model') and not stop.exists():
+        if (model == 'trelis' or streaming) and config.get('callhome_model') and not stop.exists():
             status.pop('live_speaker_error', None)
             try:
                 from sttbench.live_speakers import MeetingSpeakers
                 speakers = MeetingSpeakers(config['callhome_model'], session, window_pcm)
             except (ImportError, OSError, RuntimeError) as exc:
                 status['live_speaker_error'] = str(exc)
+        if streaming:
+            if keep_running():
+                _run_streaming(status, job, spec, runtime, session, journal, call_names, speakers, keep_running)
+            else:
+                status['state'] = 'stopped'
+            return status
         if runtime.get('backend') in ('openvino','sherpa_onnx') and not stop.exists() and parent_alive():
             # Compile while the independent recorder accumulates its first window.
             # No dummy inference or fabricated transcript enters the checkpoint.

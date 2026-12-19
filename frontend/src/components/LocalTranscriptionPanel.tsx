@@ -129,7 +129,11 @@ export function LocalTranscriptionPanel({ sessionDir, meetingId, projectId = nul
     {!autoSelected && isTrelisProfile(selectedProfile) && <p id={meetingId ? 'rerun-chunk-help' : 'recording-chunk-help'} className="text-xs leading-5 text-[var(--xx-muted)]">Shorter chunks give the model less context and require more processing calls. Repetitive chunks longer than 5 seconds are retried in 5-second windows.</p>}
     {!meetingId && <p className="text-xs leading-5 text-[var(--xx-muted)]">{autoSelected
       ? 'Oats listens to the first clear speech and picks one language and local model for the recording. Select Hinglish for mixed Hindi and English.'
-      : <>{selectedModel} uses {windows}, plus processing time. {recordingTiming === 'after-recording' ? 'Transcription starts after you finish recording.' : 'After you stop recording, the model finishes the remaining audio.'}</>}</p>}
+      : recordingPreferences.streaming
+        ? selectedLanguage === 'hinglish'
+          ? 'Live Hinglish may write English words in Devanagari. Choose English for faster calls in English.'
+          : 'Live words may change as you speak. Oats saves each phrase when you pause.'
+        : <>{selectedModel} uses {windows}, plus processing time. {recordingTiming === 'after-recording' ? 'Transcription starts after you finish recording.' : 'After you stop recording, the model finishes the remaining audio.'}</>}</p>}
     {!autoSelected && (profileError || (profiles && !available)) && <div className="text-xs text-amber-800">
       <p>{profileError || (!currentProfile?.available && currentProfile?.reason) || 'Model setup is needed for this language. You can still save the audio.'}</p>
       <button type="button" className="underline mt-1" onClick={() => void workflow.prepareProfiles(true)}>Check model setup again</button>

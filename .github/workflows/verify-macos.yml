@@ -7,7 +7,7 @@ on:
         required: true
   push:
     branches: [codex/oats-mac-low-memory]
-    paths: ['scripts/verify-macos.sh', 'scripts/preview-revision.txt']
+    paths: ['scripts/preview-revision.txt']
 permissions:
   actions: read
   contents: read

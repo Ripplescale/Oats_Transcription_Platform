@@ -44,14 +44,14 @@ export function MacSpeechSetup({ onReady }: { onReady?: () => void }) {
   };
   return <section className="space-y-3 rounded-xl border border-[var(--xx-border)] bg-[var(--xx-paper)] p-4 text-sm">
     <h2 className="font-medium">Speech recognition on this Mac</h2>
-    <p>{ready ? 'English, Hindi and Hinglish are ready.' : 'Install Trelis for English, Hindi and Hinglish. Allow about 9 GB of free space.'} Apple silicon offers live transcription. On Intel Macs, Trelis transcribes after recording. Your audio stays on this Mac.</p>
+    <p>{ready ? 'Live transcription is ready.' : 'Install live transcription for English, Hindi, Hinglish and 26 more languages. Allow about 10 GB of free space.'} Choose English for faster live calls. Hindi, Hinglish and other languages use a larger model and can take longer. Your audio stays on this Mac.</p>
     <p>Allow microphone and system audio access when macOS asks. To change access later, open System Settings → Privacy &amp; Security.</p>
     {!ready && <label className="flex items-start gap-2">
       <input type="checkbox" checked={extra} disabled={running} onChange={event => setExtra(event.target.checked)} />
-      Include Nemotron and IndicConformer for 47 more languages (about 5 GB extra).
+      Include IndicConformer for 21 more languages after recording (about 4 GB extra).
     </label>}
     {ready && status?.multilingual ? <p>All language packs are installed.</p> :
-      <Button disabled={!status || running} onClick={() => void install()}>{running ? 'Installing…' : ready ? 'Install 47 more languages' : 'Download and set up speech'}</Button>}
+      <Button disabled={!status || running} onClick={() => void install()}>{running ? 'Installing…' : ready ? 'Install 21 more languages' : 'Download and set up speech'}</Button>}
     <p role="status" className="text-xs text-[var(--xx-muted)]">{running ?
       'Downloading and checking the speech files. Keep Oats open. This can take several minutes.' :
       'Setup needs an internet connection. Once installed, transcription works offline.'}</p>

@@ -75,3 +75,14 @@ for iteration in range(2):
     if len(words) < 3:
         raise RuntimeError("Expected at least three keywords from the generated sentence")
 PY
+
+# Exercise a full cold start and a paced two-channel call with the private
+# interpreter, staged worker, 48 kHz recorder input and actual local weights.
+say -r 145 -o "$stage/mic.aiff" "The meeting starts at nine on Monday. Please bring the sales report and the new budget. We need to check the numbers."
+say -r 159 -o "$stage/far.aiff" "We can deliver the first order on Friday. Please confirm the price and the shipping address. We will update the customer."
+for part in mic far; do
+  afconvert "$stage/$part.aiff" "$stage/$part.wav" -f WAVE -d LEI16@16000 -c 1
+done
+args=(--config "$root/runtime.json" --callhome "$app/Contents/Resources/resources/callhome/ls_eend_callhome_step.onnx" --microphone "$stage/mic.wav" --system "$stage/far.wav" --repeats 6 --require-live)
+"$python" -I -B scripts/qualify-live-call.py "${args[@]}"
+"$python" -I -B scripts/qualify-live-call.py "${args[@]}" --pace

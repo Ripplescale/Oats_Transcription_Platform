@@ -27,7 +27,7 @@ export function LocalWorkflowProvider({ children }: { children: React.ReactNode 
     changed: next => {
       setState(next);
       // Text is already durably stored by the worker. Keep only small workflow pointers here.
-      try { localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...next, profiles: undefined, profileError: undefined, runs: next.runs.map(run => ({ ...run, job: run.job ? { ...run.job, segments: undefined, superseded_segments: undefined } : undefined, speakerJob: run.speakerJob ? { ...run.speakerJob, result: undefined } : undefined })) })); } catch { /* Recording and native jobs do not depend on browser storage. */ }
+      try { localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...next, profiles: undefined, profileError: undefined, runs: next.runs.map(run => ({ ...run, job: run.job ? { ...run.job, segments: undefined, live_partials: undefined, superseded_segments: undefined } : undefined, speakerJob: run.speakerJob ? { ...run.speakerJob, result: undefined } : undefined })) })); } catch { /* Recording and native jobs do not depend on browser storage. */ }
     },
     imported: meetingId => {
       void callbacks.current.refetchMeetings();
@@ -55,6 +55,9 @@ export function LocalWorkflowProvider({ children }: { children: React.ReactNode 
     const setup = async () => {
       try {
         const saved = localStorage.getItem(STORAGE_KEY);
+        if (!saved && process.env.NEXT_PUBLIC_OATS_LIVE_PREVIEW === '1') {
+          workflow.setPreferences({ ...DEFAULT_LOCAL_PREFERENCES, languageMode: 'english' });
+        }
         if (saved) { const parsed = JSON.parse(saved) as Partial<WorkflowState>; workflow.state = { ...workflow.state, ...parsed, runs: Array.isArray(parsed.runs) ? parsed.runs : [] }; workflow.setPreferences(workflow.state.preferences); }
       } catch { localStorage.removeItem(STORAGE_KEY); }
       await workflow.prepareProfiles();
@@ -81,5 +84,18 @@ export function LocalWorkflowProvider({ children }: { children: React.ReactNode 
     void setup();
     return () => { alive = false; clearTimeout(timer); unlisteners.forEach(off => off()); };
   }, [workflow]);
+  const streaming = state.runs.some(item => item.capture.session_id === state.currentSession
+    && (item.preferences.streaming || !!item.job?.stream_id) && item.job?.state === 'running');
+  useEffect(() => {
+    if (!streaming) return;
+    let alive = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      if (!document.hidden) await workflow.refreshLiveWords();
+      if (alive) timer = setTimeout(poll, 400);
+    };
+    void poll();
+    return () => { alive = false; clearTimeout(timer); };
+  }, [workflow, streaming]);
   return <Context.Provider value={{ workflow, state }}>{children}</Context.Provider>;
 }

@@ -1,0 +1,412 @@
+name: Oats Windows live preview
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/oats-mac-low-memory]
+    paths:
+      - .github/workflows/oats-windows-preview.yml
+      - scripts/windows-live-preview-revision.txt
+
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    if: github.ref == 'refs/heads/codex/oats-mac-low-memory'
+    runs-on: windows-2022
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
+      NEXT_PUBLIC_OATS_LIVE_PREVIEW: '1'
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CMAKE_BUILD_PARALLEL_LEVEL: '2'
+      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+
+      - name: Prepare the Windows x64 compiler and verified runtime libraries
+        run: |
+          $ErrorActionPreference = 'Stop'
+          npm install --global pnpm@9.15.9 --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE) { throw 'pnpm installation failed' }
+          rustup toolchain install stable --profile minimal --no-self-update
+          if ($LASTEXITCODE) { throw 'Rust installation failed' }
+          rustup default stable
+          if ($LASTEXITCODE) { throw 'Rust selection failed' }
+          $clang = Join-Path $env:RUNNER_TEMP 'clang-wheel'
+          python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps --require-hashes --target $clang -r scripts/windows-release-build-requirements.txt
+          if ($LASTEXITCODE) { throw 'libclang installation failed' }
+          $nativeClang = Join-Path $clang 'clang/native'
+          if (!(Test-Path -LiteralPath "$nativeClang/libclang.dll" -PathType Leaf)) { throw 'Missing libclang' }
+          $vswhere = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -or !$vs) { throw 'MSVC x64 is required' }
+          $native = Join-Path $env:GITHUB_WORKSPACE 'frontend/src-tauri'
+          $redist = Get-ChildItem -LiteralPath "$vs/VC/Redist/MSVC" -Directory |
+            Where-Object { $_.Name -match '^\d+\.\d+\.\d+$' } |
+            Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+          if (!$redist) { throw 'Missing Microsoft redistributables' }
+          $dlls = @(Get-ChildItem -LiteralPath "$($redist.FullName)/x64/Microsoft.VC143.CRT" -Filter '*.dll' -File)
+          if (!$dlls.Count) { throw 'Missing Microsoft x64 CRT' }
+          $crt = New-Item -ItemType Directory -Path "$native/binaries/msvc-runtime" -Force
+          foreach ($dll in $dlls) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $dll.FullName
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
+              throw "Unverified CRT library $($dll.Name)"
+            }
+            Copy-Item -LiteralPath $dll.FullName -Destination $crt.FullName
+          }
+          "OATS_VS=$vs" >> $env:GITHUB_ENV
+          "CARGO_TARGET_DIR=$env:RUNNER_TEMP\oats-target" >> $env:GITHUB_ENV
+          "LIBCLANG_PATH=$nativeClang" >> $env:GITHUB_ENV
+          "ORT_LIB_LOCATION=$native\binaries\onnxruntime" >> $env:GITHUB_ENV
+
+      - name: Check frontend and capture behavior before staging
+        working-directory: frontend
+        run: |
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE) { throw 'Frontend dependencies failed' }
+          node --test tests/lib/local-transcription-workflow.test.cjs tests/lib/transcript-workspace.test.cjs
+          if ($LASTEXITCODE) { throw 'Frontend checks failed' }
+          cargo test --locked --manifest-path src-tauri/capture-core-tests/Cargo.toml --lib -- transcription_profiles memory_policy bundled_asr_runtime
+          if ($LASTEXITCODE) { throw 'Native profile checks failed' }
+
+      # The following edits exist only in the disposable runner checkout. The
+      # test EXE is the only entry point. It chooses a separate data root even
+      # when double-clicked and never starts the production updater or installer.
+      - name: Give the preview its own identity and private startup path
+        shell: python
+        run: |
+          import json
+          import os
+          from pathlib import Path
+          import re
+
+          revision = os.environ["GITHUB_SHA"]
+          assert re.fullmatch(r"[0-9a-f]{40}", revision)
+          native = Path("frontend/src-tauri")
+          src = native / "src"
+          config = native / "tauri.conf.json"
+          settings = json.loads(config.read_text(encoding="utf-8"))
+          settings["identifier"] = "com.sttapp.livepreview.v" + revision[:12]
+          settings["productName"] = "Oats Live Preview"
+          settings["app"]["windows"][0]["title"] = "Oats Live Preview"
+          settings["bundle"]["createUpdaterArtifacts"] = False
+          assert not settings["plugins"]["updater"]["pubkey"]
+          config.write_text(json.dumps(settings), encoding="utf-8")
+          windows = native / "tauri.windows.conf.json"
+          options = json.loads(windows.read_text(encoding="utf-8"))
+          options["bundle"]["resources"] = {
+              "resources/callhome": "resources/callhome", "templates": "templates",
+              "binaries/onnxruntime": ".", "binaries/msvc-runtime": ".",
+          }
+          windows.write_text(json.dumps(options), encoding="utf-8")
+          assert "sttbench/live_stream.py" in (src / "bundled_asr_runtime.rs").read_text(encoding="utf-8")
+          assert "streaming_language_modes" in (src / "local_transcription/profiles.rs").read_text(encoding="utf-8")
+
+          def replace_once(file, old, new):
+              path = src / file
+              contents = path.read_text(encoding="utf-8")
+              if contents.count(old) != 1:
+                  raise ValueError(f"Review the preview startup changes for {file}")
+              path.write_text(contents.replace(old, new), encoding="utf-8")
+
+          replace_once("main.rs", "fn main() {", """mod live_preview;
+          fn main() {
+              if let Err(error) = live_preview::prepare() {
+                  live_preview::explain(&error);
+                  return;
+              }""")
+          # Keep the command state while leaving global dictation shortcuts
+          # with the installed app. The preview only needs meeting ASR.
+          replace_once("dictation/mod.rs", "    app.manage(this.clone());",
+                       '    app.manage(this.clone());\n    if cfg!(windows) { return; }')
+          replace_once("dictation/mod.rs", 'available: cfg!(any(windows, target_os = "macos"))',
+                       'available: false')
+          replace_once("meeting_detection/mod.rs", "Err(e) => e.kind() == std::io::ErrorKind::NotFound,",
+                       "Err(_) => false,")
+
+          (src / "live_preview.rs").write_text(r"""
+          use std::{env, fs, io::Write, os::windows::{fs::MetadataExt, process::CommandExt},
+                    path::{Component, Path, PathBuf}, process::Command};
+          use windows_sys::Win32::{System::Threading::CREATE_NO_WINDOW,
+                                   UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK}};
+
+          const REVISION: &str = "PREVIEW_REVISION";
+          const PACK: &str = "This preview needs a complete local Oats installation with the Nemotron language pack. Extract the entire preview ZIP before opening the app.";
+          const ISOLATION: &str = "Oats could not open a separate preview folder safely. Your original Oats workspace has been left alone.";
+
+          fn check_local(path: &Path) -> Result<(), String> {
+              if !path.is_absolute() || path.to_string_lossy().starts_with(r"\\")
+                  || path.components().any(|c| matches!(c, Component::ParentDir)) {
+                  return Err(ISOLATION.into());
+              }
+              for part in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+                  match fs::symlink_metadata(part) {
+                      Ok(m) if m.file_attributes() & 0x400 == 0 => (),
+                      Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                      _ => return Err(ISOLATION.into()),
+                  }
+              }
+              Ok(())
+          }
+
+          fn read_config(path: &Path) -> Result<serde_json::Value, String> {
+              check_local(path)?;
+              let data = fs::read_to_string(path).map_err(|_| PACK)?;
+              serde_json::from_str(data.trim_start_matches('\u{feff}')).map_err(|_| PACK.into())
+          }
+
+          fn bootstrap(local: &Path, root: &Path) -> Result<(), String> {
+              let mut installed = local.join("STTApp");
+              for pointer in [installed.join("data-location.json"), local.join("oats/sttapp-local-install.json")] {
+                  check_local(&pointer)?;
+                  if pointer.try_exists().map_err(|_| PACK)? {
+                      installed = PathBuf::from(read_config(&pointer)?["data_root"].as_str().ok_or(PACK)?);
+                      break;
+                  }
+              }
+              let runtime = installed.join("runtime.json");
+              let config = read_config(&runtime)?;
+              let python = PathBuf::from(config["models"]["nemotron"]["python_executable"].as_str().ok_or(PACK)?);
+              check_local(&python)?;
+              let package = python.ancestors().nth(3).ok_or(PACK)?;
+              if package.parent() != Some(installed.join("packages").as_path())
+                  || python != package.join("sherpa-venv/Scripts/python.exe") || !python.is_file() {
+                  return Err(PACK.into());
+              }
+              let exe = env::current_exe().map_err(|_| PACK)?;
+              let script = exe.parent().ok_or(PACK)?.join("runtime").join(&REVISION[..12])
+                  .join("stt_lab/tools/setup_windows_live.py");
+              if !script.is_file() { return Err(PACK.into()); }
+              let status = Command::new(&python).args(["-I", "-B"]).arg(&script)
+                  .arg("--installed-runtime").arg(&runtime).arg("--preview-root").arg(root)
+                  .creation_flags(CREATE_NO_WINDOW).status().map_err(|_| PACK)?;
+              if !status.success() { return Err(PACK.into()); }
+              fs::OpenOptions::new().write(true).create_new(true).open(root.join("preview-version"))
+                  .and_then(|mut f| f.write_all(REVISION.as_bytes())).map_err(|_| ISOLATION)?;
+              Ok(())
+          }
+
+          pub fn prepare() -> Result<(), String> {
+              let local = dirs::data_local_dir().ok_or(ISOLATION)?;
+              let root = local.join("OatsLivePreview").join(&REVISION[..12]);
+              check_local(&root)?;
+              for name in ["OATS_DICTATION_RUNTIME", "PYTHONPATH", "PYTHONHOME"] { env::remove_var(name); }
+              for name in ["OATS_LOW_MEMORY", "PYTHONNOUSERSITE", "PYTHONDONTWRITEBYTECODE",
+                           "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"] { env::set_var(name, "1"); }
+              env::set_var("STTAPP_DATA_DIR", &root);
+              if !root.try_exists().map_err(|_| ISOLATION)? { bootstrap(&local, &root)?; }
+              for name in ["preview-version", "runtime.json", "meeting_minutes.sqlite"] {
+                  let file = root.join(name);
+                  check_local(&file)?;
+                  if !file.is_file() { return Err(ISOLATION.into()); }
+              }
+              if fs::read_to_string(root.join("preview-version")).map_err(|_| ISOLATION)? != REVISION {
+                  return Err(ISOLATION.into());
+              }
+              Ok(())
+          }
+
+          pub fn explain(reason: &str) {
+              let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+              let (message, title) = (wide(reason), wide("Oats Live Preview"));
+              unsafe { MessageBoxW(std::ptr::null_mut(), message.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR); }
+          }
+          """.replace("PREVIEW_REVISION", revision), encoding="utf-8")
+
+      - name: Build the web interface and unsigned preview EXE
+        working-directory: frontend
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Import-Module "$env:OATS_VS/Common7/Tools/Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $env:OATS_VS -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64' | Out-Null
+          Remove-Item -LiteralPath Env:WHISPER_DONT_GENERATE_BINDINGS -ErrorAction SilentlyContinue
+          if (Test-Path Env:OATS_UPDATER_PUBLIC_KEY) { throw 'A preview cannot be built with update credentials' }
+          pnpm exec tauri build --target x86_64-pc-windows-msvc --no-bundle -- --locked -j 2
+          if ($LASTEXITCODE) { throw 'Windows preview build failed' }
+          if (!(Test-Path -LiteralPath out/index.html -PathType Leaf)) { throw 'Missing frontend export' }
+
+      - name: Stage the portable app and test its exact Python source
+        shell: python
+        run: |
+          import ast
+          import hashlib
+          import os
+          from pathlib import Path
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+
+          revision = os.environ["GITHUB_SHA"]
+          dest = Path("windows-preview")
+          dest.mkdir()
+          native = Path("frontend/src-tauri")
+          binaries = native / "binaries"
+          target = Path(os.environ["CARGO_TARGET_DIR"]) / "x86_64-pc-windows-msvc/release"
+          shutil.copyfile(target / "xx.exe", dest / "Oats Live Preview.exe")
+          shutil.copyfile(binaries / "ffmpeg-x86_64-pc-windows-msvc.exe", dest / "ffmpeg.exe")
+          for name in ("onnxruntime.dll", "onnxruntime_providers_shared.dll", "onnxruntime-LICENSE.txt"):
+              shutil.copyfile(binaries / "onnxruntime" / name, dest / name)
+          for dll in (binaries / "msvc-runtime").glob("*.dll"):
+              shutil.copyfile(dll, dest / dll.name)
+          shutil.copytree(native / "resources/callhome", dest / "resources/callhome")
+          shutil.copytree(native / "templates", dest / "templates")
+          shutil.copyfile("LICENSE.md", dest / "LICENSE.md")
+          for relative in ("Oats Live Preview.exe", "ffmpeg.exe", "onnxruntime.dll", "vcruntime140.dll",
+                           "msvcp140.dll", "resources/callhome/ls_eend_callhome_step.onnx", "templates/daily_standup.json"):
+              assert (dest / relative).stat().st_size > 0, relative
+          subprocess.run([str((dest / "ffmpeg.exe").resolve()), "-version"], check=True)
+
+          source = Path("stt_lab")
+          lab = dest / "runtime" / revision[:12] / "stt_lab"
+          (lab / "tools").mkdir(parents=True)
+          shutil.copyfile(source / "models.json", lab / "models.json")
+          # Follow local setup imports so a new language helper travels with
+          # its caller. Leave unrelated installers and developer tools behind.
+          tools = {p.stem: p for p in (source / "tools").glob("*.py")}
+          pending = {"setup_windows_live"}
+          copied = set()
+          while pending:
+              module = pending.pop()
+              copied.add(module)
+              path = tools[module]
+              shutil.copyfile(path, lab / "tools" / path.name)
+              for node in ast.walk(ast.parse(path.read_text(encoding="utf-8-sig"))):
+                  if isinstance(node, ast.Import):
+                      imports = [alias.name for alias in node.names]
+                  elif isinstance(node, ast.ImportFrom):
+                      imports = [node.module or ""]
+                  else:
+                      continue
+                  pending.update(name for name in imports if name in tools and name not in copied)
+          for script in (source / "sttbench").rglob("*.py"):
+              out = lab / script.relative_to(source)
+              out.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copyfile(script, out)
+          assert (lab / "sttbench/live_stream.py").is_file()
+          subprocess.run([sys.executable, "-I", "-B", "scripts/stage-live-english.py",
+                          str(lab / "live-english")], check=True)
+          with tempfile.TemporaryDirectory() as scratch:
+              # The test tree contains only the staged modules plus fixtures.
+              staged = Path(scratch) / "stt_lab"
+              shutil.copytree(lab, staged)
+              (staged / "tests").mkdir()
+              test = staged / "tests/test_windows_live_setup.py"
+              shutil.copyfile(source / "tests" / test.name, test)
+              subprocess.run([sys.executable, "-I", "-B", test, "-v"], cwd=scratch, check=True)
+
+          (dest / "README.txt").write_text(f"""Oats Live Preview for Windows x64
+
+          This unsigned test build needs Oats already set up on this PC with
+          its Nemotron speech pack. You can use it offline without logging in.
+
+          1. Extract the whole ZIP to a new local folder.
+          2. Open Oats Live Preview.exe. The first launch checks the speech files.
+          3. With permission from everyone on the call, start a recording.
+             Select English for low-latency calls. Check both sides of the transcript.
+             Hindi and Hinglish use the multilingual model and can be slower.
+          4. Stop the recording and wait for the last words to appear.
+
+          Live English uses the bundled Apache-licensed Zipformer model.
+          The preview reuses your installed multilingual speech files and Python interpreter.
+          It keeps separate notes and recordings on this PC in
+          %LOCALAPPDATA%\\OatsLivePreview\\{revision[:12]}
+          Keep that folder if you want to keep your test recordings.
+          Dictation shortcuts and automatic updates are disabled in this preview.
+
+          If Windows blocks this test build, leave your protections on and ask
+          your administrator for help. This ZIP contains no installer.
+          """, encoding="utf-8")
+          (dest / "SOURCE-COMMIT.txt").write_text(revision + "\n", encoding="utf-8")
+          lines = []
+          for path in sorted(p for p in dest.rglob("*") if p.is_file()):
+              assert path.name not in {"runtime.json", "sttapp-local-install.json", "data-location.json"}
+              assert path.suffix.lower() not in {".ps1", ".sqlite", ".pdb", ".key", ".pem", ".pfx", ".nsi", ".msi"}
+              with path.open("rb") as f:
+                  digest = hashlib.file_digest(f, "sha256").hexdigest()
+              lines.append(f"{digest}  {path.relative_to(dest).as_posix()}\n")
+          (dest / "SHA256SUMS.txt").write_text("".join(lines), encoding="utf-8")
+
+      - name: Open the app with a synthetic preview database on the Windows runner
+        shell: python
+        run: |
+          from contextlib import closing
+          import json
+          import os
+          from pathlib import Path
+          import sqlite3
+          import subprocess
+          import time
+
+          if os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
+              raise RuntimeError("This smoke test requires a disposable GitHub runner")
+          if not any(next(Path(os.environ[key]).glob("Microsoft/EdgeWebView/Application/*/msedgewebview2.exe"), None)
+                     for key in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA")):
+              print("::warning::WebView2 is missing on this runner. Only packaging and setup tests ran.")
+              raise SystemExit(0)
+
+          # Never install Oats or download a speech pack for this smoke test.
+          # The synthetic setup tests above cover the first-run provisioning.
+          revision = os.environ["GITHUB_SHA"]
+          preview = Path(os.environ["LOCALAPPDATA"]) / "OatsLivePreview" / revision[:12]
+          preview.mkdir(parents=True, exist_ok=False)
+          (preview / "preview-version").write_text(revision, encoding="utf-8")
+          config = {"version": 1, "models": {}, "network_inference": False}
+          (preview / "runtime.json").write_text(json.dumps(config), encoding="utf-8")
+          database = preview / "meeting_minutes.sqlite"
+          with closing(sqlite3.connect(database)) as db:
+              db.execute("VACUUM")
+
+          app = Path("windows-preview/Oats Live Preview.exe").resolve()
+          trap = Path(os.environ["RUNNER_TEMP"]) / "must-remain-empty"
+          assert not trap.exists()
+          environment = {**os.environ, "STTAPP_DATA_DIR": str(trap)}
+          started = time.monotonic()
+          process = subprocess.Popen([str(app)], cwd=app.parent, env=environment)
+          try:
+              while time.monotonic() - started < 75:
+                  if process.poll() is not None:
+                      raise RuntimeError(f"Preview closed during startup with exit code {process.returncode}")
+                  if trap.exists():
+                      raise RuntimeError("The preview followed an inherited data directory")
+                  try:
+                      with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+                          rows = db.execute("SELECT success FROM _sqlx_migrations").fetchall()
+                      if rows and all(row[0] for row in rows) and time.monotonic() - started >= 15:
+                          print(f"Preview opened and applied {len(rows)} migrations to its own database.")
+                          break
+                  except sqlite3.OperationalError:
+                      pass
+                  time.sleep(1)
+              else:
+                  raise RuntimeError("The preview never initialized its own database")
+          finally:
+              if process.poll() is None:
+                  process.terminate()
+                  process.wait(timeout=15)
+
+      - name: Upload the portable Windows preview ZIP
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: Oats-Windows-x64-Live-Preview
+          path: windows-preview/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 6

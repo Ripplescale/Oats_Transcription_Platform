@@ -15,6 +15,8 @@ const FILES: &[(&str, &[u8])] = &[
     ("sttbench/cli.py", include_bytes!("../../../stt_lab/sttbench/cli.py")),
     ("sttbench/execution.py", include_bytes!("../../../stt_lab/sttbench/execution.py")),
     ("sttbench/local_worker.py", include_bytes!("../../../stt_lab/sttbench/local_worker.py")),
+    ("sttbench/live_stream.py", include_bytes!("../../../stt_lab/sttbench/live_stream.py")),
+    ("sttbench/live_english.py", include_bytes!("../../../stt_lab/sttbench/live_english.py")),
     ("sttbench/live_speakers.py", include_bytes!("../../../stt_lab/sttbench/live_speakers.py")),
     ("sttbench/recording_language.py", include_bytes!("../../../stt_lab/sttbench/recording_language.py")),
     ("sttbench/call_names.py", include_bytes!("../../../stt_lab/sttbench/call_names.py")),

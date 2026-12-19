@@ -1,0 +1,247 @@
+"""Incremental live call tests. No model, microphone, or external audio needed."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+import wave
+
+import numpy as np
+
+from sttbench import live_stream, local_worker as worker
+from sttbench.manifest import file_digest, read_json, write_json
+
+RATE = live_stream.RATE
+
+
+class _Stream:
+    def __init__(self):
+        self.ready = 0
+        self.words = []
+        self.finished = False
+
+    def set_option(self, key, value):
+        self.option = (key, value)
+
+    def accept_waveform(self, rate, pcm):
+        assert rate == RATE and not self.finished
+        self.ready += 1
+        if abs(pcm).max() > .006:
+            self.words.append("left" if pcm.mean() < 0 else "right")
+
+    def input_finished(self):
+        assert not self.finished
+        self.finished = True
+
+
+class _Recognizer:
+    def __init__(self):
+        self.batches = []
+        self.streams = []
+
+    def create_stream(self):
+        stream = _Stream()
+        self.streams.append(stream)
+        return stream
+
+    @staticmethod
+    def is_ready(stream):
+        return stream.ready > 0
+
+    def decode_streams(self, streams):
+        self.batches.append(len(streams))
+        for stream in streams:
+            self.decode_stream(stream)
+
+    @staticmethod
+    def decode_stream(stream):
+        stream.ready -= 1
+
+    @staticmethod
+    def get_result(stream):
+        assert not stream.ready
+        return " ".join(stream.words)
+
+
+class StreamingTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.session = self.root / "session"
+        self.session.mkdir()
+        write_json(self.session / "session.json", {"session_id": "test"})
+        self.journal = self.session / "timeline.jsonl"
+        self.journal.touch()
+        self.job = self.root / "job"
+        self.job.mkdir()
+        self.request = self.job / "request.json"
+        self.args = {"job_id": "call", "session_dir": str(self.session), "language_mode": "english",
+                     "profile": "nemotron-20", "workflow_role": "live-final"}
+        write_json(self.request, self.args)
+        self.config = self.root / "runtime.json"
+        entry = {"source_revision": "560ms-int8-2026-06-11"}
+        self.runtime = {"models": {"nemotron": {"backend": "sherpa_onnx", "threads": 4,
+                                               "languages": {"ja": entry, "de": entry}}},
+                        "registry_path": str(Path(__file__).resolve().parents[1] / "models.json")}
+        write_json(self.config, self.runtime)
+        self.model = _Recognizer()
+        self.loaded = 0
+
+        def create(**kwargs):
+            self.loaded += 1
+            self.assertEqual(kwargs["provider"], "cpu")
+            self.assertIn(kwargs["num_threads"], [1, 2])
+            return self.model
+
+        fake = SimpleNamespace(OnlineRecognizer=SimpleNamespace(from_transducer=create))
+        for ctx in [patch.dict("sys.modules", {"sherpa_onnx": fake}),
+                    patch.object(live_stream.importlib.metadata, "version", return_value=live_stream.VERSION),
+                    patch.object(live_stream, "verify_assets", return_value={"files": {}}),
+                    patch.object(worker, "disable_network"), patch.object(worker, "parent_alive", return_value=True)]:
+            ctx.start()
+            self.addCleanup(ctx.stop)
+
+    def append(self, *rows):
+        with self.journal.open("a", encoding="utf-8") as out:
+            for row in rows:
+                out.write(json.dumps(row) + "\n")
+
+    def chunk(self, name, seq, level=800, samples=RATE, start=None):
+        path = self.session / f"{name}-{seq}.wav"
+        with wave.open(str(path), "wb") as dest:
+            dest.setparams((1, 2, RATE, 0, "NONE", ""))
+            dest.writeframes(np.full(samples, level, dtype="<i2").tobytes())
+        start = seq if start is None else start
+        self.append({"kind": "audio_chunk", "sequence": seq, "file": path.name, "track": name,
+                     "sample_count": samples, "sample_rate": RATE, "sha256": file_digest(path),
+                     "start_seconds": start, "end_seconds": start + samples / RATE})
+        return path
+
+    def finalize(self, duration):
+        self.append({"kind": "capture_stopped", "at_seconds": duration}, {"kind": "capture_finalized"})
+
+    def process(self, wait=None, expected="complete"):
+        with patch.object(worker.time, "sleep", side_effect=wait or self.unexpected_wait):
+            result = worker.run(self.config, self.request)
+        self.assertEqual(result["state"], expected, result.get("error"))
+        self.assertNotIn("live_partials", read_json(self.job / "status.json"))
+        return result
+
+    def unexpected_wait(self, seconds):
+        self.fail("Worker waited for more audio after finalization")
+
+    def test_48khz_streaming_filter_preserves_timing_and_rejects_aliasing(self):
+        from scipy.signal import resample_poly
+        rng = np.random.default_rng(84)
+        for count in (1, 2, 30, 61, 47999, 48000, 48101):
+            audio = rng.uniform(-1, 1, count).astype(np.float32)
+            np.testing.assert_allclose(live_stream.decimate_48k(audio),
+                                       resample_poly(audio, 1, 3), rtol=0, atol=1e-6)
+        tone = np.sin(np.arange(48000) * 2 * np.pi * 14000 / 48000)
+        self.assertLess(np.max(np.abs(live_stream.decimate_48k(tone)[20:-20])), .003)
+
+    def test_language_prompts_and_fixed_versions(self):
+        for language, prompt in [("english", "en-US"), ("hindi", "hi-IN"), ("hinglish", "auto"), ("de", "de-DE")]:
+            args = {**self.args, "language_mode": language}
+            self.assertTrue(worker.streaming_request(self.runtime, args))
+            spec, runtime = worker.job_model(self.runtime, args)
+            self.assertEqual(spec["language_prompts"][language], prompt)
+            self.assertNotIn("languages", runtime)
+            self.assertFalse(worker.streaming_request(self.runtime, {**args, "workflow_role": "final"}))
+        self.runtime["models"]["nemotron"]["languages"]["ja"]["source_revision"] = "unknown"
+        self.assertFalse(worker.streaming_request(self.runtime, self.args))
+        with self.assertRaisesRegex(ValueError, "does not serve"):
+            worker.job_model(self.runtime, self.args)
+
+    def test_preview_english_is_opt_in_and_never_changes_saved_versions(self):
+        from sttbench import live_english
+        runtime = {**self.runtime, "preview_english_path": str(self.root)}
+        spec, options = worker.job_model(runtime, self.args)
+        self.assertEqual(spec["id"], "zipformer")
+        self.assertEqual(options["threads"], 1)
+        self.assertEqual(options["sha256"], live_english.HASHES)
+        self.assertEqual(worker.job_model(runtime, {**self.args, "language_mode": "hindi"})[0]["id"], "nemotron")
+        self.assertEqual(worker.job_model(runtime, {**self.args, "language_mode": "de",
+                                                    "workflow_role": "final"})[0]["id"], "nemotron")
+        with self.assertRaises((FileNotFoundError, ValueError)):
+            live_english.verify(self.root)
+
+    def test_shared_model_and_separate_live_and_durable_words(self):
+        for i in range(2):
+            self.chunk("microphone", i, 800)
+            self.chunk("system", i, -900)
+        def wait(_):
+            progress = read_json(self.job / "live-progress.json")
+            status = read_json(self.job / "status.json")
+            self.assertEqual(progress["stream_id"], status["stream_id"])
+            self.assertEqual(progress["segments_revision"], status["segments_revision"])
+            self.assertEqual(status["segments"], [])
+            self.assertEqual({s["text"] for s in progress["live_partials"]}, {"left left", "right right"})
+            self.assertTrue(all(s["provisional"] for s in progress["live_partials"]))
+            self.finalize(2)
+        result = self.process(wait)
+        self.assertEqual(self.loaded, 1)
+        self.assertEqual(len(self.model.streams), 2)
+        self.assertTrue(self.model.batches)
+        self.assertTrue(all(s.finished and s.option == ("language", "en-US") for s in self.model.streams))
+        self.assertEqual(result["cursors"], {"microphone": 2, "system": 2})
+        self.assertEqual(result["backlog_seconds"], 0)
+        for segment in result["segments"]:
+            name = segment["source_track"]
+            self.assertNotIn("provisional", segment)
+            self.assertEqual(segment["text"], "left left" if name == "system" else "right right")
+            path = self.job / "windows" / f"{name}-0.wav"
+            self.assertEqual(segment["audio_provenance"]["audio_sha256"], file_digest(path))
+            self.assertEqual(len(segment["audio_provenance"]["source_chunks"]), 2)
+            with wave.open(str(path)) as wav:
+                self.assertEqual(wav.getnframes(), RATE * 2)
+
+    def test_resume_replays_only_open_words_with_a_fresh_stream(self):
+        self.chunk("microphone", 0)
+        self.chunk("microphone", 1, 0)
+        self.chunk("microphone", 2, -900)
+        first = self.process(lambda _: (self.job / "stop.request").touch(), "stopped")
+        self.assertEqual(first["cursors"], {"microphone": 2})
+        self.assertEqual(len(first["segments"]), 1)
+        self.assertEqual(first["segments"][0]["text"], "right")
+        (self.job / "stop.request").rename(self.job / "handled-stop")
+        self.chunk("microphone", 3, -900, RATE // 2)
+        self.finalize(3.5)
+        second = self.process()
+        self.assertNotEqual(first["stream_id"], second["stream_id"])
+        self.assertEqual(first["segments"][0], second["segments"][0])
+        self.assertEqual([row["text"] for row in second["segments"]], ["right", "left left"])
+        self.assertEqual(second["cursors"], {"microphone": 3.5})
+        self.assertEqual(len({s["id"] for s in second["segments"]}), 2)
+
+    def test_nonstop_speech_is_bounded_and_saves_short_tail(self):
+        for seq in range(21):
+            self.chunk("system", seq)
+        self.finalize(21)
+        result = self.process()
+        self.assertEqual([(s["start_seconds"], s["end_seconds"]) for s in result["segments"]], [(0, 20), (20, 21)])
+        self.assertEqual(sum(len(s["text"].split()) for s in result["segments"]), 21)
+
+    def test_silence_gaps_and_corrupt_audio(self):
+        self.chunk("microphone", 0, 0)
+        self.chunk("microphone", 1, 0, start=2)
+        self.finalize(3)
+        result = self.process()
+        self.assertFalse(self.model.streams)
+        self.assertEqual(result["segments"][0]["text"], "")
+        self.assertEqual(result["segments"][0]["audio_provenance"]["uncovered_seconds"], 1)
+
+    def test_integrity_failure_never_slips_into_the_final_transcript(self):
+        self.chunk("system", 0).write_bytes(b"wrong")
+        self.finalize(1)
+        result = self.process(expected="failed")
+        self.assertIn("digest", result["error"])
+        self.assertFalse(result["segments"])
+
+    def test_empty_recording(self):
+        self.finalize(0)
+        self.assertEqual(self.process()["segments"], [])

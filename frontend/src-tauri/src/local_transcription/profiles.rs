@@ -18,7 +18,18 @@ pub(super) const PROFILES: &[Profile] = &[
     },
 ];
 
+// The stored language map still selects the same model for saved recordings.
+// This additional profile shares the verified multilingual weights and uses
+// one persistent stream per track instead of one model per speaker.
+const STREAMING: Profile = Profile {
+    id: "nemotron-live", model: "nemotron",
+    languages: &["english", "hindi", "hinglish",
+                 "ar", "bg", "cs", "da", "de", "es", "et", "fi", "fr", "hr", "hu", "it", "ja",
+                 "ko", "nb", "nl", "pl", "pt", "ro", "ru", "sk", "sv", "tr", "uk", "vi", "zh"],
+};
+
 pub(super) fn profile_for(id: &str) -> Result<&'static Profile, String> {
+    if id == STREAMING.id { return Ok(&STREAMING); }
     let canonical = match id { "trelis-auto" | "trelis-5" | "trelis-10" => "trelis-20", _ => id };
     PROFILES.iter().find(|profile| profile.id == canonical)
         .ok_or_else(|| format!("Transcription profile {id} is unavailable for new or resumed jobs"))
@@ -26,7 +37,8 @@ pub(super) fn profile_for(id: &str) -> Result<&'static Profile, String> {
 
 impl Profile {
     pub fn validate_language(&self, language: &str) -> Result<(), String> {
-        if self.languages.contains(&language) { Ok(()) }
+        if self.languages.contains(&language)
+            || (self.model == "nemotron" && STREAMING.languages.contains(&language)) { Ok(()) }
         else { Err(format!("{} does not support the selected language {language}", self.id)) }
     }
 
@@ -36,6 +48,9 @@ impl Profile {
     }
 
     pub fn language_available(&self, config: &Value, language: &str) -> bool {
+        if self.id == "nemotron-20" && !self.languages.contains(&language) {
+            return STREAMING.language_available(config, language);
+        }
         let model = &config["models"][self.model];
         let runtime_ready = [self.python(config), config["python_executable"].as_str(), config["worker_script"].as_str(), config["registry_path"].as_str()]
             .into_iter().all(|path| path.is_some_and(|p| Path::new(p).is_absolute() && Path::new(p).is_file()));
@@ -44,7 +59,16 @@ impl Profile {
             return model["artifact_path"].as_str().is_some_and(|p| Path::new(p).exists());
         }
         if model["backend"] != "sherpa_onnx" { return false; }
-        let pack = &model["languages"][language];
+        let packs = &model["languages"];
+        let mut pack = &packs[language];
+        if self.id == STREAMING.id {
+            if matches!(language, "english" | "hindi" | "hinglish") {
+                // The Japanese and Spanish installation entries both describe
+                // the same complete multilingual export, with per-stream prompts.
+                pack = packs.get("ja").or_else(|| packs.get("es")).unwrap_or(&Value::Null);
+            }
+            if pack["source_revision"] != "560ms-int8-2026-06-11" { return false; }
+        }
         let Some(root) = pack["artifact_path"].as_str().map(Path::new).filter(|p| p.is_absolute()) else { return false; };
         let Ok(root) = root.canonicalize() else { return false; };
         let keys: &[&str] = if self.model == "nemotron" { &["encoder", "decoder", "joiner", "tokens"] } else { &["model", "tokens"] };
@@ -74,17 +98,23 @@ impl Profile {
         let can_preview = self.supports_live(config);
         let installed: Vec<_> = self.languages.iter().copied()
             .filter(|language| supported && (!automatic || can_preview) && self.language_available(config, language)).collect();
-        let available = !installed.is_empty();
+        let streaming: Vec<_> = STREAMING.languages.iter().copied()
+            .filter(|language| supported && self.id == "nemotron-20" && STREAMING.language_available(config, language))
+            .collect();
+        let available = !installed.is_empty() || !streaming.is_empty();
         let live = available && can_preview;
         let reason = if !supported { "Install or update the local STT runtime for this window length".to_owned() }
             else if automatic && !can_preview { "Automatic live Trelis requires a compatible local runtime.".to_owned() }
             else if !available { "Install the local runtime and selected language model".to_owned() }
             else if automatic { "Live Trelis uses two 5-second windows, then 10-second windows.".to_owned() }
+            else if !streaming.is_empty() { "Live speech uses one shared model with separate microphone and computer audio streams.".to_owned() }
             else if live { format!("Buffered previews use {seconds}-second audio windows plus processing time") }
             else if self.model == "trelis" { "Post-recording transcription is available. Live previews require a compatible local runtime.".to_owned() }
             else { "Transcribes the finalized recording in the selected language".to_owned() };
         json!({"id":id,"model":self.model,"chunk_seconds":seconds,"available":available,
-            "reason":reason,"language_modes":self.languages,"available_language_modes":installed,
+            "reason":reason,"language_modes":self.languages,"available_language_modes":installed,"streaming_language_modes":streaming,
+            "preview_english":self.model == "nemotron" && config["preview_english_path"]
+                .as_str().is_some_and(|path| Path::new(path).join("tokens.txt").is_file()),
             "live_qualified":false,"backend":config["models"][self.model]["backend"],
             "live_replay_supported":live,"recommended_timing":if live {"during-recording"} else {"after-recording"}})
     }
@@ -148,6 +178,18 @@ mod tests {
         }
         let info = profile.description(&config, "nemotron-20", 20, true);
         assert_eq!(info["available_language_modes"], json!(["ja"]));
+        let stream = profile_for("nemotron-live").unwrap();
+        assert!(!stream.language_available(&config, "english"));
+        config["models"]["nemotron"]["languages"]["ja"]["source_revision"] = json!("560ms-int8-2026-06-11");
+        for language in ["english", "hindi", "hinglish", "ja"] {
+            assert!(stream.language_available(&config, language));
+        }
+        assert!(!stream.language_available(&config, "ta"));
+        assert!(!stream.language_available(&config, "auto"));
+        assert!(profile.language_available(&config, "english"));
+        let live = profile.description(&config, "nemotron-20", 20, true);
+        assert_eq!(live["streaming_language_modes"], json!(["english","hindi","hinglish","ja"]));
+        assert_eq!(live["available_language_modes"], json!(["ja"]));
         assert_eq!(info["live_replay_supported"], true);
         assert_eq!(info["recommended_timing"], "during-recording");
         config["models"]["nemotron"]["python_executable"] = json!(root.path().join("missing"));

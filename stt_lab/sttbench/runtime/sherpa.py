@@ -15,8 +15,11 @@ ROLES = {"nemotron": ("encoder", "decoder", "joiner", "tokens"),
 
 
 def verify_assets(model: str, config: dict) -> dict:
+    return verify_files(model, config, ROLES[model])
+
+
+def verify_files(model: str, config: dict, roles: tuple[str, ...]) -> dict:
     root = local_path(config["artifact_path"]).resolve(strict=True)
-    roles = ROLES[model]
     if not root.is_dir() or set(config["files"]) != set(roles) or set(config["sha256"]) != set(roles):
         raise ValueError(f"Incomplete {model} model files or checksums")
     files = {}

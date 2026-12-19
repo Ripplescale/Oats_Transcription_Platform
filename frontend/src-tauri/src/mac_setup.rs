@@ -28,7 +28,9 @@ pub(crate) fn mac_setup_status(window: tauri::WebviewWindow) -> Result<Option<St
     let available = |model: &str| profiles.iter().any(|p| p["model"] == model && p["available"] == true);
     Ok(Some(Status {
         running: state.0,
-        ready: available("trelis"),
+        ready: available("trelis") && profiles.iter().any(|p| p["id"] == "nemotron-20"
+            && (option_env!("NEXT_PUBLIC_OATS_LIVE_PREVIEW") != Some("1") || p["preview_english"] == true)
+            && p["streaming_language_modes"].as_array().is_some_and(|langs| langs.iter().any(|lang| lang == "english"))),
         multilingual: available("nemotron") && available("indicconformer"),
         error: state.1,
     }))

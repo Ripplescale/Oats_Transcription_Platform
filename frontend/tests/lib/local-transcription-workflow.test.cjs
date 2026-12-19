@@ -21,6 +21,83 @@ const second = { session_id: 'session-two', session_dir: 'C:\\STTApp\\recordings
 const third = { session_id: 'session-three', session_dir: 'C:\\STTApp\\recordings\\three' };
 const segment = (id = 'synthetic-one', text = 'मीरा ने seven notebooks कहा') => ({ id, text, source_track: 'system', start_seconds: 0, end_seconds: 20 });
 
+const streaming = { id: 'nemotron-20', available: true, live_replay_supported: true,
+  recommended_timing: 'during-recording', streaming_language_modes: ['english', 'hindi', 'hinglish', 'ja'] };
+
+test('live speech shares the installed multilingual pack and keeps saved settings', async () => {
+  for (const languageMode of streaming.streaming_language_modes) {
+    const f = fixture();
+    f.workflow.configureProfiles([streaming]);
+    f.workflow.setPreferences({languageMode, trelisChunkProfile: 'trelis-5'});
+    await f.workflow.captureStarted(capture);
+    const live = f.live();
+    assert.equal(live.job.profile, 'nemotron-20');
+    assert.equal(live.preferences.languageMode, languageMode);
+    assert.equal(f.workflow.state.preferences.profile, languageMode === 'ja' ? 'nemotron-20' : 'trelis-5');
+    assert.equal(live.preferences.streaming, true);
+    assert.equal(f.count('start_local_transcription'), 1);
+  }
+});
+
+test('an unavailable language or missing streaming capability keeps its original route', () => {
+  const f = fixture();
+  for (const overrides of [{available:false}, {streaming_language_modes:[]},
+    {streaming_language_modes:undefined}, {live_replay_supported:false}, {recommended_timing:'after-recording'}]) {
+    f.workflow.configureProfiles([{...streaming, ...overrides}]);
+    assert.equal(f.workflow.nextRecordingPreferences().profile, 'trelis-auto');
+  }
+});
+
+test('lightweight live polls reject stale previews and fetch saved history only on a revision', async () => {
+  const f = fixture();
+  f.workflow.configureProfiles([streaming]);
+  await f.workflow.captureStarted(capture);
+  const live = f.live();
+  const phrase = {...segment('active', 'now'), provisional: true};
+  f.status(live, {stream_id:'current', segments_revision:0, processed_audio_seconds:0});
+  await f.workflow.refreshLiveWords();
+  assert.equal(live.job.stream_id, 'current');
+  const original = f.count('get_local_transcription_status');
+  const imports = f.count('import_local_transcription');
+  f.status(live, {progress:{stream_id:'stale', live_partials:[phrase]}});
+  await f.workflow.refreshLiveWords();
+  assert.equal(live.job.live_partials, undefined);
+  f.status(live, {progress:{stream_id:'current', processed_audio_seconds:2, live_partials:[phrase]}});
+  await f.workflow.refreshLiveWords();
+  assert.equal(live.job.live_partials[0].text, 'now');
+  assert.equal(f.count('get_local_transcription_status'), original);
+  assert.equal(f.count('import_local_transcription'), imports);
+  await f.workflow.tick();
+  assert.equal(live.job.live_partials[0].text, 'now');
+  assert.equal(live.job.processed_audio_seconds, 2);
+  f.status(live, {segments_revision:1, segments:[segment('active','now done')], progress:{live_partials:[]}});
+  await f.workflow.refreshLiveWords();
+  assert.equal(live.job.live_partials, undefined);
+  assert.equal(live.job.segments[0].text, 'now done');
+  assert.equal(f.count('import_local_transcription'), imports + 1);
+});
+
+test('changing provisional words are replaced, never counted as saved segments', async () => {
+  const f = fixture();
+  f.workflow.configureProfiles([streaming]);
+  await f.workflow.captureStarted(capture);
+  const live = f.live();
+  const phrase = {...segment('unfinished', 'one'), provisional: true};
+  f.status(live, {segments_revision:0, live_partials:[phrase]});
+  await f.workflow.tick();
+  const start = f.count('import_local_transcription');
+  f.status(live, {live_partials:[{...phrase,text:'one two'}]});
+  await f.workflow.tick();
+  assert.equal(live.job.live_partials[0].text, 'one two');
+  assert.equal(live.job.segments.length, 0);
+  assert.equal(f.count('import_local_transcription'), start);
+  f.status(live, {state:'complete', segments_revision:1, segments:[segment('finished','one two three')]});
+  await f.workflow.tick();
+  assert.equal(live.job.live_partials, undefined);
+  assert.equal(live.job.segments.length, 1);
+  assert.equal(f.count('import_local_transcription'), start + 1);
+});
+
 test('same-count context recovery revision reimports the selected text and survives reload', async () => {
   const f = fixture(); await f.workflow.captureStarted(capture);
   const live = f.live();
@@ -120,6 +197,11 @@ function fixture(previous) {
         }
         if (startGate) await startGate;
         return clone(job);
+      }
+      if (command === 'get_local_live_progress') {
+        const snapshot = jobs.get(args.jobId);
+        if (snapshot.stream_id !== args.streamId) return null;
+        return clone({...snapshot, ...snapshot.progress});
       }
       if (command === 'get_local_transcription_status') {
         assert.ok(jobs.has(args.jobId), `unknown synthetic job ${args.jobId}`);

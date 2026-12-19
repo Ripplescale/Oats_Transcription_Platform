@@ -127,20 +127,23 @@ def provision(root: Path, include_languages: bool, apple_silicon: bool) -> None:
     print("Preparing English, Hindi and Hinglish", flush=True)
     trelis = model_assets.fetch("trelis", lab_root=root / "lab")
     models["trelis"] = trelis_config(trelis["artifact_path"])
+    print("Preparing live speech recognition", flush=True)
+    assets = root / "lab" / "models"
+    models["nemotron"] = {"backend": "sherpa_onnx", "threads": 2,
+                          "languages": install_nemotron(assets)}
     if include_languages:
-        print("Preparing Nemotron and IndicConformer", flush=True)
-        assets = root / "lab" / "models"
-        nemotron = install_nemotron(assets)
+        print("Preparing IndicConformer", flush=True)
         indic = multilingual.stage_indic(None, assets / multilingual.INDIC_REVISION)
-        for name, languages in (("nemotron", nemotron), ("indicconformer", indic)):
-            models[name] = {"backend": "sherpa_onnx", "threads": 4, "languages": languages}
+        models["indicconformer"] = {"backend": "sherpa_onnx", "threads": 4, "languages": indic}
     config = {**previous, "version": 1, **worker.install_worker_source(root),
               "python_executable": sys.executable, "models": models,
               "speech_gate": worker.install_speech_gate(root, download=True),
               "summaries_enabled": False, "network_inference": False}
+    from sttbench.live_english import install_if_bundled
+    install_if_bundled(TOOLS.parent, root, config)
     disable_network()
     smoke_test(config, root)
-    # Keep the existing Intel CPU timing. Apple silicon can use the live worker.
+    # Preserve compatibility for saved Trelis jobs. New calls use Nemotron on both architectures.
     config["models"]["trelis"]["mac_live_ready"] = apple_silicon
     candidate = root / "runtime" / f"candidate-{digest(config)[:16]}.json"
     if not candidate.exists():
@@ -154,7 +157,7 @@ def provision(root: Path, include_languages: bool, apple_silicon: bool) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-root", type=Path, default=Path.home() / "Library/Application Support/STTApp")
-    parser.add_argument("--multilingual", action="store_true", help="Also install Nemotron and IndicConformer.")
+    parser.add_argument("--multilingual", action="store_true", help="Also install IndicConformer.")
     parser.add_argument("--check-dependencies", action="store_true", help="Check the runtime without downloading models.")
     parser.add_argument("--in-venv", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()

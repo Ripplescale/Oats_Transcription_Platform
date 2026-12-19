@@ -39,7 +39,8 @@ fn matches_runtime(startup: &Value, job: &Value) -> bool {
 
 impl Startup {
     pub(super) fn prepare(current_config: &Path) -> Result<Option<Self>, String> {
-        if !current_config.is_file() || !supports(&read(current_config)?) {
+        if !current_config.is_file() || !supports(&read(current_config)?)
+            || crate::live_transcription::streaming_speech_installed() {
             return Ok(None);
         }
         let parent = current_config.parent().ok_or("Missing local ASR directory")?;

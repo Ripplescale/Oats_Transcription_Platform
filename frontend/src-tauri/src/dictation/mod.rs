@@ -526,7 +526,7 @@ pub fn start(app: &tauri::AppHandle) {
         tokio::time::sleep(Duration::from_secs(2)).await;
         if preparation.0.closing.load(Ordering::Acquire) { return; }
         // Defer both the hidden WebView and the model on smaller PCs.
-        if cfg!(windows) && crate::memory_mode() == Mode::Preload {
+        if cfg!(windows) && crate::memory_mode() == Mode::Preload && !crate::live_transcription::streaming_speech_installed() {
             let overlay = preparation.clone();
             let _ = preparation.0.app.run_on_main_thread(move || {
                 if let Err(error) = overlay.prepare_overlay() { log::debug!("Dictation indicator preparation: {error}"); }

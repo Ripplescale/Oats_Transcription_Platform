@@ -12,6 +12,10 @@ on:
       - 'stt_lab/tools/*.txt'
       - 'scripts/prepare-macos.sh'
       - 'scripts/check-macos-speech.sh'
+      - 'scripts/stage-live-english.py'
+      - 'scripts/qualify-live-call.py'
+      - 'scripts/verify-macos.sh'
+      - '.github/workflows/oats-macos.yml'
 permissions:
   contents: read
 concurrency:
@@ -60,6 +64,7 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: '15.0'
       CMAKE_POLICY_VERSION_MINIMUM: '3.5'
       NEXT_TELEMETRY_DISABLED: '1'
+      NEXT_PUBLIC_OATS_LIVE_PREVIEW: '1'
       CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -84,7 +89,9 @@ jobs:
           key: mac-${{ matrix.arch }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
           restore-keys: mac-${{ matrix.arch }}-${{ hashFiles('Cargo.lock') }}-
       - name: Stage private Python and speech installer
-        run: bash scripts/prepare-macos.sh
+        run: |
+          bash scripts/prepare-macos.sh
+          python3 -I -B scripts/stage-live-english.py frontend/src-tauri/binaries/mac-setup/stt_lab/live-english
       - name: Verify Python and speech dependencies
         id: speech
         continue-on-error: true
@@ -105,6 +112,7 @@ jobs:
           lipo "$app/Contents/MacOS/$exe" -verify_arch "${{ matrix.arch }}"
           lipo "$app/Contents/MacOS/ffmpeg" -verify_arch "${{ matrix.arch }}"
           test -s "$app/Contents/Resources/mac-setup/python.tar.gz"
+          test -s "$app/Contents/Resources/mac-setup/stt_lab/live-english/NOTICE.txt"
           test -s "$app/Contents/Resources/mac-setup/stt_lab/tools/setup_macos.py"
           codesign --verify --deep --strict "$app"
           mkdir preview

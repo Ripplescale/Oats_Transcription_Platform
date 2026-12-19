@@ -1,0 +1,173 @@
+"""Incremental offline inference. Each meeting has one model and two isolated streams.
+
+Only closed utterances are durable transcript segments. A crash discards the
+decoder state and replays the current utterance from its last committed cursor.
+"""
+from __future__ import annotations
+
+from functools import lru_cache
+import importlib.metadata
+from pathlib import Path
+import wave
+
+from sttbench.manifest import file_digest
+from sttbench.runtime.sherpa import VERSION, verify_assets
+
+RATE = 16000
+MAX_SECONDS = 20
+# Wait for a short pause to avoid cutting through words. Bound a monologue,
+# including the amount which would need replay after an interrupted job.
+PAUSE_SECONDS = .72
+FLUSH_SECONDS = .96
+
+
+@lru_cache(maxsize=1)
+def _filter_48k():
+    import numpy as np
+    # The 1:3 low-pass prototype used by resample_poly (61 taps, beta=5).
+    # Avoid importing scipy.signal on the latency-sensitive first 48 kHz frame.
+    kernel = np.sinc(np.arange(-30, 31) / 3) * np.kaiser(61, 5)
+    return (kernel / kernel.sum()).astype(np.float32)
+
+
+def decimate_48k(pcm):
+    import numpy as np
+    return np.convolve(pcm, _filter_48k(), mode="full")[30:30 + len(pcm):3]
+
+
+class Decoder:
+    """The model is loaded exactly once. Stream state is never shared across tracks."""
+
+    def __init__(self, spec, config):
+        self.engine = spec["id"]
+        if (self.engine not in ("nemotron", "zipformer") or config["backend"] != "sherpa_onnx"
+                or config.get("device", "cpu") != "cpu"):
+            raise ValueError("Live transcription needs a supported local CPU model")
+        if importlib.metadata.version("sherpa-onnx") != VERSION:
+            raise ValueError(f"Live transcription requires sherpa-onnx=={VERSION}")
+        import sherpa_onnx
+        if self.engine == "zipformer":
+            from sttbench.live_english import verify
+            verified = verify(config["artifact_path"])
+        else:
+            verified = verify_assets("nemotron", config)
+        self.language = spec["decoding"]["language"]
+        self.prompt = spec["language_prompts"][self.language]
+        self.recognizer = sherpa_onnx.OnlineRecognizer.from_transducer(
+            **verified["files"], provider="cpu", num_threads=config["threads"],
+            model_type="zipformer2" if self.engine == "zipformer" else "",
+            enable_endpoint_detection=False)
+
+    def create_stream(self):
+        stream = self.recognizer.create_stream()
+        if self.engine == "nemotron":
+            stream.set_option("language", self.prompt)
+        return stream
+
+    def decode(self, tracks, keep_running):
+        model = self.recognizer
+        streams = [track.stream for track in tracks if track.stream is not None]
+        while ready := [s for s in streams if model.is_ready(s)]:
+            if not keep_running():
+                return False
+            if len(ready) == 1:
+                model.decode_stream(ready[0])
+            else:
+                model.decode_streams(ready)
+        for track in tracks:
+            if track.stream is not None:
+                track.text = model.get_result(track.stream).strip()
+                if self.engine == "zipformer" and track.text:
+                    # LibriSpeech tokens are upper-case. Use sentence case on
+                    # screen without fabricating punctuation or new words.
+                    track.text = track.text.capitalize()
+        return True
+
+
+class Track:
+    def __init__(self, name, start):
+        self.name = name
+        self.start = self.end = start
+        self.stream = None
+        self.text = ""
+        self.source = {}
+        self.pcm = bytearray()
+        self.uncovered = self.overlaps = self.active = self.trailing = 0
+        self.closing = False
+        self.nonzero = False
+        self.inference_seconds = 0.0
+
+    def feed(self, decoder, end, block):
+        """Accept at most one second of already verified and resampled mono audio."""
+        import numpy as np
+        values, covered, bindings, overlaps = block
+        pcm = np.clip(np.rint(values * 32768), -32768, 32767).astype("<i2")
+        self.pcm.extend(pcm.tobytes())
+        self.uncovered += int((~covered).sum())
+        self.overlaps += overlaps
+        for row in bindings:
+            if self.source.setdefault(row["sequence"], row) != row:
+                raise ValueError("A committed audio chunk changed during live transcription")
+        for offset in range(0, len(values), 320):
+            frame = values[offset:offset + 320]
+            if float(np.sqrt(np.mean(frame ** 2))) > .006:
+                self.active += 1
+                self.trailing = 0
+            else:
+                self.trailing += len(frame)
+        self.end = end
+        signal = bool(pcm.any())
+        self.nonzero |= signal
+        # An all-zero leading interval carries no speaker information. Always
+        # deliver silence after speech so that the decoder can finish its words.
+        if self.stream is None and signal:
+            self.stream = decoder.create_stream()
+        if self.stream is not None:
+            self.stream.accept_waveform(RATE, pcm.astype(np.float32) / 32768)
+        if (self.end - self.start >= MAX_SECONDS - .5 / RATE
+                or (self.active and self.trailing >= PAUSE_SECONDS * RATE and self.end - self.start >= 2)):
+            self.close()
+
+    def close(self):
+        if self.closing:
+            return
+        self.closing = True
+        if self.stream is not None:
+            import numpy as np
+            # Supply the remaining lookahead exactly once, even on a short tail.
+            count = max(0, round(FLUSH_SECONDS * RATE) - self.trailing)
+            if count:
+                self.stream.accept_waveform(RATE, np.zeros(count, dtype=np.float32))
+            self.stream.input_finished()
+
+    def visible_text(self):
+        return "" if self.name == "microphone" and not self.active else self.text
+
+    def partial(self, job_id):
+        return {"id": f"{job_id}-{self.name}-{round(self.start * RATE)}",
+                "source_track": self.name, "start_seconds": self.start, "end_seconds": self.end,
+                "text": self.visible_text(), "provisional": True}
+
+    def finish(self, decoder, job):
+        """Write only the normalized human audio. Decoder padding is not saved."""
+        if not self.closing or self.end <= self.start:
+            raise ValueError("A live segment needs a complete positive time range")
+        target = Path(job) / "windows" / f"{self.name}-{round(self.start * RATE)}.wav"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with wave.open(str(target), "wb") as out:
+            out.setparams((1, 2, RATE, 0, "NONE", ""))
+            out.writeframes(self.pcm)
+        audio = {"audio_sha256": file_digest(target), "source_chunks": list(self.source.values()),
+                 "uncovered_seconds": self.uncovered / RATE, "overlap_seconds": self.overlaps / RATE,
+                 "active_energy_seconds": self.active * .02, "digital_silence": not self.nonzero,
+                 "resampler": "48 kHz Kaiser FIR or scipy.signal.resample_poly"}
+        if self.name == "microphone" and self.nonzero and not self.active:
+            audio["volume_gate"] = {"decision": "omit", "reason": "whole_microphone_window_below_volume_cutoff",
+                                    "threshold_rms": .006, "frame_seconds": .02, "source_audio_preserved": True}
+        result = {"status": "ok", "text": self.visible_text(), "segments": [], "warnings": [],
+                  "audio_seconds": self.end - self.start,
+                  "timing": {"inference_seconds": self.inference_seconds},
+                  "provenance": {"backend": "sherpa_onnx", "model_id": decoder.engine, "device": "cpu",
+                                 "mode": "streaming", "offline": True, "sherpa_onnx_version": VERSION,
+                                 "language": decoder.language, "language_prompt": decoder.prompt}}
+        return result, audio
