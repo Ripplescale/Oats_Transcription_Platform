@@ -41,6 +41,8 @@ pub mod audio;
 pub mod config;
 pub mod local_workspace;
 pub mod local_transcription;
+mod recording_decoder;
+mod recording_import;
 mod bundled_asr_runtime;
 mod language_id_assets;
 mod storage_retention;
@@ -638,6 +640,8 @@ pub fn run() {
             language_id_assets::get_local_language_detection_ready,
             language_id_assets::prepare_local_language_detection,
             local_transcription::ensure_capture_meeting,
+            recording_import::choose_recording_file,
+            recording_import::import_recording_file,
             local_transcription::get_speaker_job_status,
             audio::recording_commands::get_active_capture,
             local_transcription::start_local_transcription,

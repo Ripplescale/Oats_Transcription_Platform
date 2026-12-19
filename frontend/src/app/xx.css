@@ -101,6 +101,12 @@ button:disabled { cursor: not-allowed; }
 .xx-library-kicker { color: var(--xx-muted); font-size: 14px; line-height: 20px; margin: 4px 0 8px; }
 .xx-library-header h1 { font-family: 'DynaPuff', 'Segoe UI', sans-serif; font-size: 40px; font-weight: 500; letter-spacing: -.045em; line-height: 1.15; }
 .xx-library-toolbar .xx-button-primary { flex-shrink: 0; border-radius: 10px; min-height: 40px; font-size: 14px; }
+.xx-recording-drop {
+  position: fixed; inset: 14px; z-index: 60; pointer-events: none;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px;
+  border: 2px dashed var(--xx-accent); border-radius: 18px;
+  background: #fffaf5f2; color: var(--xx-ink); font-size: 18px; font-weight: 600;
+}
 .xx-library-toolbar { display: flex; flex-shrink: 0; align-items: center; gap: 12px; padding-bottom: 18px; }
 .xx-library-search { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 0 12px; border-radius: 10px; background: #f7efe8; color: var(--xx-muted); }
 .xx-library-search input { width: 100%; min-width: 0; background: transparent; outline: 0; font-size: 15px; padding: 8px 0; }

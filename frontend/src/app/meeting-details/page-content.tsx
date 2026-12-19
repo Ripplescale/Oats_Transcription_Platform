@@ -41,7 +41,6 @@ export default function PageContent({ meeting, summaryData, onMeetingUpdated, ha
   loadedCount?: number;
   onLoadMore?: () => void;
 }) {
-  const [transcriptOpen, setTranscriptOpen] = useState(false);
   const [displayTitle, setDisplayTitle] = useState(meeting.title);
   const [titleEdit, setTitleEdit] = useState<TitleEditState>({ dirty: false, saving: false });
   const { projects, error: projectError } = useProjectLibrary();
@@ -55,6 +54,7 @@ export default function PageContent({ meeting, summaryData, onMeetingUpdated, ha
   const { state } = useLocalWorkflow();
   const run = state.runs.find(item => item.transcriptMeetingId === meeting.id) ?? state.runs.find(item => item.primary && item.meetingId === meeting.id);
   const recording = run?.recording;
+  const [transcriptOpen, setTranscriptOpen] = useState(!!run?.importedFile);
   const transcriptionError = run?.error || run?.job?.error;
   const finishing = !!run?.job && !isTerminalJob(run.job.state) && !recording;
   const draftNotes = 'workflow_role' in review.workspace && review.workspace.workflow_role === 'live-draft';
@@ -213,6 +213,7 @@ export default function PageContent({ meeting, summaryData, onMeetingUpdated, ha
         </p>}
         {!transcriptionError && !transcriptOpen && run?.languageDetection?.state === 'detecting'
           && <p role="status" className="mx-5 mb-2 text-xs text-[var(--xx-muted)]">Detecting the recording language…</p>}
+        {!transcriptOpen && run?.importedFile && !transcriptionError && !run.job && !run.pausedByUser && <p role="status" className="mx-5 mb-2 text-xs text-[var(--xx-muted)]">Recording saved. Waiting for the transcription worker…</p>}
         <div className={`xx-saved-note-body${transcriptOpen ? ' has-transcript' : ''}`}>
           <div className="xx-saved-note-canvas"><RichNotesEditor key={meeting.id} notes={review.workspace.notes} document={review.workspace.notes_document} onChange={review.updateNotes} disabled={!review.loaded} ariaLabel="Meeting notes" placeholder="What would you like to remember?" /></div>
           <div id="saved-note-transcript" role="region" aria-label="Transcript" className="xx-saved-note-transcript" hidden={!transcriptOpen}>

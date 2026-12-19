@@ -33,6 +33,7 @@ const LANGUAGE_DETECTION_REASONS: Readonly<Record<string, string>> = {
 };
 export const CAPTURE_RECOVERY_INSTRUCTIONS = 'Open Home and use Saved audio recovery before transcribing.';
 export interface WorkflowRun {
+  importedFile?: boolean;
   capture: CaptureSession; meetingId?: string; transcriptMeetingId?: string; preferences: Omit<LocalPreferences, 'profile'> & { profile: string };
   recording: boolean; job?: LocalJob; error?: string; importedCount?: number; importedState?: string; importedRevision?: number;
   primary: boolean; role?: WorkflowRole; speakerJob?: SpeakerJob; needsRecovery?: boolean;
@@ -255,6 +256,33 @@ export class LocalWorkflow {
       this.changed();
     }
   }
+  async importRecording(path: string, language: LocalLanguageMode, projectId: string | null) {
+    await this.prepareProfiles(true);
+    const { profiles, preferences, profileError } = this.state;
+    const profile = localProfileForLanguage(language, trelisProfile(preferences.trelisChunkProfile ?? preferences.profile));
+    if (profileError || !localProfileAvailable(profiles?.find(item => item.id === profile), language)) {
+      throw new Error(profileError || `Set up the local model for ${LOCAL_TRANSCRIPTION_LANGUAGES[language]} first.`);
+    }
+    const result = await this.dependencies.invoke<{ capture: CaptureSession; meeting_id: string; title: string }>(
+      'import_recording_file', { path },
+    );
+    const run: WorkflowRun = {
+      capture: result.capture, meetingId: result.meeting_id, recording: false, captureEnded: true, importedFile: true,
+      primary: true, role: 'final', preferences: { profile, timing: 'after-recording', languageMode: language },
+    };
+    this.state.runs.push(run);
+    this.changed();
+    // Once the file is saved, a missing folder must not prompt a second import.
+    let folderWarning: string | undefined;
+    if (projectId) {
+      try {
+        await this.dependencies.invoke('move_meeting_to_project', { meetingId: result.meeting_id, expectedProjectId: null, projectId });
+      } catch { folderWarning = 'The folder was unavailable. Your note is saved in Unfiled.'; }
+    }
+    await this.tick();
+    return { id: result.meeting_id, title: result.title, folderWarning, error: run.error };
+  }
+
   async captureStarted(capture: CaptureSession) {
     await this.prepareProfiles();
     await this.serialize(capture.session_id, async () => {

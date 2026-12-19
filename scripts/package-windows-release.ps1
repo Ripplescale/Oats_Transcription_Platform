@@ -103,6 +103,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Release regression checks failed. No installer was published.' }
     & cargo test --locked --manifest-path (Join-Path $nativeRoot 'capture-core-tests/Cargo.toml') --lib
     if ($LASTEXITCODE -ne 0) { throw 'Bundled recording-worker regression checks failed. No installer was published.' }
+    & cargo test --locked --manifest-path (Join-Path $nativeRoot 'recording-import-tests/Cargo.toml') --lib recording_
+    if ($LASTEXITCODE -ne 0) { throw 'Recording import checks failed. No installer was published.' }
     $policyTests = Join-Path $StageRoot 'updater-policy-tests.exe'
     & rustc --test --edition=2021 (Join-Path $nativeRoot 'src/updates/policy.rs') -o $policyTests
     if ($LASTEXITCODE -ne 0) { throw 'Updater policy tests did not compile.' }
