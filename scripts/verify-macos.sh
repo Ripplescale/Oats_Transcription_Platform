@@ -33,3 +33,45 @@ for i in {1..20}; do
 done
 ps -p "$pid" -o pid,rss,etime,comm
 echo "The installed app stayed open for 20 seconds."
+
+# Test the shipped installer, private interpreter and bundled speech code.
+# An offline generated voice avoids recording a user's meeting or microphone.
+payload="$app/Contents/Resources/mac-setup"
+tar -xzf "$payload/python.tar.gz" -C "$stage"
+root="$stage/Oats speech"
+"$stage/python/bin/python3" -I -B "$payload/stt_lab/tools/setup_macos.py" --data-root "$root"
+say -r 140 -o "$stage/test.aiff" "The meeting starts at nine on Monday. Please bring the sales report and the new budget."
+"$app/Contents/MacOS/ffmpeg" -loglevel error -i "$stage/test.aiff" -ar 16000 -ac 1 -af apad -t 10 -c:a pcm_s16le "$stage/test.wav"
+python=$(/usr/bin/plutil -extract python_executable raw -o - "$root/runtime.json")
+"$python" -I -B - "$root/runtime.json" "$stage/test.wav" <<'PY'
+import json
+import re
+import resource
+import sys
+import time
+from pathlib import Path
+
+config = json.loads(Path(sys.argv[1]).read_text())
+sys.path.insert(0, str(Path(config["worker_script"]).resolve().parent))
+from sttbench.local_worker import disable_network, job_model
+from sttbench.runtime import transcribe
+
+disable_network()
+spec, runtime = job_model(config, {"profile": "trelis-20", "language_mode": "english"})
+expected = {"meeting", "monday", "sales", "report", "budget"}
+for iteration in range(2):
+    start = time.perf_counter()
+    result = transcribe(spec, Path(sys.argv[2]), {**runtime, "reuse_model": True})
+    elapsed = time.perf_counter() - start
+    if result["status"] != "ok":
+        raise RuntimeError(result.get("error", "Decode failed"))
+    words = expected.intersection(re.findall(r"[a-z]+", result["text"].lower()))
+    print("Speech probe", json.dumps({
+        "pass": iteration + 1, "device": runtime["device"],
+        "seconds": round(elapsed, 2), "audio_seconds": result.get("audio_seconds"),
+        "peak_mib": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20, 1),
+        "keywords": sorted(words), "text": result["text"][:160],
+    }), flush=True)
+    if len(words) < 3:
+        raise RuntimeError("Expected at least three keywords from the generated sentence")
+PY
