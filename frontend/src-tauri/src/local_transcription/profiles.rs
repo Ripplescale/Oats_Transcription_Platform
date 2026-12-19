@@ -61,7 +61,7 @@ impl Profile {
         match self.model {
             "nemotron" => true,
             "trelis" if cfg!(target_os = "macos") && model["backend"] == "transformers" =>
-                model["device"] == "mps" && model["dtype"] == "float16" && model["mac_live_ready"] == true,
+                model["device"] == "mps" && model["dtype"] == "bfloat16" && model["mac_live_ready"] == true,
             "trelis" => model["backend"] == "openvino" && model["device"] == "GPU" &&
                 model["export_path"].as_str().is_some_and(|p| Path::new(p).join("conversion-provenance.json").is_file()),
             _ => false,
@@ -98,10 +98,13 @@ mod tests {
     #[test]
     fn only_verified_metal_configs_offer_live_trelis() {
         let profile = profile_for("trelis-20").unwrap();
-        let mut config = json!({"models":{"trelis":{"backend":"transformers","device":"mps","dtype":"float16"}}});
+        let mut config = json!({"models":{"trelis":{"backend":"transformers","device":"mps","dtype":"bfloat16"}}});
         assert!(!profile.supports_live(&config));
         config["models"]["trelis"]["mac_live_ready"] = true.into();
         assert!(profile.supports_live(&config));
+        config["models"]["trelis"]["dtype"] = "float16".into();
+        assert!(!profile.supports_live(&config));
+        config["models"]["trelis"]["dtype"] = "bfloat16".into();
         config["models"]["trelis"]["device"] = "cpu".into();
         assert!(!profile.supports_live(&config));
     }

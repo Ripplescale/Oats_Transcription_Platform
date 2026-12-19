@@ -84,8 +84,10 @@ def install_nemotron(assets: Path) -> dict:
 
 
 def trelis_config(artifact: str, mps: bool) -> dict:
+    # The float16 Metal decoder produced repeated punctuation on spoken audio.
+    # Bfloat16 keeps the same weight size and the wider float32 exponent range.
     return {"backend": "transformers", "device": "mps" if mps else "cpu",
-            "dtype": "float16" if mps else "float32", "artifact_path": artifact,
+            "dtype": "bfloat16" if mps else "float32", "artifact_path": artifact,
             "threads": min(4, os.cpu_count() or 1), "num_beams": 1,
             "meeting_direct_openvino": False}
 

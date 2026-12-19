@@ -11,6 +11,7 @@ on:
       - 'stt_lab/tools/*.py'
       - 'stt_lab/tools/*.txt'
       - 'scripts/prepare-macos.sh'
+      - 'scripts/check-macos-speech.sh'
 permissions:
   contents: read
 concurrency:
@@ -45,15 +46,20 @@ jobs:
           tar -xzf "$dest/python.tar.gz" -C "$RUNNER_TEMP"
           "$RUNNER_TEMP/python/bin/python3" -I -B "$dest/stt_lab/tools/setup_macos.py" --data-root "$RUNNER_TEMP/Oats test"
           test -s "$RUNNER_TEMP/Oats test/runtime.json"
+          say -r 140 -o "$RUNNER_TEMP/test.aiff" "The meeting starts at nine on Monday. Please bring the sales report and the new budget."
+          afconvert "$RUNNER_TEMP/test.aiff" "$RUNNER_TEMP/test.wav" -f WAVE -d LEI16@16000 -c 1
+          if ! bash scripts/check-macos-speech.sh "$RUNNER_TEMP/Oats test" "$RUNNER_TEMP/test.wav"; then
+            # Diagnose numerical regressions independently of the shipped settings.
+            for dtype in float32 bfloat16; do
+              OATS_COMPARE_PRECISION="$dtype" bash scripts/check-macos-speech.sh "$RUNNER_TEMP/Oats test" "$RUNNER_TEMP/test.wav" || true
+            done
+            exit 1
+          fi
   package:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: macos-15
-            arch: arm64
-          - runner: macos-15-intel
-            arch: x86_64
+        include: ${{ fromJSON(contains(github.event.head_commit.message, '[arm64 only]') && '[{"runner":"macos-15","arch":"arm64"}]' || '[{"runner":"macos-15","arch":"arm64"},{"runner":"macos-15-intel","arch":"x86_64"}]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     env:
@@ -112,6 +118,8 @@ jobs:
           cd preview
           hdiutil verify *.dmg
           shasum -a 256 *.dmg > SHA256SUMS
+      - name: Verify the app and generated speech from the disk image
+        run: bash scripts/verify-macos.sh "preview/Oats-${{ matrix.arch }}.dmg"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: Oats-Mac-${{ matrix.arch }}

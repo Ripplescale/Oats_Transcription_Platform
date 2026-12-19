@@ -25,13 +25,13 @@ class MacSetupTests(unittest.TestCase):
     def test_metal_requires_hardware_and_cpu_is_explicit(self):
         metal = setup.trelis_config("/tmp/trelis", True)
         cpu = setup.trelis_config("/tmp/trelis", False)
-        torch = SimpleNamespace(float16="half", float32="float", set_num_threads=lambda n: None,
+        torch = SimpleNamespace(bfloat16="bf16", float32="float", set_num_threads=lambda n: None,
                                 backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: False)))
         self.assertEqual(api._device_dtype(torch, cpu), ("cpu", "float", "float32"))
         with self.assertRaises(api.RuntimeFailure):
             api._device_dtype(torch, metal)
         torch.backends.mps.is_available = lambda: True
-        self.assertEqual(api._device_dtype(torch, metal), ("mps", "half", "float16"))
+        self.assertEqual(api._device_dtype(torch, metal), ("mps", "bf16", "bfloat16"))
         self.assertFalse(metal["meeting_direct_openvino"])
 
     def test_setup_smokes_the_real_routes_before_atomic_activation(self):
