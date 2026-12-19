@@ -310,19 +310,136 @@ fn write_loop(directory: PathBuf, mut journal: File, receiver: mpsc::Receiver<Me
     Ok(())
 }
 
+const PLAYBACK_RATE: u32 = 48_000;
+
+fn wav_header(rate: u32, count: u32) -> [u8; 44] {
+    let size = count * 2;
+    let mut header = [0u8; 44];
+    header[..4].copy_from_slice(b"RIFF");
+    header[4..8].copy_from_slice(&(36 + size).to_le_bytes());
+    header[8..16].copy_from_slice(b"WAVEfmt ");
+    header[16..20].copy_from_slice(&16u32.to_le_bytes());
+    header[20..22].copy_from_slice(&1u16.to_le_bytes()); // PCM
+    header[22..24].copy_from_slice(&1u16.to_le_bytes()); // mono
+    header[24..28].copy_from_slice(&rate.to_le_bytes());
+    header[28..32].copy_from_slice(&(rate * 2).to_le_bytes());
+    header[32..34].copy_from_slice(&2u16.to_le_bytes());
+    header[34..36].copy_from_slice(&16u16.to_le_bytes());
+    header[36..40].copy_from_slice(b"data");
+    header[40..].copy_from_slice(&size.to_le_bytes());
+    header
+}
+
 fn wav_bytes(rate: u32, samples: &[f32]) -> Vec<u8> {
-    let size = samples.len() as u32 * 2;
-    let mut bytes = Vec::with_capacity(44 + size as usize);
-    bytes.extend(b"RIFF"); bytes.extend((36 + size).to_le_bytes()); bytes.extend(b"WAVEfmt ");
-    bytes.extend(16u32.to_le_bytes()); bytes.extend(1u16.to_le_bytes()); bytes.extend(1u16.to_le_bytes());
-    bytes.extend(rate.to_le_bytes()); bytes.extend((rate * 2).to_le_bytes());
-    bytes.extend(2u16.to_le_bytes()); bytes.extend(16u16.to_le_bytes()); bytes.extend(b"data"); bytes.extend(size.to_le_bytes());
+    let mut bytes = Vec::with_capacity(44 + samples.len() * 2);
+    bytes.extend(wav_header(rate, samples.len() as u32));
     for sample in samples {
         let finite = if sample.is_finite() { sample.clamp(-1.0, 1.0) } else { 0.0 };
         // Cast after clamping, keeping the original mono waveform as PCM16.
         bytes.extend(((finite * i16::MAX as f32).round() as i16).to_le_bytes());
     }
     bytes
+}
+
+// Keep only the next sequence and time for each track. Stage the exact bytes
+// already checked against the journal. A corrupt tail must never replace an
+// earlier playback file or an original recording.
+struct PlaybackTrack {
+    file: tempfile::NamedTempFile,
+    next_sequence: u64,
+    last_end: f64,
+    next_frame: u64,
+}
+
+fn stage_wav(directory: &Path) -> Result<tempfile::NamedTempFile> {
+    Ok(tempfile::Builder::new().prefix(".oats-").suffix(".wav.part").tempfile_in(directory)?)
+}
+
+impl PlaybackTrack {
+    fn start(directory: &Path) -> Result<Self> {
+        let mut file = stage_wav(directory)?;
+        file.write_all(&wav_header(PLAYBACK_RATE, 0))?;
+        Ok(Self { file, next_sequence: 0, last_end: 0., next_frame: 0 })
+    }
+
+    fn append(&mut self, pcm: &[u8], rate: u32, start: f64, end: f64, sequence: u64) -> Result<()> {
+        if sequence != self.next_sequence || self.last_end > start + 0.0001 {
+            bail!("Non-contiguous sequence or overlapping capture chunks");
+        }
+        let frame = (start * PLAYBACK_RATE as f64).round() as u64;
+        if self.next_frame != frame {
+            self.file.seek(SeekFrom::Start(44 + 2 * frame))?;
+        }
+        let count = pcm.len() / 2;
+        if rate == PLAYBACK_RATE {
+            // PCM16 is already in the final format. Avoid converting all
+            // samples to floats, interpolating at integer offsets and rounding.
+            self.file.write_all(pcm)?;
+            self.next_frame = frame + count as u64;
+        } else {
+            // Preserve the previous interpolation exactly for other devices.
+            let sample = |index: usize| {
+                let offset = 2 * index.min(count - 1);
+                i16::from_le_bytes([pcm[offset], pcm[offset + 1]]) as f64
+            };
+            let frames = (count as f64 * PLAYBACK_RATE as f64 / rate as f64).round() as usize;
+            let mut output = Vec::with_capacity(frames * 2);
+            for i in 0..frames {
+                let position = i as f64 * rate as f64 / PLAYBACK_RATE as f64;
+                let left = position.floor() as usize;
+                let fraction = position - left as f64;
+                let a = sample(left);
+                let b = sample(left + 1);
+                output.extend(((a + (b - a) * fraction).round() as i16).to_le_bytes());
+            }
+            self.file.write_all(&output)?;
+            self.next_frame = frame + frames as u64;
+        }
+        self.next_sequence += 1;
+        self.last_end = end;
+        Ok(())
+    }
+
+    fn prepare(&mut self, length: u64) -> Result<()> {
+        // Seeks past the end and the final extension supply silence for gaps.
+        let file = self.file.as_file_mut();
+        let bytes = 44 + length * 2;
+        if file.metadata()?.len() < bytes { file.set_len(bytes)?; }
+        file.rewind()?;
+        file.write_all(&wav_header(PLAYBACK_RATE, length as u32))?;
+        file.sync_all()?; // ready to read at the first sample
+        Ok(())
+    }
+}
+
+fn mix_staged(
+    directory: &Path, tracks: &mut BTreeMap<String, PlaybackTrack>, length: u64,
+) -> Result<tempfile::NamedTempFile> {
+    let mut mixed = stage_wav(directory)?;
+    mixed.write_all(&wav_header(PLAYBACK_RATE, length as u32))?;
+    // There are at most two sources. For mono, copy the block directly.
+    let mut sources = tracks.values_mut().map(|track| track.file.as_file_mut());
+    let first = sources.next().context("Missing playback track")?;
+    let mut second = sources.next();
+    let mut block = vec![0u8; 64 * 1024];
+    let mut other = vec![0u8; block.len()];
+    let mut remaining = length * 2;
+    while remaining > 0 {
+        let n = remaining.min(block.len() as u64) as usize;
+        first.read_exact(&mut block[..n])?;
+        if let Some(input) = second.as_mut() {
+            input.read_exact(&mut other[..n])?;
+            for (dst, src) in block[..n].chunks_exact_mut(2).zip(other[..n].chunks_exact(2)) {
+                let a = i16::from_le_bytes([dst[0], dst[1]]);
+                let b = i16::from_le_bytes([src[0], src[1]]);
+                dst.copy_from_slice(&a.saturating_add(b).to_le_bytes());
+            }
+        }
+        mixed.write_all(&block[..n])?;
+        remaining -= n as u64;
+    }
+    mixed.as_file().sync_all()?;
+    Ok(mixed)
 }
 
 /// Verify only committed chunks and derive aligned playback files. No source
@@ -337,7 +454,9 @@ pub fn recover_capture(directory: &Path) -> Result<Value> {
     super::source_archive::restore(directory)?;
     let bytes = fs::read(directory.join("timeline.jsonl"))?;
     let last_newline = bytes.iter().rposition(|b| *b == b'\n').map(|i| i + 1).unwrap_or(0);
-    let mut chunks = BTreeMap::<String, Vec<Value>>::new();
+    let root = fs::canonicalize(directory)?;
+    let mut tracks = BTreeMap::<String, PlaybackTrack>::new();
+    let mut audio = Vec::<u8>::new();
     let mut duration = 0.0f64;
     let mut gaps = Vec::new();
     let mut dropped_samples = 0u64;
@@ -358,8 +477,7 @@ pub fn recover_capture(directory: &Path) -> Result<Value> {
         if record["file"].as_str() != Some(expected.as_str()) { bail!("Invalid capture chunk path"); }
         let path = directory.join(&expected);
         // Canonical containment also rejects symlinks/reparse-point escapes.
-        if !fs::canonicalize(&path)?.starts_with(fs::canonicalize(directory)?) { bail!("Capture chunk escaped session directory"); }
-        let audio = fs::read(&path)?;
+        if !fs::canonicalize(&path)?.starts_with(&root) { bail!("Capture chunk escaped session directory"); }
         let count = record["sample_count"].as_u64().context("Missing sample count")?;
         let rate = record["sample_rate"].as_u64().context("Missing sample rate")?;
         if count == 0 || count > rate { bail!("Invalid committed chunk size"); }
@@ -367,76 +485,37 @@ pub fn recover_capture(directory: &Path) -> Result<Value> {
         let end = record["end_seconds"].as_f64().context("Missing timestamp")?;
         if !(8000..=384000).contains(&rate) || !start.is_finite() || !end.is_finite() || start < 0.0 || end < start || end > MAX_CAPTURE_SECONDS { bail!("Invalid capture timeline"); }
         if (end - start - count as f64 / rate as f64).abs() > 0.0001 { bail!("Chunk duration does not match sample count"); }
-        if audio.len() != 44 + count as usize * 2 || audio[..44] != wav_bytes(rate as u32, &vec![0.0; count as usize])[..44] {
+        // At most one second of input plus one byte to detect an oversized file.
+        let expected_len = 44 + count as usize * 2;
+        audio.clear();
+        audio.reserve(expected_len + 1);
+        File::open(&path)?.take((expected_len + 1) as u64).read_to_end(&mut audio)?;
+        if audio.len() != expected_len || audio[..44] != wav_header(rate as u32, count as u32) {
             bail!("Invalid WAV header or length: {expected}");
         }
         if record["sha256"].as_str() != Some(format!("{:x}", Sha256::digest(&audio)).as_str()) { bail!("Capture hash mismatch: {expected}"); }
-        let prior = chunks.entry(track.to_string()).or_default();
-        if sequence != prior.len() as u64 || prior.last().and_then(|v| v["end_seconds"].as_f64()).unwrap_or(0.0) > start + 0.0001 { bail!("Non-contiguous sequence or overlapping capture chunks"); }
+        let staged = match tracks.entry(track.to_owned()) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => entry.insert(PlaybackTrack::start(directory)?),
+        };
+        staged.append(&audio[44..], rate as u32, start, end, sequence)?;
         duration = duration.max(end);
-        prior.push(record);
     }
-    if chunks.is_empty() { bail!("No committed source audio found; session retained for inspection"); }
-    let rate = 48000u32;
+    if tracks.is_empty() { bail!("No committed source audio found; session retained for inspection"); }
+    let length = (duration * PLAYBACK_RATE as f64).ceil() as u64;
+    for track in tracks.values_mut() { track.prepare(length)?; }
+    let mixed = mix_staged(directory, &mut tracks, length)?;
+
+    // Only publish once every committed source, the journal and all playback
+    // writes have succeeded. Each rename replaces a complete file.
     let mut outputs = serde_json::Map::new();
-    for (track, records) in chunks {
-        let target = directory.join(format!("{track}.wav"));
-        let temp = target.with_extension("wav.part");
-        let mut file = File::create(&temp)?;
-        // Sparse zeros preserve startup, interruptions, pauses and final silence.
-        let length = (duration * rate as f64).ceil() as u64;
-        let header = wav_bytes(rate, &[]);
-        file.write_all(&header)?;
-        file.set_len(44 + length * 2)?;
-        for record in records {
-            let input = fs::read(directory.join(record["file"].as_str().unwrap()))?;
-            let source: Vec<i16> = input[44..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
-            let source_rate = record["sample_rate"].as_f64().unwrap();
-            let count = (source.len() as f64 * rate as f64 / source_rate).round() as usize;
-            let start = (record["start_seconds"].as_f64().unwrap() * rate as f64).round() as u64;
-            file.seek(SeekFrom::Start(44 + start * 2))?;
-            let mut output = Vec::with_capacity(count * 2);
-            for i in 0..count {
-                let position = i as f64 * source_rate / rate as f64;
-                let left = position.floor() as usize;
-                let fraction = position - left as f64;
-                let a = source[left.min(source.len() - 1)] as f64;
-                let b = source[(left + 1).min(source.len() - 1)] as f64;
-                output.extend(((a + (b - a) * fraction).round() as i16).to_le_bytes());
-            }
-            file.write_all(&output)?;
-        }
-        file.seek(SeekFrom::Start(4))?; file.write_all(&(36 + length as u32 * 2).to_le_bytes())?;
-        file.seek(SeekFrom::Start(40))?; file.write_all(&(length as u32 * 2).to_le_bytes())?;
-        file.sync_all()?; drop(file);
-        fs::rename(temp, &target)?;
-        outputs.insert(track, json!(target));
+    for (name, track) in tracks {
+        let target = directory.join(format!("{name}.wav"));
+        track.file.persist(&target)?;
+        outputs.insert(name, json!(target));
     }
-    // Derived mono playback, streamed in small blocks to keep long calls bounded.
-    let mut inputs: Vec<File> = outputs.values().map(|path| File::open(path.as_str().unwrap())).collect::<std::io::Result<_>>()?;
-    for input in &mut inputs { input.seek(SeekFrom::Start(44))?; }
     let mixed_path = directory.join("audio.wav");
-    let mixed_temp = directory.join("audio.wav.part");
-    let mut mixed = File::create(&mixed_temp)?;
-    mixed.write_all(&wav_bytes(rate, &[]))?;
-    let length = (duration * rate as f64).ceil() as u64;
-    let mut position = 0u64;
-    while position < length {
-        let count = (length - position).min(4096) as usize;
-        let mut sums = vec![0i32; count];
-        for input in &mut inputs {
-            let mut block = vec![0u8; count * 2];
-            input.read_exact(&mut block)?;
-            for (index, pair) in block.chunks_exact(2).enumerate() { sums[index] += i16::from_le_bytes([pair[0], pair[1]]) as i32; }
-        }
-        let mut block = Vec::with_capacity(count * 2);
-        for sum in sums { block.extend((sum.clamp(i16::MIN as i32, i16::MAX as i32) as i16).to_le_bytes()); }
-        mixed.write_all(&block)?;
-        position += count as u64;
-    }
-    mixed.seek(SeekFrom::Start(4))?; mixed.write_all(&(36 + length as u32 * 2).to_le_bytes())?;
-    mixed.seek(SeekFrom::Start(40))?; mixed.write_all(&(length as u32 * 2).to_le_bytes())?;
-    mixed.sync_all()?; drop(mixed); fs::rename(mixed_temp, &mixed_path)?;
+    mixed.persist(&mixed_path)?;
     let report = json!({"schema_version":1, "verified":true, "duration_seconds":duration, "tracks":outputs, "audio_file":mixed_path, "source_chunks_retained":true, "source_journal_sha256":format!("{:x}", Sha256::digest(&bytes)), "gaps":gaps,"dropped_samples":dropped_samples,"ignored_incomplete_journal_bytes":bytes.len()-last_newline});
     let mut verification = File::create(directory.join("recovery-verified.json"))?;
     serde_json::to_writer_pretty(&mut verification, &report)?; verification.sync_all()?;
@@ -482,6 +561,60 @@ mod tests {
         assert_eq!(system.len(), microphone.len());
         assert_eq!(&microphone[44 + 48000 * 2..44 + 48000 * 2 + 2], &[0, 0]);
         assert_ne!(&microphone[44..46], &system[44..46]);
+    }
+
+    #[test]
+    fn exact_pcm_and_saturating_mix_across_blocks_and_partial_tail() {
+        let root = tempfile::tempdir().unwrap();
+        let mut recorder = DurableRecorder::start(root.path(), None, None, None).unwrap();
+        let count = 48000 + 18000;
+        let wave: Vec<_> = (0..count).map(|i| [1., -1., 0.25, -0.1][i % 4]).collect();
+        for track in ["microphone", "system"] {
+            recorder.sink.audio(track, PLAYBACK_RATE, 0., &wave);
+        }
+        let info = recorder.finish(1.375).unwrap();
+        let path = &info.session_dir;
+        let left = fs::read(path.join("microphone.wav")).unwrap();
+        let right = fs::read(path.join("system.wav")).unwrap();
+        assert_eq!(left, right);
+        assert_eq!(left, wav_bytes(PLAYBACK_RATE, &wave));
+        let mix = fs::read(path.join("audio.wav")).unwrap();
+        assert_eq!(mix.len(), 44 + 2 * count);
+        assert_eq!(&mix[..44], &left[..44]);
+        for (a, b) in left[44..].chunks_exact(2).zip(mix[44..].chunks_exact(2)) {
+            let sample = i16::from_le_bytes([a[0], a[1]]) as i32;
+            let doubled = (sample * 2).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            assert_eq!(b, &doubled.to_le_bytes());
+        }
+        recover_capture(path).unwrap();
+        assert_eq!(fs::read(path.join("audio.wav")).unwrap(), mix);
+    }
+
+    #[test]
+    fn late_invalid_chunk_cannot_publish_a_partial_playback_or_leave_staged_files() {
+        let root = tempfile::tempdir().unwrap();
+        let mut recorder = DurableRecorder::start(root.path(), None, None, None).unwrap();
+        recorder.sink.audio("microphone", 44100, 0., &vec![0.25; 44100]);
+        recorder.sink.audio("microphone", 44100, 1., &vec![-0.25; 22050]);
+        let info = recorder.finish(2.).unwrap();
+        let path = &info.session_dir;
+        let channel = fs::read(path.join("microphone.wav")).unwrap();
+        assert_eq!(channel.len(), 44 + 2 * 96000);
+        assert_eq!(channel, fs::read(path.join("audio.wav")).unwrap());
+        assert_eq!(&channel[44..46], &8192i16.to_le_bytes());
+        assert_eq!(&channel[96044..96046], &(-8192i16).to_le_bytes());
+        assert!(channel[144044..].iter().all(|v| *v == 0));
+        let prior = fs::read(path.join("recovery-verified.json")).unwrap();
+        let chunk = path.join("tracks/microphone/00000001.wav");
+        OpenOptions::new().append(true).open(&chunk).unwrap().write_all(&[1]).unwrap();
+        assert!(recover_capture(path).is_err());
+        assert!(chunk.is_file());
+        assert_eq!(channel, fs::read(path.join("microphone.wav")).unwrap());
+        assert_eq!(channel, fs::read(path.join("audio.wav")).unwrap());
+        assert_eq!(prior, fs::read(path.join("recovery-verified.json")).unwrap());
+        for entry in fs::read_dir(path).unwrap() {
+            assert!(!entry.unwrap().file_name().to_string_lossy().ends_with(".wav.part"));
+        }
     }
 
     #[test]
