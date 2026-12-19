@@ -6,6 +6,8 @@ use tauri::Manager;
 pub(crate) struct Status {
     running: bool,
     ready: bool,
+    english_ready: bool,
+    can_install_english: bool,
     multilingual: bool,
     error: Option<String>,
 }
@@ -26,8 +28,16 @@ pub(crate) fn mac_setup_status(window: tauri::WebviewWindow) -> Result<Option<St
     let state = INSTALL.lock().map_err(|e| e.to_string())?.clone();
     let profiles = crate::local_transcription::get_local_stt_profiles()?;
     let available = |model: &str| profiles.iter().any(|p| p["model"] == model && p["available"] == true);
+    let english = profiles.iter().any(|p| p["id"] == "nemotron-20" && p["preview_english"] == true
+        && p["streaming_language_modes"].as_array().is_some_and(|langs| langs.iter().any(|lang| lang == "english")));
+    let can_install_english = !crate::local_workspace::data_root()?.join("runtime.json").exists()
+        && window.app_handle().path().resource_dir().is_ok_and(|p| {
+            p.join("mac-setup/stt_lab/live-english/tokens.txt").is_file()
+        });
     Ok(Some(Status {
         running: state.0,
+        english_ready: english,
+        can_install_english,
         ready: available("trelis") && profiles.iter().any(|p| p["id"] == "nemotron-20"
             && (option_env!("NEXT_PUBLIC_OATS_LIVE_PREVIEW") != Some("1") || p["preview_english"] == true)
             && p["streaming_language_modes"].as_array().is_some_and(|langs| langs.iter().any(|lang| lang == "english"))),
@@ -37,10 +47,15 @@ pub(crate) fn mac_setup_status(window: tauri::WebviewWindow) -> Result<Option<St
 }
 
 #[tauri::command]
-pub(crate) async fn install_mac_speech(window: tauri::WebviewWindow, multilingual: bool) -> Result<(), String> {
+pub(crate) async fn install_mac_speech(window: tauri::WebviewWindow, multilingual: bool,
+                                      english_only: Option<bool>) -> Result<(), String> {
     check_window(&window)?;
     let payload = window.app_handle().path().resource_dir().map_err(|e| e.to_string())?.join("mac-setup");
     let root = crate::local_workspace::data_root()?;
+    let english_only = english_only.unwrap_or(false);
+    if english_only && (multilingual || root.join("runtime.json").exists()) {
+        return Err("Choose full setup to add languages or update an existing speech installation.".into());
+    }
     if crate::audio::recording_commands::capture_in_progress() || crate::dictation::is_busy()
         || crate::local_transcription::update_work_active()? {
         return Err("Finish recording and speech processing before starting setup.".into());
@@ -50,13 +65,13 @@ pub(crate) async fn install_mac_speech(window: tauri::WebviewWindow, multilingua
         if state.0 { return Err("Speech setup is already running.".into()); }
         *state = (true, None);
     }
-    let result = tauri::async_runtime::spawn_blocking(move || install(&payload, &root, multilingual))
+    let result = tauri::async_runtime::spawn_blocking(move || install(&payload, &root, multilingual, english_only))
         .await.map_err(|e| e.to_string()).and_then(|result| result);
     *INSTALL.lock().map_err(|e| e.to_string())? = (false, result.clone().err());
     result
 }
 
-fn install(payload: &std::path::Path, root: &std::path::Path, multilingual: bool) -> Result<(), String> {
+fn install(payload: &std::path::Path, root: &std::path::Path, multilingual: bool, english_only: bool) -> Result<(), String> {
     use std::{fs, process::{Command, Stdio}};
     let script = payload.join("stt_lab/tools/setup_macos.py");
     let archive = payload.join("python.tar.gz");
@@ -84,6 +99,7 @@ fn install(payload: &std::path::Path, root: &std::path::Path, multilingual: bool
         .env("HF_HUB_DISABLE_TELEMETRY", "1").env("PIP_DISABLE_PIP_VERSION_CHECK", "1")
         .stdin(Stdio::null()).stdout(log.try_clone().map_err(|e| e.to_string())?).stderr(log);
     if multilingual { setup.arg("--multilingual"); }
+    if english_only { setup.arg("--english-only"); }
     let status = setup.status().map_err(|e| e.to_string())?;
     if !status.success() {
         return Err(format!("Speech setup failed. Check your connection and disk space, then retry. Details are in {}.",

@@ -35,6 +35,16 @@ pub(super) fn profile_for(id: &str) -> Result<&'static Profile, String> {
         .ok_or_else(|| format!("Transcription profile {id} is unavailable for new or resumed jobs"))
 }
 
+// The lightweight Mac setup shares the streaming protocol and ships only
+// the English files. The worker checks their pinned hashes before decoding.
+fn english_preview_installed(config: &Value) -> bool {
+    let Some(path) = config["preview_english_path"].as_str().map(Path::new) else { return false; };
+    path.is_absolute() && [
+        "tokens.txt", "encoder-epoch-99-avg-1.int8.onnx",
+        "decoder-epoch-99-avg-1.int8.onnx", "joiner-epoch-99-avg-1.int8.onnx",
+    ].iter().all(|name| path.join(name).is_file())
+}
+
 impl Profile {
     pub fn validate_language(&self, language: &str) -> Result<(), String> {
         if self.languages.contains(&language)
@@ -62,6 +72,9 @@ impl Profile {
         let packs = &model["languages"];
         let mut pack = &packs[language];
         if self.id == STREAMING.id {
+            if language == "english" && config["preview_english_path"].is_string() {
+                return english_preview_installed(config);
+            }
             if matches!(language, "english" | "hindi" | "hinglish") {
                 // The Japanese and Spanish installation entries both describe
                 // the same complete multilingual export, with per-stream prompts.
@@ -113,8 +126,7 @@ impl Profile {
             else { "Transcribes the finalized recording in the selected language".to_owned() };
         json!({"id":id,"model":self.model,"chunk_seconds":seconds,"available":available,
             "reason":reason,"language_modes":self.languages,"available_language_modes":installed,"streaming_language_modes":streaming,
-            "preview_english":self.model == "nemotron" && config["preview_english_path"]
-                .as_str().is_some_and(|path| Path::new(path).join("tokens.txt").is_file()),
+            "preview_english":self.model == "nemotron" && english_preview_installed(config),
             "live_qualified":false,"backend":config["models"][self.model]["backend"],
             "live_replay_supported":live,"recommended_timing":if live {"during-recording"} else {"after-recording"}})
     }
@@ -158,6 +170,29 @@ mod tests {
             assert!(profile_for("nemotron-20").unwrap().validate_language(language).is_ok());
         }
         assert!(profile_for("apex-20").is_err());
+    }
+
+    #[test]
+    fn call_only_setup_advertises_english_without_missing_packs() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("runner");
+        fs::write(&file, b"fixture").unwrap();
+        let config = json!({"python_executable":file,"worker_script":file,"registry_path":file,
+            "preview_english_path":temp.path(),
+            "models":{"nemotron":{"backend":"sherpa_onnx","languages":{}}}});
+        let profile = profile_for("nemotron-20").unwrap();
+        assert!(!profile.language_available(&config, "english"));
+        for name in ["tokens.txt", "encoder-epoch-99-avg-1.int8.onnx",
+            "decoder-epoch-99-avg-1.int8.onnx", "joiner-epoch-99-avg-1.int8.onnx"] {
+            fs::write(temp.path().join(name), b"test").unwrap();
+        }
+        let info = profile.description(&config, "nemotron-20", 20, true);
+        assert_eq!(info["streaming_language_modes"], json!(["english"]));
+        assert_eq!(info["available_language_modes"], json!([]));
+        assert_eq!(info["preview_english"], true);
+        assert!(profile.language_available(&config, "english"));
+        assert!(!profile.language_available(&config, "hinglish"));
+        assert!(!profile.language_available(&config, "ja"));
     }
 
     #[test]

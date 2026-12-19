@@ -4,7 +4,7 @@ import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Button } from '@/components/ui/button';
 
-type Status = { running: boolean; ready: boolean; multilingual: boolean; error: string | null };
+type Status = { running: boolean; ready: boolean; english_ready: boolean; can_install_english: boolean; multilingual: boolean; error: string | null };
 
 export const macBuild = process.env.NEXT_PUBLIC_OATS_MAC === '1';
 
@@ -32,11 +32,12 @@ export function MacSpeechSetup({ onReady }: { onReady?: () => void }) {
   if (!macBuild) return null;
   const running = status?.running || busy;
   const ready = status?.ready;
-  const install = async () => {
+  const install = async (englishOnly = false) => {
     setBusy(true);
     setError('');
     try {
-      await invoke('install_mac_speech', { multilingual: ready || extra });
+      await invoke('install_mac_speech', { englishOnly, multilingual: !englishOnly && (!!ready || extra) });
+      window.dispatchEvent(new Event('oats-speech-ready'));
       setStatus(await invoke<Status>('mac_setup_status'));
       onReady?.();
     } catch (reason) { setError(String(reason)); }
@@ -44,14 +45,21 @@ export function MacSpeechSetup({ onReady }: { onReady?: () => void }) {
   };
   return <section className="space-y-3 rounded-xl border border-[var(--xx-border)] bg-[var(--xx-paper)] p-4 text-sm">
     <h2 className="font-medium">Speech recognition on this Mac</h2>
-    <p>{ready ? 'Live transcription is ready.' : 'Install live transcription for English, Hindi, Hinglish and 26 more languages. Allow about 10 GB of free space.'} Choose English for faster live calls. Hindi, Hinglish and other languages use a larger model and can take longer. Your audio stays on this Mac.</p>
-    <p>Allow microphone and system audio access when macOS asks. To change access later, open System Settings → Privacy &amp; Security.</p>
-    {!ready && <label className="flex items-start gap-2">
-      <input type="checkbox" checked={extra} disabled={running} onChange={event => setExtra(event.target.checked)} />
-      Include IndicConformer for 21 more languages after recording (about 4 GB extra).
-    </label>}
-    {ready && status?.multilingual ? <p>All language packs are installed.</p> :
-      <Button disabled={!status || running} onClick={() => void install()}>{running ? 'Installing…' : ready ? 'Install 21 more languages' : 'Download and set up speech'}</Button>}
+    {status?.english_ready && <p className="font-medium">English live calls are ready. Choose English in Recording options.</p>}
+    {status?.can_install_english && <div className="space-y-2">
+      <p><strong>English calls only</strong> uses the speech model included with this app. You can add other languages and dictation later.</p>
+      <Button type="button" disabled={running} onClick={() => void install(true)}>Set up English calls</Button>
+    </div>}
+    {!ready ? <div className="space-y-2">
+      <p><strong>Full setup</strong> adds dictation, saved recording versions and live transcription in Hindi, Hinglish and 26 other languages. Allow about 10 GB of free space. Other languages can take longer to transcribe.</p>
+      <label className="flex items-start gap-2">
+        <input type="checkbox" checked={extra} disabled={running} onChange={event => setExtra(event.target.checked)} />
+        Include 21 more languages for saved recordings (about 4 GB extra).
+      </label>
+      <Button type="button" disabled={!status || running} onClick={() => void install()}>Download full speech setup</Button>
+    </div> : status?.multilingual ? <p>All language packs are installed.</p> :
+      <Button type="button" disabled={running} onClick={() => void install()}>Install 21 more languages</Button>}
+    <p>Allow microphone and system audio access when macOS asks. You can change access in System Settings → Privacy &amp; Security.</p>
     <p role="status" className="text-xs text-[var(--xx-muted)]">{running ?
       'Downloading and checking the speech files. Keep Oats open. This can take several minutes.' :
       'Setup needs an internet connection. Once installed, transcription works offline.'}</p>

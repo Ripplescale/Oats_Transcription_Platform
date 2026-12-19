@@ -719,8 +719,10 @@ def streaming_request(config, request):
         return True
     if request['profile'] != 'nemotron-20' or request.get('workflow_role') != 'live-final':
         return False
-    packs = config['models']['nemotron'].get('languages', {})
     mode = request['language_mode']
+    if mode == "english" and config.get("preview_english_path"):
+        return True
+    packs = config['models']['nemotron'].get('languages', {})
     entry = (packs.get('ja') or packs.get('es')) if mode in ('english', 'hinglish', 'hindi') else packs.get(mode)
     return bool(entry and entry.get('source_revision') == '560ms-int8-2026-06-11')
 

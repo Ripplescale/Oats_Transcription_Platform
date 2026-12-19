@@ -37,19 +37,40 @@ NEMOTRON_SHA256 = {
 }
 
 
-def prepare_python(root: Path) -> Path:
+# Use the same pinned hashes for the smaller environment. The optional
+# speaker estimator needs ONNX Runtime, and non-48 kHz inputs need SciPy.
+CALL_LIBRARIES = {
+    "certifi", "coloredlogs", "flatbuffers", "humanfriendly", "mpmath", "numpy",
+    "onnxruntime", "packaging", "protobuf", "scipy", "sherpa-onnx", "sherpa-onnx-core",
+    "sympy", "typing-extensions",
+}
+
+
+def call_requirements() -> str:
+    pins = [line for line in LOCK.read_text(encoding="utf-8").splitlines()
+            if line.partition("==")[0] in CALL_LIBRARIES]
+    if {line.partition("==")[0] for line in pins} != CALL_LIBRARIES or len(pins) != len(CALL_LIBRARIES):
+        raise ValueError("The Mac call requirements are incomplete")
+    return "\n".join(pins) + "\n"
+
+
+def prepare_python(root: Path, english_only: bool = False) -> Path:
     # Existing jobs keep their exact interpreter even after a dependency upgrade.
     key = digest([str(Path(sys.executable).resolve()), sys.version, platform.machine(),
-                  file_digest(LOCK)])[:20]
+                  digest(call_requirements()) if english_only else file_digest(LOCK)])[:20]
     location = root / "runtime" / f"macos-{key}"
     python = location / "bin" / "python"
     ready = location / ".installed"
     if not ready.is_file():
         print("Installing verified local speech libraries", flush=True)
         venv.EnvBuilder(with_pip=True, symlinks=True).create(location)
+        lock = LOCK
+        if english_only:
+            lock = location / "english-requirements.txt"
+            lock.write_text(call_requirements(), encoding="utf-8")
         subprocess.run([python, "-I", "-m", "pip", "--isolated", "--disable-pip-version-check",
                         "install", "--only-binary=:all:", "--require-hashes", "--no-cache-dir",
-                        "--index-url", "https://pypi.org/simple", "-r", LOCK], check=True)
+                        "--index-url", "https://pypi.org/simple", "-r", lock], check=True)
         subprocess.run([python, "-I", "-m", "pip", "check"], check=True)
         ready.touch()
     # Do not resolve this symlink. The path into the venv selects its packages.
@@ -109,15 +130,55 @@ def smoke_test(config: dict, directory: Path) -> None:
                 raise RuntimeError(f"{name} setup check failed: {result.get('error')}")
 
 
-def check_dependencies() -> None:
+def check_dependencies(english_only: bool = False) -> None:
     import certifi
     import onnxruntime
     import scipy.signal
     import sherpa_onnx
-    import torch
-    from transformers import WhisperForConditionalGeneration, WhisperProcessor
+    if not english_only:
+        import torch
+        from transformers import WhisperForConditionalGeneration, WhisperProcessor
 
     os.environ.setdefault("SSL_CERT_FILE", certifi.where())
+
+
+def verify_english(config: dict) -> None:
+    """Load the same streaming decoder used by the first English recording."""
+    from sttbench.live_stream import Decoder, Track, RATE
+    import numpy as np
+    spec, runtime = job_model(config, {"profile": "nemotron-20", "language_mode": "english",
+                                       "workflow_role": "live-final"})
+    if spec["id"] != "zipformer":
+        raise ValueError("The English call model is missing from this Mac preview")
+    decoder = Decoder(spec, {**runtime, "speech_gate": config.get("speech_gate")})
+    # A short tone checks the decoder path without a microphone.
+    tone = (.02 * np.sin(2 * np.pi * 220 * np.arange(RATE) / RATE)).astype(np.float32)
+    tracks = [Track(name, 0.) for name in ("system", "microphone")]
+    for track in tracks:
+        track.feed(decoder, 1., (tone, np.ones(RATE, dtype=bool), [], 0))
+        track.close()
+    if not decoder.decode(tracks, lambda: True):
+        raise RuntimeError("English decoder did not finish the two-track setup test")
+
+
+def provision_english(root: Path) -> None:
+    """First-time call setup. Existing workspaces can upgrade using full setup."""
+    if (root / "runtime.json").exists():
+        raise ValueError("Use full setup to update an existing speech installation")
+    from sttbench.live_english import install_if_bundled
+    print("Preparing English calls", flush=True)
+    config = {"version": 1, **worker.install_worker_source(root), "python_executable": sys.executable,
+              "models": {"nemotron": {"backend": "sherpa_onnx", "threads": 1, "languages": {}}},
+              "summaries_enabled": False, "network_inference": False}
+    install_if_bundled(TOOLS.parent, root, config)
+    if not config.get("preview_english_path"):
+        raise ValueError("This preview needs the bundled English call model")
+    config["speech_gate"] = worker.install_speech_gate(root, download=True)
+    disable_network()
+    verify_english(config)
+    if (root / "runtime.json").exists():
+        raise ValueError("Speech configuration changed during setup")
+    activate(root, config)
 
 
 def provision(root: Path, include_languages: bool, apple_silicon: bool) -> None:
@@ -143,8 +204,12 @@ def provision(root: Path, include_languages: bool, apple_silicon: bool) -> None:
     install_if_bundled(TOOLS.parent, root, config)
     disable_network()
     smoke_test(config, root)
-    # Preserve compatibility for saved Trelis jobs. New calls use Nemotron on both architectures.
+    # Preserve compatibility for saved Trelis jobs.
     config["models"]["trelis"]["mac_live_ready"] = apple_silicon
+    activate(root, config)
+
+
+def activate(root: Path, config: dict) -> None:
     candidate = root / "runtime" / f"candidate-{digest(config)[:16]}.json"
     if not candidate.exists():
         worker._write_new_json(candidate, config)
@@ -157,7 +222,9 @@ def provision(root: Path, include_languages: bool, apple_silicon: bool) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-root", type=Path, default=Path.home() / "Library/Application Support/STTApp")
-    parser.add_argument("--multilingual", action="store_true", help="Also install IndicConformer.")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--multilingual", action="store_true", help="Also install IndicConformer.")
+    selection.add_argument("--english-only", action="store_true", help="First-time setup for English calls.")
     parser.add_argument("--check-dependencies", action="store_true", help="Check the runtime without downloading models.")
     parser.add_argument("--in-venv", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -169,14 +236,17 @@ def main() -> None:
     if args.in_venv:
         if sys.prefix == sys.base_prefix or Path(sys.prefix).parent != root / "runtime":
             parser.error("Speech setup requires its private Python environment.")
-        check_dependencies()
+        check_dependencies(args.english_only)
         print("Speech libraries ready for native CPU", flush=True)
         if not args.check_dependencies:
-            provision(root, args.multilingual, platform.machine() == "arm64")
+            if args.english_only:
+                provision_english(root)
+            else:
+                provision(root, args.multilingual, platform.machine() == "arm64")
         return
     with (root / "macos-setup.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        python = prepare_python(root)
+        python = prepare_python(root, args.english_only)
         # Keep the installer lock in this parent while the private worker imports its libraries.
         result = subprocess.run([python, "-I", "-B", __file__, "--in-venv", *sys.argv[1:]])
         raise SystemExit(result.returncode)

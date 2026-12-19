@@ -5,7 +5,7 @@ import type { LocalProfile } from '@/lib/local-transcription-workflow';
 import { localActiveProfile, localModelName } from '@/lib/local-transcription-languages';
 import { useOnboarding } from '@/contexts/OnboardingContext';
 import { Button } from '@/components/ui/button';
-import { MacSpeechSetup, macBuild } from '@/components/MacSpeechSetup';
+import { MacSpeechSetup } from '@/components/MacSpeechSetup';
 import { Brand } from '@/components/Brand';
 
 export function LocalSetup({ onComplete }: { onComplete: () => void }) {
@@ -28,19 +28,25 @@ export function LocalSetup({ onComplete }: { onComplete: () => void }) {
   return <main className="mx-auto my-10 max-w-xl p-9 space-y-6 xx-paper">
     <Brand tagline />
     <h1 className="xx-heading text-3xl">A home for your conversations.</h1>
-    <p className="text-gray-600 leading-7">Record microphone and system audio. Choose a language before recording or set up Auto in Transcription settings. {!macBuild && 'Live Trelis starts with two 5-second windows, then uses 10-second windows.'} You can choose a fixed window length for another Trelis version of a saved recording.</p>
+    <p className="text-gray-600 leading-7">Record your microphone and computer audio. Choose English for fast live calls. You can change the recording language in Recording options.</p>
     <MacSpeechSetup onReady={() => void check()} />
     <ul className="list-disc pl-5 space-y-3 text-sm text-gray-700"><li>Audio recording works independently of transcription workers.</li><li>Transcripts keep the recognized text in its original script.</li><li>Summary models are not downloaded. You choose when to copy or attach a transcript in Claude.</li></ul>
     <div className="rounded-xl border border-[var(--xx-border)] bg-[var(--xx-canvas)] p-4 space-y-3">
       <h2 className="xx-eyebrow">Models on this device</h2>
       {profiles.map(profile => {
         const languagesReady = profile.available_language_modes?.length;
+        if (profile.id === 'nemotron-20' && profile.preview_english
+          && profile.streaming_language_modes?.includes('english') && !languagesReady) {
+          return <p key={profile.id} className="text-sm">English calls · Ready</p>;
+        }
         const languageCount = profile.language_modes?.length;
         let status = profile.available ? 'Ready' : 'Setup needed';
         if (profile.available && languagesReady !== undefined && languageCount && languagesReady < languageCount) {
           status = `${languagesReady} of ${languageCount} languages ready`;
         }
         return <div key={profile.id} className="text-sm">
+          {profile.id === 'nemotron-20' && profile.preview_english && profile.streaming_language_modes?.includes('english')
+            && <p>English calls · Ready</p>}
           <p>{localModelName(profile.id)} · {profile.chunk_seconds}s · {status}</p>
           {!profile.available && <p className="text-xs text-amber-800 mt-1">{profile.reason}</p>}
         </div>;

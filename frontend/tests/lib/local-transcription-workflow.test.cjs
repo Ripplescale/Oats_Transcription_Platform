@@ -24,6 +24,17 @@ const segment = (id = 'synthetic-one', text = 'मीरा ने seven noteboo
 const streaming = { id: 'nemotron-20', available: true, live_replay_supported: true,
   recommended_timing: 'during-recording', streaming_language_modes: ['english', 'hindi', 'hinglish', 'ja'] };
 
+test('call-only setup can transcribe English without installed multilingual assets', async () => {
+  const f = fixture();
+  f.workflow.configureProfiles([{ ...streaming, preview_english: true, available_language_modes: [],
+    streaming_language_modes: ['english'] }]);
+  f.workflow.setPreferences({ languageMode: 'english' });
+  assert.equal(f.workflow.nextRecordingPreferences().streaming, true);
+  await f.workflow.captureStarted(capture);
+  assert.equal(f.live().job.profile, 'nemotron-20');
+  assert.equal(f.count('start_local_transcription'), 1);
+});
+
 test('live speech shares the installed multilingual pack and keeps saved settings', async () => {
   for (const languageMode of streaming.streaming_language_modes) {
     const f = fixture();

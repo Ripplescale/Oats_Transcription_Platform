@@ -22,6 +22,51 @@ class MacSetupTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
 
+    def test_english_dependencies_are_separate_and_pinned(self):
+        requirements = setup.call_requirements()
+        self.assertNotIn("torch==", requirements)
+        self.assertNotIn("transformers==", requirements)
+        for line in requirements.splitlines():
+            self.assertIn(line, setup.LOCK.read_text().splitlines())
+            self.assertIn("--hash=sha256:", line)
+        for name in ("numpy", "scipy", "sherpa-onnx", "sherpa-onnx-core", "onnxruntime"):
+            self.assertIn(name + "==", requirements)
+
+    def test_english_setup_needs_no_large_models_and_can_upgrade(self):
+        from sttbench import live_english
+        active = self.root / "runtime.json"
+        def pack(lab, data, config):
+            config["preview_english_path"] = str(data / "english")
+
+        with (patch.object(live_english, "install_if_bundled", side_effect=pack),
+              patch.object(setup.worker, "install_speech_gate", return_value={}),
+              patch.object(setup, "verify_english") as verify,
+              patch.object(setup, "disable_network"),
+              patch.object(setup.model_assets, "fetch", return_value={"artifact_path": "test"}) as large,
+              patch.object(setup, "install_nemotron", return_value={}) as shared,
+              patch.object(setup, "smoke_test")):
+            verify.side_effect = ValueError("test decode failed")
+            with self.assertRaisesRegex(ValueError, "test decode failed"):
+                setup.provision_english(self.root)
+            self.assertFalse(active.exists())
+            verify.side_effect = None
+            setup.provision_english(self.root)
+            quick = read_json(active)
+            self.assertEqual(set(quick["models"]), {"nemotron"})
+            self.assertEqual(quick["models"]["nemotron"]["languages"], {})
+            request = {"profile": "nemotron-20", "language_mode": "english", "workflow_role": "live-final"}
+            self.assertEqual(setup.job_model(quick, request)[0]["id"], "zipformer")
+            large.assert_not_called()
+            shared.assert_not_called()
+            setup.provision(self.root, False, False)
+            full = read_json(active)
+            self.assertIn("trelis", full["models"])
+            self.assertEqual(full["preview_english_path"], quick["preview_english_path"])
+            self.assertEqual(read_json(next((self.root / "runtime").glob("previous-*.json"))), quick)
+            with self.assertRaisesRegex(ValueError, "existing speech installation"):
+                setup.provision_english(self.root)
+            self.assertEqual(read_json(active), full)
+
     def test_native_cpu_is_selected_even_if_metal_is_available(self):
         cpu = setup.trelis_config("/tmp/trelis")
         torch = SimpleNamespace(float32="float", set_num_threads=lambda n: None,

@@ -39,6 +39,36 @@ echo "The installed app stayed open for 20 seconds."
 payload="$app/Contents/Resources/mac-setup"
 tar -xzf "$payload/python.tar.gz" -C "$stage"
 root="$stage/Oats speech"
+test -s "$payload/stt_lab/live-english/NOTICE.txt"
+start=$SECONDS
+"$stage/python/bin/python3" -I -B "$payload/stt_lab/tools/setup_macos.py" --data-root "$root" --english-only
+quick=$(/usr/bin/plutil -extract python_executable raw -o - "$root/runtime.json")
+test ! -e "$root/lab/models/trelis"
+echo "English setup took $((SECONDS - start)) seconds"
+du -sk "$root" "$stage/python"
+"$quick" -I -B - "$root/runtime.json" <<'PY'
+from pathlib import Path
+import json
+import importlib.util
+import sys
+config = json.loads(Path(sys.argv[1]).read_text())
+assert config["preview_english_path"]
+assert not config["models"]["nemotron"]["languages"] and "trelis" not in config["models"]
+assert importlib.util.find_spec("torch") is None
+assert importlib.util.find_spec("transformers") is None
+PY
+say -r 145 -o "$stage/mic.aiff" "The meeting starts at nine on Monday. Please bring the sales report and the new budget. We need to check the numbers."
+say -r 159 -o "$stage/far.aiff" "We can deliver the first order on Friday. Please confirm the price and the shipping address. We will update the customer."
+for part in mic far; do
+  afconvert "$stage/$part.aiff" "$stage/$part.wav" -f WAVE -d LEI16@16000 -c 1
+done
+args=(--config "$root/runtime.json" --callhome "$app/Contents/Resources/resources/callhome/ls_eend_callhome_step.onnx" --microphone "$stage/mic.wav" --system "$stage/far.wav" --repeats 6 --require-live)
+echo "English-only call with the bundled model"
+"$quick" -I -B scripts/qualify-live-call.py "${args[@]}"
+"$quick" -I -B scripts/qualify-live-call.py "${args[@]}" --pace
+# Upgrade the very same test root to full setup. Any existing job must
+# keep its own runtime when this switches the default interpreter.
+echo "Upgrading the call setup to full speech"
 "$stage/python/bin/python3" -I -B "$payload/stt_lab/tools/setup_macos.py" --data-root "$root"
 say -r 140 -o "$stage/test.aiff" "The meeting starts at nine on Monday. Please bring the sales report and the new budget."
 "$app/Contents/MacOS/ffmpeg" -loglevel error -i "$stage/test.aiff" -ar 16000 -ac 1 -af apad -t 10 -c:a pcm_s16le "$stage/test.wav"
@@ -78,11 +108,8 @@ PY
 
 # Exercise a full cold start and a paced two-channel call with the private
 # interpreter, staged worker, 48 kHz recorder input and actual local weights.
-say -r 145 -o "$stage/mic.aiff" "The meeting starts at nine on Monday. Please bring the sales report and the new budget. We need to check the numbers."
-say -r 159 -o "$stage/far.aiff" "We can deliver the first order on Friday. Please confirm the price and the shipping address. We will update the customer."
-for part in mic far; do
-  afconvert "$stage/$part.aiff" "$stage/$part.wav" -f WAVE -d LEI16@16000 -c 1
-done
-args=(--config "$root/runtime.json" --callhome "$app/Contents/Resources/resources/callhome/ls_eend_callhome_step.onnx" --microphone "$stage/mic.wav" --system "$stage/far.wav" --repeats 6 --require-live)
+test -x "$quick"
+test "$python" != "$quick"
+echo "English call after full setup"
 "$python" -I -B scripts/qualify-live-call.py "${args[@]}"
 "$python" -I -B scripts/qualify-live-call.py "${args[@]}" --pace

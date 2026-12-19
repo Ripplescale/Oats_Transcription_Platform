@@ -81,6 +81,9 @@ export function LocalWorkflowProvider({ children }: { children: React.ReactNode 
       const poll = async () => { if (!alive) return; await workflow.tick(); if (alive) timer = setTimeout(poll, 3000); };
       if (alive) timer = setTimeout(poll, 1000);
     };
+    const refreshSpeech = () => { void workflow.prepareProfiles(true); };
+    window.addEventListener('oats-speech-ready', refreshSpeech);
+    unlisteners.push(() => window.removeEventListener('oats-speech-ready', refreshSpeech));
     void setup();
     return () => { alive = false; clearTimeout(timer); unlisteners.forEach(off => off()); };
   }, [workflow]);
