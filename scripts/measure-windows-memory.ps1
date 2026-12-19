@@ -8,7 +8,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if (!$AppId) {
-    $previews = @(Get-Process -Name 'Oats Live Preview' -ErrorAction SilentlyContinue)
+    $previews = @(Get-Process -Name 'Oats Live Preview','Oats English Preview' -ErrorAction SilentlyContinue)
     if ($previews.Count -ne 1) { throw 'Open one preview, or pass -AppId with the app process ID from Task Manager.' }
     $AppId = $previews[0].Id
 }

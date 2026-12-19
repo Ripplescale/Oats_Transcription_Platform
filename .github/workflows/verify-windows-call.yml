@@ -47,6 +47,6 @@ jobs:
               assert archive.read("SOURCE-COMMIT.txt").decode("ascii").strip() == source["revision"]
               assert info["digest"] == "sha256:" + source["sha256"]
               archive.extractall("verified-preview")
-      - name: Test a fresh launch, a one-hour call and a five-minute call on limited resources
+      - name: Test one hour, five minutes on limited resources and a locked transcript file
         shell: pwsh
         run: python -I -B scripts/qualify-downloaded-windows.py

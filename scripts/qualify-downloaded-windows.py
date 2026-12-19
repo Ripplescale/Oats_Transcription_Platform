@@ -10,7 +10,38 @@ import subprocess
 import time
 
 
-def test(root: Path, desktop, repeats: int, limited: bool):
+def check_busy_history(inside, process):
+    """Hold an ordinary Windows reader longer than the old retry timeout."""
+    start = time.monotonic()
+    while time.monotonic() - start < 60 and process.poll() is None:
+        paths = list(inside.glob("oats-live-test-*/job/live-progress.json"))
+        if len(paths) == 1:
+            progress = json.loads(paths[0].read_bytes())
+            if progress["processed_audio_seconds"] >= 12:
+                break
+        time.sleep(.2)
+    else:
+        raise RuntimeError("The synthetic call did not reach the file-sharing check")
+    status = paths[0].with_name("status.json")
+    with status.open("rb") as handle:
+        before = handle.read()
+        then = time.monotonic()
+        time.sleep(7.5)
+        held = round(time.monotonic() - then, 2)
+        if status.read_bytes() != before or process.poll() is not None:
+            raise RuntimeError("The worker exited or replaced a locked status file")
+    last = json.loads(before)["segments_revision"]
+    while time.monotonic() - then < 20 and process.poll() is None:
+        time.sleep(.25)
+        newer = json.loads(status.read_bytes())
+        if newer["segments_revision"] > last:
+            elapsed = round(time.monotonic() - then - held, 2)
+            print("Busy history recovered", held, "seconds held,", elapsed, "seconds after release", flush=True)
+            return
+    raise RuntimeError("No fresh transcript after the Windows reader released the file")
+
+
+def test(root: Path, desktop, repeats: int, limited: bool, locked=False):
     config = root / "runtime.json"
     speaker = Path("verified-preview/resources/callhome/ls_eend_callhome_step.onnx").resolve(strict=True)
     command = ["powershell.exe", "-NoProfile", "-NonInteractive", "-File",
@@ -18,8 +49,16 @@ def test(root: Path, desktop, repeats: int, limited: bool):
                "-Callhome", str(speaker), "-Repeats", str(repeats), "-Trace"]
     if limited:
         command.extend(["-WorkerMiB", "192"])
-    with subprocess.Popen(command) as process:
+    env = os.environ.copy()
+    if locked:
+        inside = Path(env["RUNNER_TEMP"]) / "synthetic-lock-check"
+        inside.mkdir()
+        env.update(TMP=str(inside), TEMP=str(inside))
+        print("Busy history trial", flush=True)
+    with subprocess.Popen(command, env=env) as process:
         try:
+            if locked:
+                check_busy_history(inside, process)
             while process.poll() is None:
                 if desktop.poll() is not None:
                     raise RuntimeError("The desktop closed during the synthetic call")
@@ -66,6 +105,7 @@ def main():
             assert json.loads(before)["network_inference"] is False
             test(root, desktop, 360, False)
             test(root, desktop, 30, True)
+            test(root, desktop, 24, False, locked=True)
             assert config.read_bytes() == before and desktop.poll() is None
             assert not (local / "STTApp/runtime.json").exists()
             print("Windows download verified", revision, flush=True)
