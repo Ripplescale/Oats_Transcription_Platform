@@ -42,6 +42,57 @@ class DictationWorkerTests(unittest.TestCase):
         self.calls = []
         self.gates = []
 
+    def test_fast_microphone_preserves_sample_count_and_level(self):
+        for rate in (16000, 44100, 48000):
+            self.wav(seconds=1.11, rate=rate)
+            expected, _ = worker.normalized_audio(self.audio)
+            got, _ = worker.normalized_audio(self.audio, fast_english=True)
+            self.assertEqual(len(expected), len(got))
+            self.assertLessEqual(np.max(np.abs(got.astype(np.int32) - expected)), 1)
+
+    def test_english_preview_cannot_take_a_multilingual_or_stable_request(self):
+        self.wav()
+        self.config.write_text(json.dumps({"dictation_backend": "zipformer"}))
+        request = json.loads(self.request.read_text())
+        request["stream"] = {"id": str(uuid.uuid4()), "live": True, "final": False}
+        self.request.write_text(json.dumps(request))
+        with self.assertRaisesRegex(ValueError, "cannot replace multilingual"):
+            worker.run(self.config, self.request)
+        decoder = worker.EnglishPreview.__new__(worker.EnglishPreview)
+        with self.assertRaisesRegex(ValueError, "copy-only"):
+            decoder.transcribe(np.zeros(8000), {**request["stream"], "stable": True})
+
+    def test_english_preview_resumes_unchanged_audio_and_resets_on_edits_and_final(self):
+        from sttbench.live_stream import Track
+        engine = worker.EnglishPreview.__new__(worker.EnglishPreview)
+        engine.track_type = Track
+        opened = []
+        def create():
+            stream = mock.Mock()
+            opened.append(stream)
+            return stream
+        def decode(tracks, keep_running):
+            tracks[0].text = "Ready" if tracks[0].closing else "Draft"
+        engine.decoder = types.SimpleNamespace(create_stream=create, decode=decode,
+            quiet=types.SimpleNamespace(boost=lambda x: (x, 1.)))
+        engine.clear()
+        stream = {"id": str(uuid.uuid4()), "live": True, "final": False}
+        audio = np.full(48000, 1000, dtype="<i2")
+        draft = engine.transcribe(audio[:18000], stream)
+        self.assertEqual((draft["draft_text"], draft["text"], draft["confirmed_samples"]), ("Draft", "", 0))
+        engine.transcribe(audio[:34000], stream)
+        self.assertEqual(len(opened), 1)
+        self.assertEqual(engine.cursor, 32000)
+        audio[0] = 2000
+        engine.transcribe(audio[:34000], stream)
+        self.assertEqual(len(opened), 2)
+        final = engine.transcribe(audio[:32000], {**stream, "final": True})
+        self.assertEqual((final["draft_text"], final["text"], final["confirmed_samples"]), ("", "Ready", 32000))
+        self.assertIsNone(engine.track)
+        self.assertIsNone(engine.identity)
+        silent = engine.transcribe(np.zeros(16000, dtype="<i2"), {**stream, "id": str(uuid.uuid4()), "final": True})
+        self.assertEqual(silent["text"], "")
+
     def wav(self, seconds=1, rate=16000, silence=False):
         samples = np.zeros(round(seconds * rate), dtype='<i2') if silence else np.rint(np.sin(np.arange(round(seconds * rate)) * 2 * np.pi * 300 / rate) * 9000).astype('<i2')
         with wave.open(str(self.audio), 'wb') as out:

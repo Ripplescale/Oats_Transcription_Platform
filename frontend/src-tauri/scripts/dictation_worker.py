@@ -315,8 +315,76 @@ def warm_gate(config):
         return False
 
 
+class EnglishPreview:
+    """Mac preview only. Show drafts while speaking, return copyable text on Stop."""
+
+    def __init__(self, config):
+        for key in ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS"):
+            os.environ[key] = "1"
+        root = plain_path(Path(config["worker_script"])).parent
+        model = plain_path(Path(config["preview_english_path"]))
+        if not model.is_dir() or not (root / "sttbench/live_english.py").is_file():
+            raise ValueError("Set up English calls before starting English dictation")
+        sys.path.insert(0, str(root))
+        from sttbench.live_english import SPEC, options
+        from sttbench.live_stream import Decoder, Track
+        opts = {**options(model), "speech_gate": config.get("speech_gate")}
+        self.decoder = Decoder(SPEC, opts)
+        self.track_type = Track
+        self.clear()
+
+    def clear(self):
+        self.identity = self.track = self.prefix = None
+        self.cursor = 0
+        self.parts = []
+
+    def transcribe(self, samples, stream):
+        import numpy as np
+        if not stream or not stream.get("live") or stream.get("stable"):
+            raise ValueError("English preview requires copy-only streaming dictation")
+        # The native recorder sends a complete rolling WAV. Never reuse audio
+        # from another session or a replaced, trimmed or re-normalized prefix.
+        final = stream["final"]
+        count = len(samples)
+        stop = count if final else max(0, count - LIVE_NORMALIZATION_GUARD_SAMPLES) // 8000 * 8000
+        if (self.identity != stream["id"] or stop < self.cursor
+                or hashlib.sha256(samples[:self.cursor]).digest() != self.prefix):
+            self.clear()
+            self.identity = stream["id"]
+        while self.cursor < stop:
+            if self.track is None:
+                self.track = self.track_type("microphone", self.cursor / 16000)
+            end = min(stop, self.cursor + 8000)
+            raw = samples[self.cursor:end].astype(np.float32) / 32768
+            self.track.feed(self.decoder, end / 16000, (raw, np.ones(len(raw), dtype=bool), [], 0))
+            self.cursor = end
+            if final and end == stop:
+                self.track.close()
+            self.decoder.decode([self.track], lambda: True)
+            if self.track.closing:
+                self.parts.append(self.track.visible_text())
+                self.track = None
+        if final and self.track is not None:
+            # A final WAV can end exactly on a previously processed boundary.
+            self.track.close()
+            self.decoder.decode([self.track], lambda: True)
+        self.prefix = hashlib.sha256(samples[:self.cursor]).digest()
+        current = self.track.visible_text() if self.track else ""
+        text = " ".join(part for part in [*self.parts, current] if part)
+        if final:
+            self.clear()
+        return {"live_delivery": "draft_only", "audio_sample_count": count,
+                "confirmed_samples": count if final else 0,
+                "text": text if final else "", "draft_text": "" if final else text}
+
+
 def warm_runtime(config, *, infer=None, gate=None, warmup=None):
     began = time.monotonic()
+    if dictation_backend(config) == "zipformer":
+        decoder = EnglishPreview(config)
+        ready = {"version": 1, "status": "ok", "model": "zipformer", "language_mode": "english",
+                 "dictation_backend": "zipformer", "elapsed_seconds": time.monotonic() - began}
+        return ready, decoder, None, (config, None, None)
     if dictation_backend(config) == "faster_whisper":
         import numpy  # noqa: F401
         import scipy.signal  # noqa: F401
@@ -355,7 +423,7 @@ def warm_runtime(config, *, infer=None, gate=None, warmup=None):
 
 def dictation_backend(config):
     backend = config.get("dictation_backend", "trelis")
-    if backend not in ("trelis", "faster_whisper"):
+    if backend not in ("trelis", "faster_whisper", "zipformer"):
         raise ValueError("Unsupported dictation backend")
     return backend
 
@@ -375,9 +443,8 @@ def faster_whisper_backend(config):
     return _FASTER_WHISPER_MODULE.Backend(config.get("faster_whisper"), path_validator=plain_path)
 
 
-def normalized_audio(path: Path):
+def normalized_audio(path: Path, *, fast_english=False):
     import numpy as np
-    from scipy.signal import resample_poly
     with wave.open(str(path), "rb") as source:
         rate, frames = source.getframerate(), source.getnframes()
         if source.getcomptype() != "NONE" or source.getnchannels() != 1 or source.getsampwidth() != 2:
@@ -389,7 +456,16 @@ def normalized_audio(path: Path):
             raise ValueError("Dictation audio is incomplete")
     samples = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768
     divisor = math.gcd(rate, 16000)
-    converted = resample_poly(samples, 16000 // divisor, rate // divisor) if rate != 16000 else samples
+    if rate == 16000:
+        converted = samples
+    elif fast_english and rate == 48000:
+        # Keep the first draft independent of the large signal processing
+        # import at the most common input rate. Same filter as live calls.
+        from sttbench.live_stream import decimate_48k
+        converted = decimate_48k(samples)
+    else:
+        from scipy.signal import resample_poly
+        converted = resample_poly(samples, 16000 // divisor, rate // divisor)
     expected = round(frames * 16000 / rate)
     converted = converted[:expected]
     if len(converted) < expected:
@@ -734,6 +810,20 @@ def _run(config_path: Path, request_path: Path, *, infer=None, gate=None, prepar
     source = plain_path(Path(request["audio_path"]))
     if source.parent != request_path.parent or source.suffix.lower() != ".wav":
         raise ValueError("Dictation audio must belong to this temporary request")
+    if dictation_backend(config) == "zipformer":
+        if model != "zipformer" or language != "english" or not live:
+            raise ValueError("Fast English cannot replace multilingual dictation")
+        with offline():
+            backend = infer if prepared is not None else EnglishPreview(config)
+            if cache is not None and cache.backend is not backend:
+                cache.clear()
+                cache.backend = backend
+            samples, duration = normalized_audio(source, fast_english=True)
+            result = backend.transcribe(samples, stream)
+            result.update(version=1, request_id=request_id, status="ok", model=model,
+                          language_mode=language, dictation_backend="zipformer", stream=stream,
+                          audio_seconds=duration, elapsed_seconds=time.monotonic() - started)
+            return result
     if dictation_backend(config) == "faster_whisper":
         with offline():
             phase_started = time.monotonic()

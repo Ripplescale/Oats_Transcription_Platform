@@ -71,14 +71,14 @@ pub struct Snapshot {
     live_typing: bool, inserted_characters: usize, delivery_message: Option<String>,
     backend: String, draft_text: Option<String>,
     streaming_message: Option<String>,
-    shortcuts: Shortcuts, available: bool,
+    shortcuts: Shortcuts, available: bool, english_available: bool,
 }
 impl Default for Snapshot {
     fn default() -> Self {
         Self { phase: "idle".into(), session_id: None, elapsed_seconds: 0.0, level: 0.0,
             text: None, message: None, microphone: None, live_typing: false, inserted_characters: 0,
             delivery_message: None, backend: "trelis".into(), draft_text: None, streaming_message: None,
-            shortcuts: Shortcuts::default(), available: cfg!(any(windows, target_os = "macos")) }
+            shortcuts: Shortcuts::default(), english_available: false, available: cfg!(any(windows, target_os = "macos")) }
     }
 }
 struct Control { commands: mpsc::Sender<capture::CaptureCommand>, cancelled: Arc<AtomicBool> }
@@ -169,15 +169,37 @@ fn prepare_engine(runtime: &Runtime, closing: &AtomicBool) -> Result<(), String>
     Ok(())
 }
 fn runtime(app: &tauri::AppHandle) -> Result<Runtime, String> {
+    selected_runtime(app, false)
+}
+
+fn selected_runtime(app: &tauri::AppHandle, english: bool) -> Result<Runtime, String> {
     if !cfg!(any(windows, target_os = "macos")) { return Err("Dictation is unavailable on this platform.".into()); }
     let root = crate::local_workspace::data_root()?;
-    let path = if let Some(path) = std::env::var_os("OATS_DICTATION_RUNTIME") {
+    let path = if english {
+        if !cfg!(target_os = "macos") || option_env!("NEXT_PUBLIC_OATS_LIVE_PREVIEW") != Some("1") {
+            return Err("English dictation is available in the Mac preview.".into());
+        }
+        root.join("runtime.json")
+    } else if let Some(path) = std::env::var_os("OATS_DICTATION_RUNTIME") {
         let path = PathBuf::from(path);
         if !path.is_absolute() { return Err("The experimental dictation configuration must be an absolute local path.".into()); }
         path
     } else if root.join("dictation-runtime.json").is_file() { root.join("dictation-runtime.json") }
     else { root.join("runtime.json") };
-    let config: Value = serde_json::from_slice(&fs::read(path).map_err(|_| "Set up the local speech runtime before dictating.")?).map_err(|_| "The local speech runtime configuration could not be read.")?;
+    let mut config: Value = serde_json::from_slice(&fs::read(path).map_err(|_| "Set up the local speech runtime before dictating.")?).map_err(|_| "The local speech runtime configuration could not be read.")?;
+    if english {
+        let pack = config["preview_english_path"].as_str().map(PathBuf::from)
+            .ok_or("Set up English calls before using fast English dictation.")?;
+        if !pack.is_absolute() || pack.parent() != Some(root.join("runtime").as_path())
+            || !engine::ENGLISH_FILES.iter().all(|name| pack.join(name).is_file()) {
+            return Err("The local English speech pack needs setup.".into());
+        }
+        // This is a private copy for one worker. Leave the multilingual
+        // runtime and the user's default configuration exactly as they are.
+        config["dictation_backend"] = Value::String("zipformer".into());
+    } else if config["dictation_backend"] == "zipformer" {
+        return Err("Start English dictation explicitly in Settings.".into());
+    }
     let selected = engine::backend(&config)?;
     if selected == "trelis" { crate::local_transcription::prepare_model_working_directory(&config, "trelis")?; }
     let keys: &[&str] = if selected == "faster_whisper" { &["python_executable"] }
@@ -186,7 +208,13 @@ fn runtime(app: &tauri::AppHandle) -> Result<Runtime, String> {
         let path = config[*key].as_str().map(PathBuf::from).ok_or("The local speech runtime needs setup.")?;
         if !path.is_absolute() || !path.is_file() { return Err("The local speech runtime needs setup.".into()); }
     }
-    if selected == "faster_whisper" {
+    if selected == "zipformer" {
+        let source = PathBuf::from(config["worker_script"].as_str().unwrap());
+        if !source.parent().is_some_and(|p| p.join("sttbench/live_english.py").is_file()
+            && p.join("sttbench/live_stream.py").is_file()) {
+            return Err("Update English speech setup for this preview.".into());
+        }
+    } else if selected == "faster_whisper" {
         let model = config["faster_whisper"]["model_path"].as_str().map(PathBuf::from)
             .ok_or("Set up the faster-whisper dictation model first.")?;
         if !model.is_absolute() || !model.is_dir()
@@ -234,12 +262,15 @@ impl Dictation {
     }
     fn snapshot(&self) -> Snapshot {
         let mut snapshot = self.0.inner.lock().unwrap_or_else(|p| p.into_inner()).snapshot.clone();
+        snapshot.english_available = cfg!(target_os = "macos") && selected_runtime(&self.0.app, true).is_ok();
         match runtime(&self.0.app) {
             Ok(runtime) => {
                 snapshot.available = true;
-                if !active(&snapshot.phase) { snapshot.backend = engine::backend(&runtime.config).unwrap_or("trelis").into(); }
+                if !active(&snapshot.phase) && snapshot.backend != "zipformer" {
+                    snapshot.backend = engine::backend(&runtime.config).unwrap_or("trelis").into();
+                }
             },
-            Err(error) => { snapshot.available = false; if snapshot.message.is_none() { snapshot.message = Some(error); } }
+            Err(error) => { snapshot.available = false; if !snapshot.english_available && snapshot.message.is_none() { snapshot.message = Some(error); } }
         }
         #[cfg(windows)]
         if let Some(hotkeys) = self.0.hotkeys.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
@@ -315,7 +346,7 @@ impl Dictation {
         self.0.app.run_on_main_thread(move || { let _ = tx.send(this.paint(&id, target.as_ref())); }).map_err(|e| e.to_string())?;
         rx.await.map_err(|_| "The dictation indicator could not open.".to_owned())?
     }
-    async fn toggle(&self, expected: Option<Option<String>>, target: Option<Target>) -> Result<Snapshot, String> {
+    async fn toggle(&self, expected: Option<Option<String>>, target: Option<Target>, english: bool) -> Result<Snapshot, String> {
         crate::local_transcription::prioritize_user_work();
         // Same lock as both recording entry points, including the tray recorder.
         let _capture_lock = crate::audio::recording_commands::CAPTURE_START_LOCK.lock().await;
@@ -330,7 +361,7 @@ impl Dictation {
         }
         if crate::audio::recording_commands::is_recording().await { return Err("Finish the meeting recording before starting dictation.".into()); }
         let _update_start = crate::updates::start_lease()?;
-        let runtime = runtime(&self.0.app)?;
+        let runtime = selected_runtime(&self.0.app, english)?;
         crate::local_transcription::reserve_for_dictation()?;
         let claim = BusyGuard;
         let id = uuid::Uuid::new_v4().to_string();
@@ -557,7 +588,7 @@ pub fn start(app: &tauri::AppHandle) {
             let target = windows::snapshot_target().ok();
             let this = callback.clone();
             tauri::async_runtime::spawn(async move {
-                if let Err(error) = this.toggle(None, target).await { this.shortcut_error(error); }
+                if let Err(error) = this.toggle(None, target, false).await { this.shortcut_error(error); }
             });
         }) {
             Ok(guard) => *this.0.hotkeys.lock().unwrap_or_else(|p| p.into_inner()) = Some(guard),
@@ -638,8 +669,13 @@ pub async fn dictation_popup_drag(app: tauri::AppHandle, window: tauri::WebviewW
     }).await
 }
 #[tauri::command]
-pub async fn dictation_toggle(app: tauri::AppHandle, window: tauri::WebviewWindow, session_id: Option<String>) -> Result<Snapshot, String> {
-    allowed(&window)?; service(&app).toggle(Some(session_id), None).await
+pub async fn dictation_toggle(app: tauri::AppHandle, window: tauri::WebviewWindow, session_id: Option<String>,
+                               fast_english: Option<bool>) -> Result<Snapshot, String> {
+    allowed(&window)?;
+    if fast_english == Some(true) && window.label() != "main" {
+        return Err("Choose English dictation from Settings.".into());
+    }
+    service(&app).toggle(Some(session_id), None, fast_english.unwrap_or(false)).await
 }
 #[tauri::command]
 pub fn dictation_cancel(app: tauri::AppHandle, window: tauri::WebviewWindow, session_id: Option<String>) -> Result<(), String> {

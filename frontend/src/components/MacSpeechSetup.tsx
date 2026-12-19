@@ -45,13 +45,13 @@ export function MacSpeechSetup({ onReady }: { onReady?: () => void }) {
   };
   return <section className="space-y-3 rounded-xl border border-[var(--xx-border)] bg-[var(--xx-paper)] p-4 text-sm">
     <h2 className="font-medium">Speech recognition on this Mac</h2>
-    {status?.english_ready && <p className="font-medium">English live calls are ready. Choose English in Recording options.</p>}
+    {status?.english_ready && <p className="font-medium">English calls and English dictation are ready. Choose English in Recording options.</p>}
     {status?.can_install_english && <div className="space-y-2">
-      <p><strong>English calls only</strong> uses the speech model included with this app. You can add other languages and dictation later.</p>
+      <p><strong>English calls and dictation</strong> use the small model included with this app. You can add other languages later.</p>
       <Button type="button" disabled={running} onClick={() => void install(true)}>Set up English calls</Button>
     </div>}
     {!ready ? <div className="space-y-2">
-      <p><strong>Full setup</strong> adds dictation, saved recording versions and live transcription in Hindi, Hinglish and 26 other languages. Allow about 10 GB of free space. Other languages can take longer to transcribe.</p>
+      <p><strong>Full setup</strong> adds multilingual dictation, saved recording versions and live transcription in Hindi, Hinglish and 26 other languages. Allow about 10 GB of free space. Other languages can take longer to transcribe.</p>
       <label className="flex items-start gap-2">
         <input type="checkbox" checked={extra} disabled={running} onChange={event => setExtra(event.target.checked)} />
         Include 21 more languages for saved recordings (about 4 GB extra).

@@ -63,6 +63,11 @@ for part in mic far; do
   afconvert "$stage/$part.aiff" "$stage/$part.wav" -f WAVE -d LEI16@16000 -c 1
 done
 args=(--config "$root/runtime.json" --callhome "$app/Contents/Resources/resources/callhome/ls_eend_callhome_step.onnx" --microphone "$stage/mic.wav" --system "$stage/far.wav" --repeats 6 --require-live)
+check_english_dictation() {
+  "$1" -I -B scripts/qualify-english-dictation.py --config "$root/runtime.json" \
+    --worker "$app/Contents/Resources/dictation_worker.py" --audio "$stage/mic.wav"
+}
+check_english_dictation "$quick"
 echo "English-only call with the bundled model"
 "$quick" -I -B scripts/qualify-live-call.py "${args[@]}"
 "$quick" -I -B scripts/qualify-live-call.py "${args[@]}" --pace
@@ -110,6 +115,7 @@ PY
 # interpreter, staged worker, 48 kHz recorder input and actual local weights.
 test -x "$quick"
 test "$python" != "$quick"
+check_english_dictation "$python"
 echo "English call after full setup"
 "$python" -I -B scripts/qualify-live-call.py "${args[@]}"
 "$python" -I -B scripts/qualify-live-call.py "${args[@]}" --pace

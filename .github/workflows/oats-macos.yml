@@ -14,6 +14,7 @@ on:
       - 'scripts/check-macos-speech.sh'
       - 'scripts/stage-live-english.py'
       - 'scripts/qualify-live-call.py'
+      - 'scripts/qualify-english-dictation.py'
       - 'scripts/verify-macos.sh'
       - '.github/workflows/oats-macos.yml'
 permissions:
@@ -35,7 +36,7 @@ jobs:
           # Darwin's /var points to /private/var. Use the physical test root.
           # Production recording paths still reject every symlink.
           export TMPDIR="$(cd "$TMPDIR" && pwd -P)"
-          cargo test --locked --manifest-path frontend/src-tauri/capture-core-tests/Cargo.toml --lib -- recording_state durable_capture transcription_profiles live_projection memory_policy
+          cargo test --locked --manifest-path frontend/src-tauri/capture-core-tests/Cargo.toml --lib -- recording_state durable_capture transcription_profiles live_projection memory_policy english_preview_only_returns_drafts_until_stop
   speech-test:
     runs-on: macos-15
     timeout-minutes: 45
@@ -65,6 +66,7 @@ jobs:
       CMAKE_POLICY_VERSION_MINIMUM: '3.5'
       NEXT_TELEMETRY_DISABLED: '1'
       NEXT_PUBLIC_OATS_LIVE_PREVIEW: '1'
+      NEXT_PUBLIC_OATS_MAC: '1'
       CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -80,6 +82,7 @@ jobs:
           rustup default stable
           npm install --global pnpm@9.15.9 --ignore-scripts --no-audit --no-fund
           pnpm --dir frontend install --frozen-lockfile
+          (cd frontend && node --test tests/lib/dictation-settings.test.cjs tests/lib/display-mode.test.cjs)
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: |

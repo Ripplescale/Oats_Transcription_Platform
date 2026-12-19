@@ -1,7 +1,8 @@
 """Pinned English recognizer for the isolated live-call preview.
 
 Only preview installers stage this optional pack. It has no entry in the set
-of models approved for a public release, dictation or saved-transcript jobs.
+of models approved for a public release or saved-transcript jobs. In the Mac
+preview, the separate English dictation action can also use these weights.
 """
 from pathlib import Path
 import shutil

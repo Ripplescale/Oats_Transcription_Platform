@@ -28,11 +28,15 @@ struct PendingCleanup {
     reserved_bytes: usize,
 }
 
+pub(super) const ENGLISH_FILES: [&str; 4] = ["tokens.txt", "encoder-epoch-99-avg-1.int8.onnx",
+    "decoder-epoch-99-avg-1.int8.onnx", "joiner-epoch-99-avg-1.int8.onnx"];
+
 pub(super) fn backend(config: &Value) -> Result<&'static str, String> {
     match config.get("dictation_backend").and_then(Value::as_str) {
         None if config.get("dictation_backend").is_none() => Ok("trelis"),
         Some("trelis") => Ok("trelis"),
         Some("faster_whisper") => Ok("faster_whisper"),
+        Some("zipformer") if cfg!(target_os = "macos") => Ok("zipformer"),
         _ => Err("The selected dictation backend is unsupported.".into()),
     }
 }
@@ -75,6 +79,15 @@ impl Identity {
                 .join("faster_whisper_dictation.py"));
             for name in ["config.json", "model.bin", "tokenizer.json"] { paths.push(model.join(name)); }
         } else if let Some(root) = paths[2].parent().map(Path::to_path_buf) {
+            if backend(config)? == "zipformer" {
+                let pack = config["preview_english_path"].as_str().map(PathBuf::from)
+                    .ok_or("Set up the English speech pack first.")?;
+                for name in ENGLISH_FILES {
+                    paths.push(pack.join(name));
+                }
+                paths.push(root.join("sttbench/live_stream.py"));
+                paths.push(root.join("sttbench/live_english.py"));
+            }
             for name in [
                 "sttbench/runtime/api.py",
                 "sttbench/runtime/assets.py",
@@ -136,10 +149,15 @@ impl Worker {
     }
 
     fn spawn_command(identity: Identity, mut command: Command) -> Result<Self, String> {
-        let root = tempfile::Builder::new()
-            .prefix("oats-dictation-engine-")
-            .tempdir()
-            .map_err(|e| format!("Could not prepare dictation: {e}"))?;
+        // macOS commonly places TMPDIR below /var, a symlink. Create our
+        // private directory below its physical parent before path validation.
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("oats-dictation-engine-");
+        #[cfg(target_os = "macos")]
+        let temp = std::env::temp_dir().canonicalize().and_then(|dir| builder.tempdir_in(dir));
+        #[cfg(not(target_os = "macos"))]
+        let temp = builder.tempdir();
+        let root = temp.map_err(|e| format!("Could not prepare dictation: {e}"))?;
         let config_path = root.path().join("runtime.json");
         write_new(
             &config_path,
@@ -345,6 +363,10 @@ impl Worker {
                 "version": 1, "request_id": id, "audio_path": audio,
                 "model": "trelis", "language_mode": "hinglish"
             });
+            if backend(&self.identity.config)? == "zipformer" {
+                request["model"] = json!("zipformer");
+                request["language_mode"] = json!("english");
+            }
             if let Some(stream) = &expected_stream {
                 request["stream"] = stream.clone();
             }
@@ -477,6 +499,22 @@ fn validate_confirmed_live_result(result: &Value, final_request: bool) -> Result
 }
 
 fn validate_live_result(result: &Value, final_request: bool, selected: &str) -> Result<(), String> {
+    if selected == "zipformer" {
+        let valid = (|| {
+            let samples = result["audio_sample_count"].as_u64()?;
+            let confirmed = result["confirmed_samples"].as_u64()?;
+            let draft = result["draft_text"].as_str()?;
+            let text = result["text"].as_str()?;
+            Some(result["model"] == "zipformer" && result["language_mode"] == "english"
+                && result["dictation_backend"] == "zipformer" && result["live_delivery"] == "draft_only"
+                && samples <= 120 * 16_000
+                && [draft, text].iter().all(|s| s.encode_utf16().count() <= 32_768
+                    && !s.chars().any(char::is_control))
+                && if final_request { confirmed == samples && draft.is_empty() }
+                   else { confirmed == 0 && text.is_empty() })
+        })().unwrap_or(false);
+        return if valid { Ok(()) } else { Err("Invalid English dictation result.".into()) };
+    }
     if selected == "trelis" && result["live_delivery"] == "confirmed_phrases" {
         return validate_confirmed_live_result(result, final_request);
     }
@@ -1015,6 +1053,23 @@ mod tests {
         let normal = transcribe(&mut worker, &id()).unwrap().unwrap();
         assert_eq!(normal["fixture_count"], 4);
         assert!(normal.get("stream").is_none());
+    }
+
+    #[test]
+    fn english_preview_only_returns_drafts_until_stop() {
+        let draft = json!({"model":"zipformer","dictation_backend":"zipformer","language_mode":"english",
+            "live_delivery":"draft_only","audio_sample_count":16000,"confirmed_samples":0,"text":"","draft_text":"Monday"});
+        assert!(validate_live_result(&draft, false, "zipformer").is_ok());
+        assert!(validate_live_result(&draft, true, "zipformer").is_err());
+        assert!(validate_live_result(&draft, false, "trelis").is_err());
+        let mut final_text = draft.clone();
+        final_text["text"] = json!("Monday");
+        final_text["draft_text"] = json!("");
+        final_text["confirmed_samples"] = json!(16000);
+        assert!(validate_live_result(&final_text, false, "zipformer").is_err());
+        assert!(validate_live_result(&final_text, true, "zipformer").is_ok());
+        final_text["language_mode"] = json!("hinglish");
+        assert!(validate_live_result(&final_text, true, "zipformer").is_err());
     }
 
     #[test]
