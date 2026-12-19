@@ -1,0 +1,70 @@
+name: Oats Mac preview
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/oats-mac-low-memory]
+permissions:
+  contents: read
+concurrency:
+  group: oats-mac-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+      NEXT_TELEMETRY_DISABLED: '1'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Prepare native toolchain
+        run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          rustup update stable --no-self-update
+          rustup default stable
+          npm install --global pnpm@9.15.9 --ignore-scripts --no-audit --no-fund
+          pnpm --dir frontend install --frozen-lockfile
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/release
+          key: mac-${{ matrix.arch }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: mac-${{ matrix.arch }}-${{ hashFiles('Cargo.lock') }}-
+      - name: Build native application
+        working-directory: frontend
+        run: pnpm exec tauri build --bundles app,dmg -- --locked
+      - name: Check application architecture, signature and DMG
+        run: |
+          app=target/release/bundle/macos/oats.app
+          lipo -verify_arch "${{ matrix.arch }}" "$app/Contents/MacOS/xx"
+          lipo -verify_arch "${{ matrix.arch }}" "$app/Contents/MacOS/ffmpeg"
+          codesign --verify --deep --strict "$app"
+          mkdir preview
+          cp target/release/bundle/dmg/*.dmg "preview/Oats-${{ matrix.arch }}.dmg"
+          cd preview
+          hdiutil verify *.dmg
+          shasum -a 256 *.dmg > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Oats-Mac-${{ matrix.arch }}
+          path: preview/
+          if-no-files-found: error
+          retention-days: 14
