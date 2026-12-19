@@ -9,7 +9,6 @@ use stt_capture_core_tests::durable_capture::DurableRecorder;
 mod live_projection;
 
 const RATE: usize = 48_000;
-const SAMPLES: usize = 45 * RATE + RATE * 3 / 8;
 
 fn audio(path: &Path) -> Result<Vec<f32>> {
     let pcm = fs::read(path)?;
@@ -35,6 +34,8 @@ fn observe(job: &Path) -> Option<Value> {
 
 fn main() -> Result<()> {
     ensure!(env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted"));
+    let samples: usize = env::args().nth(1).ok_or_else(|| anyhow::anyhow!("missing length"))?.parse()?;
+    ensure!(samples == 45 * RATE + RATE * 3 / 8 || samples == 120 * RATE + RATE * 3 / 8);
     let root = env::current_dir()?;
     let job = root.join("synthetic job");
     let input = [audio(&root.join("mic.raw"))?, audio(&root.join("far.raw"))?];
@@ -49,8 +50,8 @@ fn main() -> Result<()> {
     let mut views = Vec::new();
     let mut current = 0;
     let mut last = 0.;
-    while current < SAMPLES {
-        let end = (current + RATE / 50).min(SAMPLES);
+    while current < samples {
+        let end = (current + RATE / 50).min(samples);
         let target = Duration::from_secs_f64(end as f64 / RATE as f64);
         thread::sleep(target.saturating_sub(start.elapsed()));
         let offset = current % (RATE * 10);
@@ -70,10 +71,10 @@ fn main() -> Result<()> {
         }
     }
     let samples_lost = recorder.sink.dropped_samples();
-    recorder.finish(SAMPLES as f64 / RATE as f64)?;
+    recorder.finish(samples as f64 / RATE as f64)?;
     ensure!(samples_lost == 0 && recorder.sink.dropped_samples() == 0);
-    let finish_s = start.elapsed().as_secs_f64() - SAMPLES as f64 / RATE as f64;
-    while start.elapsed().as_secs_f64() < SAMPLES as f64 / RATE as f64 + 15. {
+    let finish_s = start.elapsed().as_secs_f64() - samples as f64 / RATE as f64;
+    while start.elapsed().as_secs_f64() < samples as f64 / RATE as f64 + 15. {
         if let Some(status) = observe(&job) {
             if status["state"] == "complete" {
                 views.push(json!({"at":start.elapsed().as_secs_f64(), "status":status}));
@@ -86,6 +87,6 @@ fn main() -> Result<()> {
     ensure!(views.last().is_some_and(|v| v["status"]["state"] == "complete"));
     fs::write(root.join("generated-views.json"), serde_json::to_vec(&views)?)?;
     println!("Recorded {} samples per channel with {} lost. WAV verification took {:.3} s",
-             SAMPLES, samples_lost, finish_s);
+             samples, samples_lost, finish_s);
     Ok(())
 }

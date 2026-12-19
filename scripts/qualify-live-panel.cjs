@@ -33,6 +33,40 @@ function entry(i) {
   };
 }
 
+// Match each word only on its own track and only in its own ten-second round.
+// This counts the first frame containing the word, including changing live text.
+function checkTimings(frames, markers) {
+  const delays = [];
+  const totals = {};
+  for (const { word, start, track } of markers) {
+    let seen = 0;
+    const counts = frames.map(frame => ({
+      at: frame.at, count: frame[track].filter(w => w === word).length,
+    }));
+    for (let round = 0; round < 12; round++) {
+      const onset = start + round * 10;
+      const first = counts.find(frame => frame.at >= onset && frame.at < onset + 10 && frame.count > round);
+      if (first) {
+        seen++;
+        delays.push({ track, delay: first.at - onset });
+      }
+    }
+    totals[word] = [seen, counts.at(-1).count];
+  }
+  const measure = list => {
+    const times = list.map(item => item.delay).sort((a, b) => a - b);
+    const p = fraction => Number(times[Math.ceil(fraction * times.length) - 1]?.toFixed(3));
+    return { found: times.length, median: p(.5), p95: p(.95), worst: p(1) };
+  };
+  const byTrack = track => measure(delays.filter(item => item.track === track));
+  const report = { platform: process.env.PLATFORM, words: totals, total: measure(delays),
+    microphone: byTrack('microphone'), system: byTrack('system') };
+  console.log('Panel timing', JSON.stringify(report));
+  assert.equal(markers.length, 6);
+  assert.ok(Object.values(totals).every(([seen, count]) => seen === 12 && count === 12));
+  assert.ok(report.microphone.p95 <= 4 && report.system.p95 <= 4);
+}
+
 async function main() {
   const job = { state: 'running', live_engine: 'zipformer', segments: Array.from({ length: 1440 }, (_, i) => entry(i)) };
   const preferences = { timing: 'during-recording', profile: 'nemotron-20', languageMode: 'english', streaming: true };
@@ -64,13 +98,18 @@ async function main() {
   try {
     if (process.argv.includes('--generated')) {
       assert.equal(process.env.RUNNER_ENVIRONMENT, 'github-hosted');
-      const frames = JSON.parse(fs.readFileSync(path.join(
-        process.env.RUNNER_TEMP, 'oats-recording-test/generated-views.json'), 'utf8'));
+      const timed = process.argv.includes('--timed');
+      const base = path.join(process.env.RUNNER_TEMP, 'oats-recording-test', timed ? 'timed' : '');
+      const read = name => JSON.parse(fs.readFileSync(path.join(base, name), 'utf8'));
+      const frames = read('generated-views.json');
+      const words = [];
       assert.ok(frames.length > 30);
       const seen = new Set();
       const final = new Set();
       let labels = 0;
-      for (const { status } of frames) {
+      for (const { status, at } of frames) {
+        const frame = { at, microphone: [], system: [] };
+        if (timed) words.push(frame);
         assert.equal(status.live_engine, 'zipformer');
         run.job = status;
         run.recording = status.state === 'running';
@@ -86,6 +125,7 @@ async function main() {
           assert.equal(article.props['data-source-channel'], row.source_track);
           const text = article.findAllByType('p').find(p => p.props.dir === 'auto');
           assert.equal(text.children.join(''), transcript.romanizeTranscriptFillers(row.text));
+          if (timed) frame[row.source_track].push(...(text.children.join('').toLowerCase().match(/[a-z]+/g) ?? []));
           const liveBadge = article.findAllByType('span').some(s => s.children.join('') === 'Live');
           assert.equal(liveBadge, Boolean(row.provisional));
           if (liveBadge) {
@@ -106,6 +146,7 @@ async function main() {
       assert.deepEqual([...final].sort(), ['microphone', 'system']);
       assert.equal(run.job.state, 'complete');
       assert.ok(labels > 0);
+      if (timed) checkTimings(words, read('markers.json'));
       console.log('Recorder panel', JSON.stringify({ frames: frames.length, live_channels: seen.size,
         live_speaker_labels: labels, final_rows: ids().length }));
       return;

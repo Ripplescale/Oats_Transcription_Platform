@@ -19,8 +19,6 @@ import wave
 TOOLS = Path(__file__).resolve().parent.parent
 TRACKS = ("microphone", "system")
 RATE = 48000
-SAMPLES = 45 * RATE + RATE * 3 // 8
-DURATION = SAMPLES / RATE
 
 
 def read(path):
@@ -107,33 +105,69 @@ def prepare_windows(base):
     return root, assets, [audio / "mic-timed.wav", audio / "far-timed.wav"]
 
 
-def waveform(path):
+def marked_audio(base, bench):
+    """Time the first word of each short sentence from its first audible sample."""
+    phrases = [
+        ["Monday works for me.", "Sales are up this month.", "Budget for this project."],
+        ["Friday works for us.", "Shipping starts today.", "Price is the main issue."],
+    ]
+    if os.name == 'nt':
+        write(base / "phrases.json", sum(phrases, []))
+        run("powershell.exe", "-NonInteractive", "-NoProfile", "-File",
+            TOOLS / "recorder-check/voices.ps1", base)
+    else:
+        for i, phrase in enumerate(sum(phrases, [])):
+            sound = base / f"{i}.aiff"
+            run("say", "-r", 145 if i < 3 else 159, "-o", sound, phrase)
+            run("afconvert", sound, base / f"{i}.wav", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1")
+    inputs, markers = [], []
+    for side, (track, sentences) in enumerate(zip(TRACKS, phrases)):
+        clip = array("h", [0]) * (10 * RATE)
+        for index, (sentence, at) in enumerate(zip(sentences, (.58, 3.87, 7.12))):
+            samples = array("h", bench["samples"](base / f"{side * 3 + index}.wav", RATE))
+            voice = [i for i, s in enumerate(samples) if abs(s) >= 120]
+            first = max(0, voice[0] - RATE // 20)
+            segment = samples[first:voice[-1] + RATE // 20]
+            offset = round(at * RATE) - (voice[0] - first)
+            assert 0 < len(segment) < 2.8 * RATE and offset + len(segment) < len(clip)
+            clip[offset:offset + len(segment)] = segment
+            markers.append(dict(track=track, word=sentence.split()[0].lower(), start=at))
+        inputs.append(clip.tobytes())
+    write(base / "markers.json", markers)
+    return inputs
+
+
+def waveform(path, sample_count):
     with wave.open(str(path), "rb") as source:
         assert (source.getnchannels(), source.getframerate(), source.getsampwidth()) == (1, RATE, 2)
-        assert source.getnframes() == SAMPLES
-        return array("h", source.readframes(SAMPLES))
+        assert source.getnframes() == sample_count
+        return array("h", source.readframes(sample_count))
 
 
-def check_audio(capture, inputs):
+def check_audio(capture, inputs, sample_count):
     events = [json.loads(row) for row in (capture / "timeline.jsonl").read_text().splitlines()]
     assert events[-1]["kind"] == "capture_finalized"
     assert not any(event["kind"] == "gap" for event in events)
     saved = []
     for track, original in zip(TRACKS, inputs):
         packets = [item for item in events if item["kind"] == "audio_chunk" and item["track"] == track]
-        assert len(packets) == 46 and sum(p["sample_count"] for p in packets) == SAMPLES
-        assert packets[-1]["sample_count"] == SAMPLES % RATE
-        actual = waveform(capture / (track + ".wav"))
+        assert len(packets) == sample_count // RATE + 1 and sum(p["sample_count"] for p in packets) == sample_count
+        assert packets[-1]["sample_count"] == sample_count % RATE
+        actual = waveform(capture / (track + ".wav"), sample_count)
         expected = array("h", original)
         assert max(abs(value - expected[i % len(expected)]) for i, value in enumerate(actual)) <= 1
         saved.append(actual)
-    mix = waveform(capture / "audio.wav")
+    mix = waveform(capture / "audio.wav", sample_count)
     for a, b, value in zip(*saved, mix):
         assert min(32767, max(-32768, a + b)) == value
     return len(events)
 
 
-def check_speech(base, job, bench):
+def check_speech(base, job, bench, duration, timed):
+    keywords = bench["KEYWORDS"]
+    if timed:
+        markers = read(base / "markers.json")
+        keywords = [{m["word"] for m in markers if m["track"] == track} for track in TRACKS]
     result = read(job / "status.json")
     assert result["state"] == "complete" and result["live_engine"] == "zipformer"
     assert not result.get("live_speaker_error")
@@ -143,20 +177,20 @@ def check_speech(base, job, bench):
     if len(live) < 30:
         raise RuntimeError(f"Only {len(live)} live updates")
     first, hits = {}, []
-    for track, targets in zip(TRACKS, bench["KEYWORDS"]):
+    for track, targets in zip(TRACKS, keywords):
         rows = [s for s in result["segments"] if s["source_track"] == track]
         cursor = 0
         for segment in rows:
             assert not segment.get("provisional") and segment["model_id"] == "zipformer"
             assert abs(cursor - segment["start_seconds"]) < 1 / RATE
             cursor = segment["end_seconds"]
-        assert abs(cursor - DURATION) < 1 / RATE
+        assert abs(cursor - duration) < 1 / RATE
         numbered = [row for row in rows if row.get("live_speakers", {}).get("slots")]
         assert bool(numbered) == (track == "system")
         text = " ".join(row["text"] for row in rows).lower()
         words = re.findall("[a-z]+", text)
-        assert not set(words).intersection(bench["KEYWORDS"][1 - len(hits)])
-        hits.append(sum(min(words.count(target), 4) for target in targets))
+        assert not set(words).intersection(keywords[1 - len(hits)])
+        hits.append(sum(min(words.count(target), int(duration // 10)) for target in targets))
         for view in live:
             if any(row["source_track"] == track and row["text"].strip()
                    for row in view["status"].get("live_partials", [])):
@@ -167,11 +201,11 @@ def check_speech(base, job, bench):
     lags = [max(0, v["at"] - v["status"]["processed_audio_seconds"])
             for v in live if v["status"]["processed_audio_seconds"] > 10]
     lag = bench["percentile"](lags, .95)
-    stop = round(views[-1]["at"] - DURATION, 3)
+    stop = round(views[-1]["at"] - duration, 3)
     print("Recorder result", json.dumps(dict(platform=os.environ["PLATFORM"], frames=len(live),
-          first_live_s=first, targets=hits, duration=DURATION, packet_lag_p95=lag, stop_s=stop,
+          first_live_s=first, targets=hits, duration=duration, packet_lag_p95=lag, stop_s=stop,
           segments=len(result["segments"]), numbered_remote=len(numbered))), flush=True)
-    if min(hits) < 12 or len(first) != 2 or max(first.values()) > 8 or lag > 3 or stop > 5:
+    if min(hits) < (30 if timed else 12) or len(first) != 2 or max(first.values()) > 8 or lag > 3 or stop > 5:
         raise RuntimeError("The integrated call missed a speech or latency check")
 
 
@@ -185,18 +219,26 @@ def main():
     assert config["network_inference"] is False and config["preview_english_path"]
     bench = runpy.run_path(str(TOOLS / "qualify-live-call.py"))
     inputs = [bench["samples"](path, RATE) for path in paths]
+    record(base, assets, config, bench, inputs, 45, False)
+    timed = base / "timed"
+    timed.mkdir()
+    record(timed, assets, config, bench, marked_audio(timed, bench), 120, True)
+
+
+def record(base, assets, config, bench, inputs, seconds, timed):
+    sample_count = seconds * RATE + RATE * 3 // 8
     for name, data in zip(("mic", "far"), inputs):
         (base / (name + ".raw")).write_bytes(data)
     job = base / "synthetic job"
     job.mkdir()
     source = job / "worker source"
     shutil.copytree(Path(config["worker_script"]).parent, source)
-    config.update(worker_script=str(source / "worker.py"), registry_path=str(source / "models.json"),
+    config = dict(config, worker_script=str(source / "worker.py"), registry_path=str(source / "models.json"),
                   callhome_model=str(assets / "resources/callhome/ls_eend_callhome_step.onnx"))
     runtime = job / "runtime-snapshot.json"
     write(runtime, config)
-    tool = temp / "oats-recorder-build/debug/examples" / ("generated_capture.exe" if os.name == "nt" else "generated_capture")
-    with started([tool], cwd=base, stdout=subprocess.PIPE, stdin=subprocess.PIPE, text=True) as recorder:
+    tool = Path(os.environ["RUNNER_TEMP"]) / "oats-recorder-build/release/examples" / ("generated_capture.exe" if os.name == "nt" else "generated_capture")
+    with started([tool, sample_count], cwd=base, stdout=subprocess.PIPE, stdin=subprocess.PIPE, text=True) as recorder:
         session_id = str(uuid.UUID(recorder.stdout.readline().strip()))
         capture = base / "synthetic recordings" / session_id
         assert (capture / "session.json").is_file()
@@ -210,16 +252,16 @@ def main():
         with started(command, cwd=base, env=env, stdin=subprocess.DEVNULL) as process:
             recorder.stdin.write("begin\n")
             recorder.stdin.flush()
-            code = recorder.wait(timeout=90)
+            code = recorder.wait(timeout=seconds + 60)
             print(recorder.stdout.read().strip(), flush=True)
             if code or process.wait(timeout=15):
                 status = job / "status.json"
                 if status.exists():
                     print("Worker state", read(status).get("state"), read(status).get("error"), flush=True)
                 raise RuntimeError("Recorder or worker did not finish")
-    check_speech(base, job, bench)
-    rows = check_audio(capture, inputs)
-    print("Verified playback", SAMPLES, "samples on each input and mix,", rows, "journal rows", flush=True)
+    check_speech(base, job, bench, sample_count / RATE, timed)
+    rows = check_audio(capture, inputs, sample_count)
+    print("Verified playback", sample_count, "samples on each input and mix,", rows, "journal rows", flush=True)
 
 
 if __name__ == "__main__":

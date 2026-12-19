@@ -54,9 +54,9 @@ jobs:
           examples.mkdir(exist_ok=True)
           shutil.copyfile("scripts/recorder-check/generated_capture.rs", examples / "generated_capture.rs")
           target = pathlib.Path(os.environ["RUNNER_TEMP"]).resolve() / "oats-recorder-build"
-          subprocess.run(["cargo", "build", "--locked", "--manifest-path", root / "Cargo.toml",
+          subprocess.run(["cargo", "build", "--release", "--locked", "--manifest-path", root / "Cargo.toml",
                           "--target-dir", target, "--example", "generated_capture"], check=True)
-      - name: Record overlapping voices and verify the transcript and saved audio
+      - name: Record both sides and verify the saved audio and timed utterances
         run: python -I -B scripts/recorder-check/run.py
       - name: Render the observed live and final words in the React test renderer
         shell: bash
@@ -64,3 +64,4 @@ jobs:
           npm install --global pnpm@9.15.9 --ignore-scripts --no-audit --no-fund
           pnpm --dir frontend install --frozen-lockfile
           node scripts/qualify-live-panel.cjs --generated
+          node scripts/qualify-live-panel.cjs --generated --timed
