@@ -2,17 +2,19 @@
 
 **Local multilingual meeting transcription and Hindi–English dictation.**
 
-Record a call and take notes, or speak into the app where you are already writing. oats runs speech recognition on your Windows PC and keeps your recordings, notes and transcripts locally.
+Record a call and take notes, or speak into the app where you are already writing. oats runs speech recognition locally and keeps your recordings, notes and transcripts on your computer.
 
 *I listen and I don't judge.*
 
-**[Download for Windows](https://github.com/Ripplescale/Oats_Transcription_Platform/releases/download/setup-d1acc751d82e46e9b8e0/Oats-Setup.exe)** · [Installation guide](docs/COMPLETE_SETUP.md) · [Releases](https://github.com/Ripplescale/Oats_Transcription_Platform/releases) · [How it works](docs/HOW_IT_WORKS.md)
+**[Mac preview and setup](docs/MACOS.md)** · [Memory measurements](docs/MEMORY.md) · **[Download for Windows](https://github.com/Ripplescale/Oats_Transcription_Platform/releases/download/setup-d1acc751d82e46e9b8e0/Oats-Setup.exe)** · [Installation guide](docs/COMPLETE_SETUP.md) · [Releases](https://github.com/Ripplescale/Oats_Transcription_Platform/releases) · [How it works](docs/HOW_IT_WORKS.md)
 
 ![oats workspace with notes, recording playback and an expandable transcript](docs/assets/xx-workspace.png)
 
 *Screenshots use fictional conversations and notes.*
 
 **Explore:** [Transcription](#meeting-transcription) · [Dictation](#dictation-into-another-app) · [Notes and organisation](#notes-and-organisation) · [Install and update](#install-and-update)
+
+The feature guide below describes Windows. The [Mac preview](docs/MACOS.md) covers Apple silicon and Intel Macs on macOS 15 or newer, including the differences in live transcription and dictation.
 
 ## Two ways to use oats
 
@@ -32,7 +34,7 @@ Record a call and take notes, or speak into the app where you are already writin
 - **Capture both sides of a call.** Microphone and computer audio are recorded separately, with timing information for playback and recovery.
 - **Write while recording.** Notes autosave independently of transcription. You can return to Home and browse other notes while a meeting continues recording.
 - **Choose when to transcribe.** A compatible Intel GPU supports Trelis updates during recording. Nemotron offers 20-second recording windows for 26 languages, including Japanese, Spanish, German, and French. CPU Trelis, IndicConformer, and deferred sessions run once the recording is saved.
-- **Get the first transcript sooner.** On a compatible Windows Intel GPU, oats starts loading Trelis in the background when the app opens. The first meeting can use that worker even if loading is still in progress.
+- **Get the first transcript sooner.** On compatible Windows Intel GPUs, oats preloads Trelis when memory allows. Otherwise the model loads when needed. Live transcription stays enabled, though the first words can take longer to appear. See [memory measurements](docs/MEMORY.md).
 - **Choose how to set the spoken language.** Pick a language in **Settings → Transcription**, or set up **Auto language** so AmberNet can identify it from the first clear speech. English, Hindi, and Hinglish use Trelis. Nemotron handles Japanese, Spanish, German, French, and 22 other languages. IndicConformer handles the 21 other supported Indian languages.
 - **See the opening words sooner.** Live Trelis transcription processes the first ten seconds of each meeting in two five-second windows, then switches to ten-second windows. When you stop, it processes the remaining audio. Older runtimes that lack either window length keep their supported fixed setting. For deferred transcription and saved-audio replays, you can choose a fixed window of 5, 10 or 20 seconds.
 - **Start from a call prompt.** Supported Zoom and Teams desktop activity can show **Record call / Dismiss**. You decide whether to record; oats does not automatically join or record a meeting. [Detection coverage](docs/MEETING_DETECTION.md).

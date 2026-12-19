@@ -34,7 +34,7 @@ jobs:
           SOURCE_SHA: ${{ inputs.revision }}
           ARCH: ${{ matrix.arch }}
         run: |
-          if [[ -z "$SOURCE_SHA" ]]; then SOURCE_SHA=$(cat scripts/preview-revision.txt); fi
+          if [[ -z "$SOURCE_SHA" ]]; then SOURCE_SHA=$(awk -v arch="$ARCH" '$1 == arch {print $2}' scripts/preview-revision.txt); fi
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           workflow=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$SOURCE_SHA" \
             --jq '.workflow_runs[] | select(.path == ".github/workflows/oats-macos.yml" and .head_branch == "codex/oats-mac-low-memory" and .event == "push") | .id' | head -1)
