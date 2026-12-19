@@ -16,7 +16,7 @@ The comparison used the same audio and polling schedule before and after the pau
 | Confirmed target blocks in nine constructed sequences | 18 of 23 | 21 of 23 |
 | Matching confirmations on 132 supported source clips | 69 | 70 |
 
-Across 170 scenarios, no previously correct confirmation was lost or delayed. Neither policy changed away from Hinglish on the 12 original conversational clips starting on Trelis, silence or three brief Gujarati insertions. Both chose Gujarati in the two-track overlap control. The short Spanish?French?Spanish sequence still missed the French transition.
+Across 170 scenarios, no previously correct confirmation was lost or delayed. Neither policy changed away from Hinglish on the 12 original conversational clips starting on Trelis, silence or three brief Gujarati insertions. Both chose Gujarati in the two-track overlap control. The short Spanish to French to Spanish sequence still missed the French transition.
 
 The 505-second montage joins [FLEURS](https://huggingface.co/datasets/google/fleurs) Gujarati test speech and [CoSHE-500](https://huggingface.co/datasets/Trelis/CoSHE-500) conversational Hindi-English clips. In the first return, the speech changed at 107.4 seconds. The first strong result arrived at 124 and expired after 30 seconds. The 94.77% result at 154 was below threshold. Two later strong checks at 172 and 178 caused the delay. Rechecking the pause at 124 yielded 96.78% and 95.68% on separate audio, confirmed at 127. The revised correction starts at 114, leaving 6.6 seconds before the first verified boundary.
 
