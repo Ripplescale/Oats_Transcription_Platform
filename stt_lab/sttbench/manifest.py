@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import time
 import wave
 from pathlib import Path
@@ -34,25 +33,10 @@ def input_manifest_digest(document: dict) -> str:
     return digest(unannotated)
 
 
-def _open_status_reader(name, flags):
-    """Allow a Windows reader to finish the old snapshot while the next one is published."""
-    import _winapi
-    import msvcrt
-    # GENERIC_READ, share read + write + rename, OPEN_EXISTING, normal attributes.
-    handle = _winapi.CreateFile(name, 0x80000000, 1 | 2 | 4, 0, 3, 0x80, 0)
-    try:
-        return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
-    except BaseException:
-        _winapi.CloseHandle(handle)
-        raise
-
-
 def read_json(path: Path) -> Any:
-    opener = None
-    if os.name == "nt" and path.name in ("status.json", "live-progress.json"):
-        opener = _open_status_reader
-    with open(path, "r", encoding="utf-8-sig", opener=opener) as stream:
-        data = stream.read()
+    # Close the handle before parsing or decoding. Windows can prevent an
+    # atomic replacement until the reader releases the old file.
+    data = path.read_bytes().decode("utf-8-sig")
     return json.loads(data, parse_constant=lambda value: (_ for _ in ()).throw(ValueError(f"Invalid number: {value}")))
 
 

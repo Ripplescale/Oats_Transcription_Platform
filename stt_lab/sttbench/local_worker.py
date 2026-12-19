@@ -28,6 +28,7 @@ from sttbench.speech_gate import assess_window
 PROFILES = {f'trelis-{seconds}': ('trelis', seconds) for seconds in (5, 10, 15, 20)}
 PROFILES.update({'trelis-auto': ('trelis', 10), 'nemotron-live': ('nemotron', 1), 'nemotron-20': ('nemotron', 20), 'indicconformer-20': ('indicconformer', 20)})
 TRACKS = ('microphone', 'system')
+_WINDOWS_SNAPSHOTS = sys.platform == 'win32'
 
 
 def window_end(profile: str, seconds: int, cursor: float, limit: float, finalized: bool) -> float | None:
@@ -54,7 +55,7 @@ def write_json(path: Path, value):
     Historical jobs retain their immutable worker, so their checkpoint bytes and
     downstream speaker identity bindings are never rewritten by this change.
     """
-    if sys.platform != 'win32':
+    if not _WINDOWS_SNAPSHOTS:
         _write_json(path, value, compact=True)
         return True
     # Keep decoding while a Windows reader holds a progress or history file.

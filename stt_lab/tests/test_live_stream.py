@@ -243,8 +243,7 @@ class StreamingTest(unittest.TestCase):
                 raise exc
             return replace(source, target)
 
-        fake_windows = SimpleNamespace(platform="win32", stderr=worker.sys.stderr)
-        with patch.object(worker, "sys", fake_windows), patch.object(Path, "replace", publish):
+        with patch.object(worker, "_WINDOWS_SNAPSHOTS", True), patch.object(Path, "replace", publish):
             status = self.process()
         self.assertEqual(sum(blocks.values()), 0)
         self.assertEqual(read_json(status_path), status)
@@ -271,8 +270,7 @@ class StreamingTest(unittest.TestCase):
                 raise failure
             return real(source, target)
 
-        fake_windows = SimpleNamespace(platform="win32", stderr=worker.sys.stderr)
-        with patch.object(worker, "sys", fake_windows), patch.object(worker.time, "sleep"):
+        with patch.object(worker, "_WINDOWS_SNAPSHOTS", True), patch.object(worker.time, "sleep"):
             with patch.object(Path, "replace", retry):
                 self.assertTrue(worker.write_json(path, terminal))
             self.assertEqual(interrupted, 14)
@@ -286,17 +284,12 @@ class StreamingTest(unittest.TestCase):
                     worker.write_json(self.job / "live-progress.json", {})
 
     @unittest.skipUnless(worker.sys.platform == "win32", "Windows file sharing")
-    def test_windows_can_publish_while_a_reader_is_still_open(self):
-        from sttbench.manifest import _open_status_reader
-
+    def test_windows_keeps_old_snapshot_until_reader_closes(self):
         path = self.job / "status.json"
-        write_json(path, {"version": 1})
-        with open(path, "r", encoding="utf-8", opener=_open_status_reader) as earlier:
-            write_json(path, {"version": 2}, replace_attempts=1)
-            self.assertEqual(json.load(earlier), {"version": 1})
-            self.assertEqual(read_json(path), {"version": 2})
+        write_json(path, {"version": 2})
         live = {"stream_id": "ours", "phase": "streaming", "state": "running"}
-        with path.open("rb"):
+        with path.open("rb") as original:
+            self.assertEqual(json.load(original), {"version": 2})
             self.assertFalse(worker.write_json(path, live))
             self.assertEqual(read_json(path), {"version": 2})
         self.assertTrue(worker.write_json(path, live))
