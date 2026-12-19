@@ -60,6 +60,8 @@ impl Profile {
         let model = &config["models"][self.model];
         match self.model {
             "nemotron" => true,
+            "trelis" if cfg!(target_os = "macos") && model["backend"] == "transformers" =>
+                model["device"] == "mps" && model["dtype"] == "float16" && model["mac_live_ready"] == true,
             "trelis" => model["backend"] == "openvino" && model["device"] == "GPU" &&
                 model["export_path"].as_str().is_some_and(|p| Path::new(p).join("conversion-provenance.json").is_file()),
             _ => false,
@@ -74,7 +76,7 @@ impl Profile {
         let available = !installed.is_empty();
         let live = available && can_preview;
         let reason = if !supported { "Install or update the local STT runtime for this window length".to_owned() }
-            else if automatic && !can_preview { "Automatic live Trelis requires a configured OpenVINO GPU runtime.".to_owned() }
+            else if automatic && !can_preview { "Automatic live Trelis requires a configured GPU runtime.".to_owned() }
             else if !available { "Install the local runtime and selected language model".to_owned() }
             else if automatic { "Live Trelis uses two 5-second windows, then 10-second windows.".to_owned() }
             else if live { format!("Buffered previews use {seconds}-second audio windows plus processing time") }
@@ -91,6 +93,18 @@ impl Profile {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_verified_metal_configs_offer_live_trelis() {
+        let profile = profile_for("trelis-20").unwrap();
+        let mut config = json!({"models":{"trelis":{"backend":"transformers","device":"mps","dtype":"float16"}}});
+        assert!(!profile.supports_live(&config));
+        config["models"]["trelis"]["mac_live_ready"] = true.into();
+        assert!(profile.supports_live(&config));
+        config["models"]["trelis"]["device"] = "cpu".into();
+        assert!(!profile.supports_live(&config));
+    }
 
     #[test]
     fn each_manual_language_has_one_profile() {

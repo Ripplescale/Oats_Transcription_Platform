@@ -42,7 +42,7 @@ impl Drop for SessionEngineGuard {
 }
 
 fn expire_idle_model() {
-    let limit = memory_policy::current().idle_limit();
+    let limit = crate::memory_mode().idle_limit();
     #[cfg(windows)]
     crate::local_transcription::expire_meeting_model_prewarm(limit);
     if is_busy() { return; }
@@ -446,7 +446,7 @@ impl Dictation {
         };
         log::info!("Dictation stop-to-text {:.3}s for {:.3}s audio", stopped.elapsed().as_secs_f64(), audio.duration_seconds);
         if cancelled.load(Ordering::Acquire) { return Outcome::Cancelled; }
-        engine_guard.keep = memory_policy::current() != Mode::OnDemand;
+        engine_guard.keep = crate::memory_mode() != Mode::OnDemand;
         let state = delivery.lock().unwrap_or_else(|p| p.into_inner());
         if text.trim().is_empty() && state.ledger.inserted_characters() == 0 {
             return Outcome::Ready(None, "No speech was detected. Try again.".into());
@@ -526,7 +526,7 @@ pub fn start(app: &tauri::AppHandle) {
         tokio::time::sleep(Duration::from_secs(2)).await;
         if preparation.0.closing.load(Ordering::Acquire) { return; }
         // Defer both the hidden WebView and the model on smaller PCs.
-        if cfg!(windows) && memory_policy::current() == Mode::Preload {
+        if cfg!(windows) && crate::memory_mode() == Mode::Preload {
             let overlay = preparation.clone();
             let _ = preparation.0.app.run_on_main_thread(move || {
                 if let Err(error) = overlay.prepare_overlay() { log::debug!("Dictation indicator preparation: {error}"); }

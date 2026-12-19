@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: oats-mac-preview-${{ github.ref }}
+  group: oats-mac-verified-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -17,7 +17,26 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - run: cargo test --locked --manifest-path frontend/src-tauri/capture-core-tests/Cargo.toml --lib recording_state
+      - name: Exercise capture, recovery, profile and memory policies
+        run: |
+          # Darwin's /var points to /private/var. Use the physical test root.
+          # Production recording paths still reject every symlink.
+          export TMPDIR="$(cd "$TMPDIR" && pwd -P)"
+          cargo test --locked --manifest-path frontend/src-tauri/capture-core-tests/Cargo.toml --lib -- recording_state durable_capture transcription_profiles memory_policy
+  speech-test:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install the speech runtime on a clean Mac and decode synthetic audio
+        run: |
+          bash scripts/prepare-macos.sh
+          dest="$PWD/frontend/src-tauri/binaries/mac-setup"
+          tar -xzf "$dest/python.tar.gz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/python/bin/python3" -I -B "$dest/stt_lab/tools/setup_macos.py" --data-root "$RUNNER_TEMP/Oats test"
+          test -s "$RUNNER_TEMP/Oats test/runtime.json"
   package:
     strategy:
       fail-fast: false

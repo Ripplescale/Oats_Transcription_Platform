@@ -140,6 +140,9 @@ def provision(root: Path, include_languages: bool, mps: bool) -> None:
               "summaries_enabled": False, "network_inference": False}
     disable_network()
     smoke_test(config, root)
+    # Only opt in after the installed model completed real Metal inference.
+    # The continuous worker already consumes committed windows on both tracks.
+    config["models"]["trelis"]["mac_live_ready"] = mps
     candidate = root / "runtime" / f"candidate-{digest(config)[:16]}.json"
     if not candidate.exists():
         worker._write_new_json(candidate, config)

@@ -15,7 +15,7 @@ pub(crate) enum Mode {
     Preload,
 }
 
-fn choose(total: u64, available: u64, on_demand: bool) -> Mode {
+pub(crate) fn choose(total: u64, available: u64, on_demand: bool) -> Mode {
     // A failed memory query reports zero. Be conservative in that case.
     if on_demand || total <= LOW_MEMORY || available < KEEP_HEADROOM {
         Mode::OnDemand
@@ -24,13 +24,6 @@ fn choose(total: u64, available: u64, on_demand: bool) -> Mode {
     } else {
         Mode::Preload
     }
-}
-
-pub(crate) fn current() -> Mode {
-    let mut system = sysinfo::System::new();
-    system.refresh_memory();
-    choose(system.total_memory(), system.available_memory(),
-        std::env::var_os("OATS_LOW_MEMORY").as_deref() == Some(std::ffi::OsStr::new("1")))
 }
 
 impl Mode {

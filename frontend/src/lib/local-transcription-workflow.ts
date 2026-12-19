@@ -78,6 +78,21 @@ function jobPreferences(job: LocalJob, languageMode: LocalLanguageMode): Workflo
   return { profile: job.profile, languageMode: localLanguageMode(job.language_mode ?? legacyLanguage),
     timing: ['live-draft', 'live-final', 'fallback'].includes(job.workflow_role ?? '') ? 'during-recording' : 'after-recording' };
 }
+// The native checkpoint and workspace keep the complete recognition audit trail.
+// Live rendering uses the text and review flags, never the decoder diagnostics.
+function displayJob(job: LocalJob): LocalJob {
+  const { superseded_segments: _history, ...visible } = job;
+  if (visible.segments) {
+    visible.segments = visible.segments.map(segment => {
+      const { recognition: _raw, recognition_original, ...fields } =
+        segment as LocalSegment & { recognition?: unknown };
+      return recognition_original?.text == null ? fields
+        : { ...fields, recognition_original: { text: recognition_original.text } };
+    });
+  }
+  return visible;
+}
+
 type Invoke = <T>(command: string, args?: Record<string, unknown>) => Promise<T>;
 interface Dependencies { invoke: Invoke; changed: (state: WorkflowState) => void; imported: (meetingId: string) => void; stopped: (meetingId?: string, error?: string) => void }
 
@@ -394,7 +409,7 @@ export class LocalWorkflow {
       if (localActiveProfile(job.profile) || job.profile === 'apex-20') {
         run.preferences = { ...run.preferences, profile: job.profile };
       }
-      run.job = { ...job, session_dir: run.capture.session_dir, ...(run.role ? { workflow_role: run.role } : {}) };
+      run.job = { ...displayJob(job), session_dir: run.capture.session_dir, ...(run.role ? { workflow_role: run.role } : {}) };
       run.error = undefined;
     } catch (error) {
       run.error = `Transcription did not start. Audio remains saved. ${String(error)}`;
@@ -564,11 +579,21 @@ export class LocalWorkflow {
           else await this.ensureMeeting(run);
         }
         this.detectRecordingLanguage(run);
-        if (run.job) {
+        // An older, fully imported meeting is read through its workspace when
+        // opened. Keep its small job pointer, not every prior transcript in RAM.
+        const archived = run.job?.state === 'complete' && run.importedState === 'complete'
+          && run.importedRevision === run.job.segments_revision && run.importedCount != null
+          && !!run.transcriptMeetingId && !run.recording && !run.error && !run.needsRecovery
+          && run.capture.session_id !== this.state.currentSession
+          && (run.role === 'live-final' || run.role === 'final') && !run.fallbackRequested;
+        if (archived && run.job) {
+          delete run.job.segments;
+          delete run.job.superseded_segments;
+        } else if (run.job) {
           try {
             if (!run.job.segments || !isTerminalJob(run.job.state)) {
               const next = await this.dependencies.invoke<LocalJob>('get_local_transcription_status', { jobId: run.job.job_id });
-              run.job = { ...run.job, ...next };
+              run.job = { ...run.job, ...displayJob(next) };
             }
             if (isTerminalJob(run.job.state)) run.stopError = undefined;
             const count = run.job.segments?.length ?? 0;

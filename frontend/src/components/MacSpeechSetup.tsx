@@ -44,7 +44,7 @@ export function MacSpeechSetup({ onReady }: { onReady?: () => void }) {
   };
   return <section className="space-y-3 rounded-xl border border-[var(--xx-border)] bg-[var(--xx-paper)] p-4 text-sm">
     <h2 className="font-medium">Speech recognition on this Mac</h2>
-    <p>{ready ? 'English, Hindi and Hinglish are ready.' : 'Install Trelis for English, Hindi and Hinglish. Allow about 9 GB of free space.'} Trelis transcribes after you finish recording. Your audio stays on this Mac.</p>
+    <p>{ready ? 'English, Hindi and Hinglish are ready.' : 'Install Trelis for English, Hindi and Hinglish. Allow about 9 GB of free space.'} On Macs with working Metal acceleration, Trelis transcribes during recording. CPU transcription starts after you finish. Your audio stays on this Mac.</p>
     <p>Allow microphone and system audio access when macOS asks. To change access later, open System Settings → Privacy &amp; Security.</p>
     {!ready && <label className="flex items-start gap-2">
       <input type="checkbox" checked={extra} disabled={running} onChange={event => setExtra(event.target.checked)} />

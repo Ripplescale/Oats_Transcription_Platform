@@ -1,3 +1,6 @@
+#[cfg(test)]
+#[path = "../../src/memory_policy.rs"]
+mod memory_policy;
 #[path = "../../src/audio/durable_capture.rs"]
 pub mod durable_capture;
 #[cfg(all(test, windows))]

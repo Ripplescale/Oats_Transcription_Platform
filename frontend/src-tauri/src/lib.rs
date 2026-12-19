@@ -60,6 +60,14 @@ pub mod tray;
 mod meeting_detection;
 mod memory_policy;
 mod mac_setup;
+
+pub(crate) fn memory_mode() -> memory_policy::Mode {
+    let mut system = sysinfo::System::new();
+    system.refresh_memory();
+    memory_policy::choose(system.total_memory(), system.available_memory(),
+        std::env::var_os("OATS_LOW_MEMORY").as_deref() == Some(std::ffi::OsStr::new("1")))
+}
+
 mod dictation;
 mod updates;
 mod runtime_workdirs;

@@ -45,6 +45,34 @@ test('same-count context recovery revision reimports the selected text and survi
   assert.equal(f.live().importedRevision, 3);
 });
 
+test('live updates retain review text but release old meetings and recognition diagnostics', async () => {
+  const f = fixture();
+  await f.workflow.captureStarted(capture);
+  const run = f.live();
+  const words = { ...segment(), recognition: { diagnostics: 'large' },
+    recognition_original: { text: 'first pass', diagnostics: 'large' } };
+  f.status(run, { segments: [words], segments_revision: 1, superseded_segments: [words] });
+  await f.workflow.tick();
+  assert.equal(run.job.segments[0].text, words.text);
+  assert.equal(run.job.segments[0].recognition_original.text, 'first pass');
+  assert.equal(run.job.segments[0].recognition, undefined);
+  assert.equal(run.job.superseded_segments, undefined);
+  await f.workflow.captureStopped(capture);
+  f.status(run, { state: 'complete' });
+  await f.workflow.tick();
+  assert.equal(run.importedCount, 1);
+  assert.equal(run.job.segments.length, 1, 'current transcript stays visible');
+  await f.workflow.captureStarted(second);
+  assert.equal(run.job.segments, undefined);
+  assert.equal(run.importedCount, 1);
+  const before = f.count('get_local_transcription_status');
+  f.reload();
+  await f.workflow.refreshAfterReload(second);
+  const oldPolls = f.calls.filter(call => call.command === 'get_local_transcription_status')
+    .slice(before).filter(call => call.args.jobId === run.job.job_id);
+  assert.equal(oldPolls.length, 0, 'a completed prior call is not read back into memory on restart');
+});
+
 function fixture(previous) {
   const calls = [], imports = [], stops = [], jobs = new Map(), speakers = new Map(), meetings = new Map(), bindings = new Map();
   const importFailures = new Set(), startFailures = new Set();

@@ -168,7 +168,7 @@ fn require_runtime_profile(config: &Value, profile: &str) -> Result<(), String> 
     let (model, seconds) = profile_parts(profile)?;
     if profile == "trelis-auto" {
         if !trelis_live_gpu(config) {
-            return Err("Automatic live Trelis requires a configured OpenVINO GPU runtime.".into());
+            return Err("Automatic live Trelis requires a configured GPU runtime.".into());
         }
         if !registry_supports_profile(runtime_registry(config).as_ref(), profile) {
             return Err("Automatic live Trelis requires a runtime with both 5-second and 10-second windows. Update the local STT runtime; saved recordings are preserved.".into());
@@ -301,7 +301,7 @@ fn worker_activity(children: &mut WorkerChildren) -> Result<WorkerActivity, std:
 pub(crate) fn start_meeting_model_prewarm() {
     tauri::async_runtime::spawn_blocking(|| {
         let result = (|| -> Result<(), String> {
-            if crate::memory_policy::current() != crate::memory_policy::Mode::Preload { return Ok(()); }
+            if crate::memory_mode() != crate::memory_policy::Mode::Preload { return Ok(()); }
             let Some(startup) = meeting_model_prewarm::Startup::prepare(&config_path()?)? else { return Ok(()); };
             let _update_start = crate::updates::start_lease()?;
             let Ok(mut children) = CHILDREN.try_lock() else { return Ok(()); };
@@ -617,6 +617,9 @@ fn capture_ready_for_final(session: &Path) -> Result<bool, String> {
 }
 
 fn trelis_live_gpu(config: &Value) -> bool {
+    if cfg!(target_os = "macos") && config["models"]["trelis"]["backend"] == "transformers" {
+        return profile_for("trelis-20").is_ok_and(|profile| profile.supports_live(config));
+    }
     config["models"]["trelis"]["backend"] == "openvino" && config["models"]["trelis"]["device"] == "GPU"
 }
 
