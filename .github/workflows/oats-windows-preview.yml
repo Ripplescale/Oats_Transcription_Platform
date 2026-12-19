@@ -76,6 +76,15 @@ jobs:
           "LIBCLANG_PATH=$nativeClang" >> $env:GITHUB_ENV
           "ORT_LIB_LOCATION=$native\binaries\onnxruntime" >> $env:GITHUB_ENV
 
+      - name: Reuse locked native dependencies
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ${{ runner.temp }}/oats-target/x86_64-pc-windows-msvc/release
+          key: win-live-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: win-live-${{ hashFiles('Cargo.lock') }}-
       - name: Check frontend and capture behavior before staging
         working-directory: frontend
         run: |
@@ -238,7 +247,11 @@ jobs:
           Enter-VsDevShell -VsInstallPath $env:OATS_VS -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64' | Out-Null
           Remove-Item -LiteralPath Env:WHISPER_DONT_GENERATE_BINDINGS -ErrorAction SilentlyContinue
           if (Test-Path Env:OATS_UPDATER_PUBLIC_KEY) { throw 'A preview cannot be built with update credentials' }
-          pnpm exec tauri build --target x86_64-pc-windows-msvc --no-bundle -- --locked -j 2
+          # Pass Cargo's flags as literal arguments. An unquoted -- can be
+          # consumed by PowerShell before Tauri sees the separator.
+          $tauriArguments = @('exec', 'tauri', 'build', '--target', 'x86_64-pc-windows-msvc',
+                              '--no-bundle', '--', '--locked', '-j', '2')
+          & pnpm.cmd @tauriArguments
           if ($LASTEXITCODE) { throw 'Windows preview build failed' }
           if (!(Test-Path -LiteralPath out/index.html -PathType Leaf)) { throw 'Missing frontend export' }
 
