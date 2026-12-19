@@ -1,0 +1,54 @@
+name: Verify the downloaded Mac preview
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Full commit SHA of the preview build on the test branch
+        required: true
+  push:
+    branches: [codex/oats-mac-low-memory]
+    paths: ['scripts/verify-macos.sh']
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  launch:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Download the exact test branch artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ inputs.revision || github.event.before }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          workflow=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$SOURCE_SHA" \
+            --jq '.workflow_runs[] | select(.path == ".github/workflows/oats-macos.yml" and .head_branch == "codex/oats-mac-low-memory" and .event == "push") | .id' | head -1)
+          test -n "$workflow"
+          for attempt in {1..60}; do
+            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$workflow/artifacts" --jq '.artifacts[].name' | grep -Fxq "Oats-Mac-$ARCH"; then
+              gh run download "$workflow" --repo "$GITHUB_REPOSITORY" --name "Oats-Mac-$ARCH" --dir "$RUNNER_TEMP/dmg"
+              cd "$RUNNER_TEMP/dmg"
+              shasum -a 256 -c SHA256SUMS
+              exit 0
+            fi
+            if [[ "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$workflow" --jq .status)" == completed ]]; then break; fi
+            sleep 30
+          done
+          echo 'The expected test build is missing.' >&2
+          exit 1
+      - name: Mount, copy, check the bundle and launch on a clean runner
+        run: bash scripts/verify-macos.sh "$RUNNER_TEMP/dmg/Oats-${{ matrix.arch }}.dmg"

@@ -3,11 +3,19 @@ on:
   workflow_dispatch:
   push:
     branches: [codex/oats-mac-low-memory]
+    paths:
+      - 'frontend/**'
+      - 'Cargo.*'
+      - 'stt_lab/sttbench/**'
+      - 'stt_lab/models.json'
+      - 'stt_lab/tools/*.py'
+      - 'stt_lab/tools/*.txt'
+      - 'scripts/prepare-macos.sh'
 permissions:
   contents: read
 concurrency:
   group: oats-mac-verified-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   capture-tests:
