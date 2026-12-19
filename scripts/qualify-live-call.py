@@ -118,6 +118,61 @@ def percentile(values, fraction):
     return round(sorted(values)[max(0, math.ceil(len(values) * fraction) - 1)], 3) if values else None
 
 
+class PaceTrace:
+    """Timing of synthetic packets only. No recording, transcript or process names."""
+
+    def __init__(self):
+        self.previous = self.snapshot()
+        self.sent = []
+        self.count = 0
+
+    @staticmethod
+    def snapshot():
+        clocks = {"wall": time.perf_counter(), "process": time.process_time()}
+        if os.name == 'nt':
+            import ctypes
+            kernel = ctypes.windll.kernel32
+            awake = ctypes.c_uint64()
+            cpu = [ctypes.c_uint64() for _ in range(3)]
+            if kernel.QueryUnbiasedInterruptTime(ctypes.byref(awake)):
+                clocks["awake"] = awake.value / 10**7
+            if kernel.GetSystemTimes(*(ctypes.byref(value) for value in cpu)):
+                clocks["idle"] = cpu[0].value
+                clocks["total"] = cpu[1].value + cpu[2].value
+        return clocks
+
+    def packet(self, wall, sent, progress):
+        self.sent.append(max(0, wall - sent))
+        if sent % 60:
+            return
+        current = self.snapshot()
+        change = {k: current[k] - v for k, v in self.previous.items() if k in current}
+        self.previous = current
+        latest = progress[self.count:]
+        self.count = len(progress)
+        values = [p[1] for p in latest]
+        delta = max(.001, change["wall"])
+        info = dict(minute=sent // 60, observed=len(values), packet_lag_p95=percentile(values, .95),
+                    packet_lag_max=percentile(values, 1), worker_cpu_s=round(change["process"], 2),
+                    sent_late_max=round(max(self.sent[-60:]), 3),
+                    latest_audio_s=progress[-1][0] if progress else 0, wall_s=round(delta, 2))
+        if "awake" in change:
+            info["suspended_s"] = round(max(0, delta - change["awake"]), 2)
+        if change.get("total", 0) > 0:
+            info["system_cpu_pct"] = round(100 * (1 - change["idle"] / change["total"]), 1)
+        print("Pace trace", json.dumps(info), flush=True)
+
+    @staticmethod
+    def final(words, duration):
+        for minute in range(math.ceil(duration / 60)):
+            values = [v for (n, _, _), v in words.items() if n >= 1 and n // 6 == minute]
+            if values:
+                print("Word trace", json.dumps(dict(
+                    minute=minute + 1, count=len(values), median=percentile(values, .5),
+                    p95=percentile(values, .95), worst=percentile(values, 1),
+                    over_4s=sum(t > 4 for t in values))), flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
@@ -135,7 +190,10 @@ def main():
     parser.add_argument("--alternating", action="store_true")
     parser.add_argument("--mode", default="english")
     parser.add_argument("--require-live", action="store_true")
+    parser.add_argument("--trace", action="store_true", help="Print per-minute timing counters in a paced test")
     args = parser.parse_args()
+    if args.trace and not args.pace:
+        parser.error("--trace needs a paced call")
     if args.marks and (not args.pace or args.alternating):
         parser.error("Word timings require a paced overlapping call")
     if args.second_system and (args.marks or args.alternating or not args.callhome):
@@ -207,6 +265,8 @@ def main():
                             out.write(events[published])
                             out.flush()
                             published += 1
+                            if trace is not None:
+                                trace.packet(elapsed, published, progress)
                         try:
                             stamp = path.stat().st_mtime_ns
                             if stamp != last:
@@ -235,6 +295,7 @@ def main():
 
         if not args.pace:
             timeline.write_text("".join(events), encoding="utf-8")
+        trace = PaceTrace() if args.trace else None
         start = time.perf_counter()
         if args.pace:
             observer = threading.Thread(target=observe, daemon=True)
@@ -306,6 +367,8 @@ def main():
             metrics.update(measured_word_count=len(observed), possible_words=(args.repeats-1)*10,
                            word_start_to_worker_p50=percentile(observed, .5),
                            word_start_to_worker_p95=percentile(observed, .95))
+        if trace is not None and onsets:
+            trace.final(word_delays, duration)
         print("Live result", json.dumps(metrics), flush=True)
         if any(hit < 3 * (args.repeats if not args.alternating else (args.repeats + 1 - i)//2)
                for i, hit in enumerate(hits)):

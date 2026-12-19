@@ -7,7 +7,8 @@ param(
     [string]$Callhome,
     [ValidateRange(2, 360)][int]$Repeats = 6,
     [ValidateRange(0, 2048)][int]$WorkerMiB = 0,
-    [switch]$Alternating
+    [switch]$Alternating,
+    [switch]$Trace
 )
 $ErrorActionPreference = 'Stop'
 $Config = (Resolve-Path -LiteralPath $Config).Path
@@ -60,6 +61,7 @@ if ($English) { $arguments += @('--english', $English) }
 if ($Lab) { $arguments += @('--lab', $Lab) }
 if ($Callhome) { $arguments += @('--callhome', $Callhome) }
 if ($WorkerMiB) { $arguments += @('--windows-budget', $WorkerMiB) }
+if ($Trace) { $arguments += '--trace' }
 if ($Alternating) { $arguments += '--alternating' } else { $arguments += @('--marks', $audioFolder) }
 & $python @arguments
 if ($LASTEXITCODE) { throw 'The two-track speech test failed' }
