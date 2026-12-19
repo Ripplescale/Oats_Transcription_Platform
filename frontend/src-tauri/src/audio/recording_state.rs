@@ -104,6 +104,8 @@ pub struct RecordingState {
     // Audio pipeline
     audio_sender: Mutex<Option<mpsc::UnboundedSender<AudioChunk>>>,
     capture_sink: Mutex<Option<super::durable_capture::CaptureSink>>,
+    #[cfg(any(target_os = "macos", test))]
+    system_callbacks: AtomicBool,
 
     // Memory optimization
     buffer_pool: AudioBufferPool,
@@ -134,6 +136,8 @@ impl RecordingState {
             system_device: Mutex::new(None),
             audio_sender: Mutex::new(None),
             capture_sink: Mutex::new(None),
+            #[cfg(any(target_os = "macos", test))]
+            system_callbacks: AtomicBool::new(false),
             buffer_pool: AudioBufferPool::new(16, 48000), // Pool of 16 buffers with 48kHz samples capacity
             error_count: AtomicU32::new(0),
             recoverable_error_count: AtomicU32::new(0),
@@ -149,6 +153,8 @@ impl RecordingState {
 
     // Recording control
     pub fn start_recording(&self) -> Result<()> {
+        #[cfg(any(target_os = "macos", test))]
+        self.system_callbacks.store(false, Ordering::Relaxed);
         self.is_recording.store(true, Ordering::SeqCst);
         *self.recording_start.lock().unwrap() = Some(Instant::now());
         *self.recording_end_seconds.lock().unwrap() = None;
@@ -251,12 +257,23 @@ impl RecordingState {
         self.capture_sink.lock().unwrap().is_some()
     }
 
+    #[cfg(any(target_os = "macos", test))]
+    pub fn has_system_callbacks(&self) -> bool {
+        self.system_callbacks.load(Ordering::Relaxed)
+    }
+
     pub fn capture_source(&self, track: &str, rate: u32, timestamp: f64, samples: &[f32]) -> bool {
         let reached_limit = rate > 0 && timestamp + samples.len() as f64 / rate as f64 >= super::durable_capture::MAX_CAPTURE_SECONDS;
         let captured = if let Some(sink) = self.capture_sink.lock().unwrap().as_ref() {
             if self.is_active() {
                 let permitted = if rate > 0 { ((super::durable_capture::MAX_CAPTURE_SECONDS - timestamp).max(0.0) * rate as f64).floor() as usize } else { 0 };
                 let count = samples.len().min(permitted);
+                // A quiet system can deliver digital silence. Only missing
+                // callbacks indicate that the capture device may be stalled.
+                #[cfg(any(target_os = "macos", test))]
+                if count > 0 && track == "system" {
+                    self.system_callbacks.store(true, Ordering::Relaxed);
+                }
                 if count > 0 { sink.audio(track, rate, timestamp, &samples[..count]); }
             }
             // The isolated worker reads durable chunks. Do not feed the legacy
@@ -449,6 +466,8 @@ impl Default for RecordingState {
             system_device: Mutex::new(None),
             audio_sender: Mutex::new(None),
             capture_sink: Mutex::new(None),
+            #[cfg(any(target_os = "macos", test))]
+            system_callbacks: AtomicBool::new(false),
             buffer_pool: AudioBufferPool::new(16, 48000), // Pool of 16 buffers with 48kHz samples capacity
             error_count: AtomicU32::new(0),
             recoverable_error_count: AtomicU32::new(0),
@@ -477,6 +496,26 @@ impl Clone for RecordingStats {
 #[cfg(test)]
 mod limit_tests {
     use super::*;
+
+    #[test]
+    fn a_paused_or_missing_system_track_is_distinct_from_digital_silence() {
+        let root = tempfile::tempdir().unwrap();
+        let mut recorder = super::super::durable_capture::DurableRecorder::start(root.path(), None, None, None).unwrap();
+        let state = RecordingState::new();
+        state.set_capture_sink(recorder.sink.clone());
+        state.start_recording().unwrap();
+        assert!(state.capture_source("microphone", 16000, 0.0, &[0.5; 160]));
+        assert!(!state.has_system_callbacks());
+        state.pause_recording().unwrap();
+        assert!(state.capture_source("system", 16000, 0.0, &[0.5; 160]));
+        assert!(!state.has_system_callbacks());
+        state.resume_recording().unwrap();
+        assert!(state.capture_source("system", 16000, 0.0, &[0.0; 160]));
+        assert!(state.has_system_callbacks());
+        state.stop_recording();
+        recorder.finish(0.01).unwrap();
+    }
+
     #[test]
     fn recoverable_device_errors_do_not_stop_a_durable_recording() {
         let root = tempfile::tempdir().unwrap();

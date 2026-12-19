@@ -10,6 +10,14 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  capture-tests:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: cargo test --locked --manifest-path frontend/src-tauri/capture-core-tests/Cargo.toml --lib recording_state
   package:
     strategy:
       fail-fast: false
@@ -54,6 +62,9 @@ jobs:
         id: speech
         continue-on-error: true
         run: bash scripts/prepare-macos.sh --check
+      - name: Test recording workflow
+        working-directory: frontend
+        run: node --test tests/lib/local-transcription-workflow.test.cjs tests/lib/transcript-workspace.test.cjs
       - name: Build native application
         working-directory: frontend
         run: pnpm exec tauri build --bundles app,dmg -- --locked
@@ -63,8 +74,11 @@ jobs:
       - name: Check application architecture, signature and DMG
         run: |
           app=target/release/bundle/macos/oats.app
-          lipo -verify_arch "${{ matrix.arch }}" "$app/Contents/MacOS/xx"
-          lipo -verify_arch "${{ matrix.arch }}" "$app/Contents/MacOS/ffmpeg"
+          exe=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$app/Contents/Info.plist")
+          lipo "$app/Contents/MacOS/$exe" -verify_arch "${{ matrix.arch }}"
+          lipo "$app/Contents/MacOS/ffmpeg" -verify_arch "${{ matrix.arch }}"
+          test -s "$app/Contents/Resources/mac-setup/python.tar.gz"
+          test -s "$app/Contents/Resources/mac-setup/stt_lab/tools/setup_macos.py"
           codesign --verify --deep --strict "$app"
           mkdir preview
           cp target/release/bundle/dmg/*.dmg "preview/Oats-${{ matrix.arch }}.dmg"

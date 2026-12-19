@@ -343,6 +343,9 @@ impl AudioStreamManager {
                 Err(e) => {
                     warn!("⚠️ Failed to create system audio stream: {}", e);
                     self.state.capture_event("device_unavailable", serde_json::json!({"track":"system","error":e.to_string()}));
+                    // On Mac the health monitor explains how to grant system
+                    // audio permission while the independent microphone runs.
+                    #[cfg(not(target_os = "macos"))]
                     self.state.report_error(super::recording_state::AudioError::DeviceDisconnected);
                     // Don't fail if only system audio fails
                 }

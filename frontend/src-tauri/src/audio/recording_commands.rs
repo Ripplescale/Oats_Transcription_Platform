@@ -324,6 +324,15 @@ async fn prepare_audio_for_recording<R: Runtime>(
 // RECORDING COMMANDS
 // ============================================================================
 
+fn emit_capture_error<R: Runtime>(app: &AppHandle<R>, error: &super::AudioError) {
+    #[cfg(target_os = "macos")]
+    if error.is_recoverable() {
+        let _ = app.emit("recording-warning", error.user_message());
+        return;
+    }
+    let _ = app.emit("recording-error", error.user_message());
+}
+
 /// Start recording with default devices
 pub async fn start_recording<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
     start_recording_with_meeting_name(app, None).await
@@ -406,7 +415,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     // Set up error callback
     let app_for_error = app.clone();
     manager.set_error_callback(move |error| {
-        let _ = app_for_error.emit("recording-error", error.user_message());
+        emit_capture_error(&app_for_error, error);
     });
 
     // Start recording with resolved devices (replaces start_recording_with_defaults_and_auto_save call)
@@ -581,7 +590,7 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     // Set up error callback
     let app_for_error = app.clone();
     manager.set_error_callback(move |error| {
-        let _ = app_for_error.emit("recording-error", error.user_message());
+        emit_capture_error(&app_for_error, error);
     });
 
     // Start recording with specified devices and auto_save setting
@@ -803,8 +812,22 @@ fn spawn_capture_health_monitor<R: Runtime>(app: AppHandle<R>, session: Arc<supe
         let started = CAPTURE_START_LOCK.lock().await;
         drop(started);
         let mut warned_about_drops = false;
+        #[cfg(target_os = "macos")]
+        let mut checked_system_audio = false;
         loop {
             if !session_live(&session) { return; }
+            #[cfg(target_os = "macos")]
+            if !checked_system_audio && session.is_active() {
+                if session.get_system_device().is_none() {
+                    let _ = app.emit("recording-warning", "Only the microphone is recording. Check the output device and allow Oats in System Settings > Privacy & Security > Screen & System Audio Recording.");
+                    checked_system_audio = true;
+                } else if session.get_active_recording_duration().unwrap_or(0.0) >= 15.0 {
+                    checked_system_audio = true;
+                    if !session.has_system_callbacks() {
+                        let _ = app.emit("recording-warning", "No system audio has arrived. If another app is playing sound, check Oats in System Settings > Privacy & Security > Screen & System Audio Recording.");
+                    }
+                }
+            }
             if let Some(message) = super::recording_shutdown::stop_reason(session.is_recording(), session.get_recording_duration().unwrap_or(0.0), session.capture_error()) {
                 *LAST_RECORDING_ERROR.lock().unwrap() = Some(message.clone());
                 let _ = app.emit("recording-error", &message);
