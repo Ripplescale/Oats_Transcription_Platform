@@ -74,6 +74,16 @@ def prepare(installed_runtime: Path, preview_root: Path) -> Path:
     config = {"version": 1, "python_executable": model["python_executable"],
               "models": {"nemotron": model}, "network_inference": False,
               "summaries_enabled": False, **worker.install_worker_source(root)}
+    # Reuse only the pinned detector. A missing detector leaves audio at its
+    # recorded level and never blocks the call.
+    detector = read_json(runtime).get("speech_gate") or {}
+    if detector.get("model_path") and detector.get("model_sha256") == worker.SILERO_SHA256:
+        try:
+            source = _local(Path(detector["model_path"]))
+            if source.is_relative_to(runtime.parent) and source.is_file():
+                config["speech_gate"] = worker.install_speech_gate(root, source)
+        except (OSError, ValueError):
+            pass
     from sttbench.live_english import install_if_bundled
     install_if_bundled(Path(__file__).resolve().parents[1], root, config)
     worker.job_model(config, {"profile": "nemotron-live", "language_mode": "english"})

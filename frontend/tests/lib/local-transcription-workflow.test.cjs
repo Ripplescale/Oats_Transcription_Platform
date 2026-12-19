@@ -70,6 +70,8 @@ test('lightweight live polls reject stale previews and fetch saved history only 
   await f.workflow.tick();
   assert.equal(live.job.live_partials[0].text, 'now');
   assert.equal(live.job.processed_audio_seconds, 2);
+  assert.equal(f.count('get_local_live_status'), 1);
+  assert.equal(live.job.segments.length, 0);
   f.status(live, {segments_revision:1, segments:[segment('active','now done')], progress:{live_partials:[]}});
   await f.workflow.refreshLiveWords();
   assert.equal(live.job.live_partials, undefined);
@@ -202,6 +204,11 @@ function fixture(previous) {
         const snapshot = jobs.get(args.jobId);
         if (snapshot.stream_id !== args.streamId) return null;
         return clone({...snapshot, ...snapshot.progress});
+      }
+      if (command === 'get_local_live_status') {
+        const snapshot = jobs.get(args.jobId);
+        return clone(snapshot.stream_id === args.knownStream && snapshot.segments_revision === args.knownRevision
+          ? {...snapshot, segments:undefined} : snapshot);
       }
       if (command === 'get_local_transcription_status') {
         assert.ok(jobs.has(args.jobId), `unknown synthetic job ${args.jobId}`);

@@ -1,10 +1,10 @@
 'use client';
-import { useLayoutEffect, useRef } from 'react';
+import { memo, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AudioLines, Check, Mic, NotebookPen } from 'lucide-react';
 import { useLocalWorkflow } from '@/contexts/LocalWorkflowContext';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
 import { omitQuietMicrophoneText, recordingTime, romanizeTranscriptFillers } from '@/lib/transcript-workspace';
-import { isTerminalJob, profileChunkSeconds, trelisRunProfile, trelisWindowDescription } from '@/lib/local-transcription-workflow';
+import { type LocalSegment, isTerminalJob, profileChunkSeconds, trelisRunProfile, trelisWindowDescription } from '@/lib/local-transcription-workflow';
 import { localModelName } from '@/lib/local-transcription-languages';
 import { usePermissionCheck } from '@/hooks/usePermissionCheck';
 import { PermissionWarning } from '@/components/PermissionWarning';
@@ -12,6 +12,26 @@ import { TranscriptProcessingChecks } from '@/components/TranscriptProcessingChe
 import { WindowSpeakers } from '@/components/WindowSpeakers';
 import { RecordingLanguageStatus } from '@/components/RecordingLanguageStatus';
 import { useDisplayMode, useDisplayModeScroll } from '@/contexts/DisplayModeContext';
+
+const LIVE_ROWS = 100;
+
+const TranscriptRow = memo(function TranscriptRow({ segment, isDev }: { segment: LocalSegment; isDev: boolean }) {
+  const channel = segment.source_track === 'system' || segment.source_track === 'microphone' ? segment.source_track : 'unknown';
+  const sourceLabel = channel === 'system' ? 'Computer audio' : channel === 'microphone' ? 'Microphone' : 'Source unavailable';
+  return <article data-segment-id={segment.id} data-source-channel={channel} aria-label={`${sourceLabel} at ${recordingTime(segment.start_seconds)}`} className={`xx-transcript-message xx-transcript-message-${channel} space-y-2`}>
+    <div className="xx-transcript-message-meta flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--xx-muted)]">
+      <span className="font-mono">{recordingTime(segment.start_seconds)}</span>
+      {segment.provisional && <span className="text-[var(--xx-accent)]">Live</span>}
+      {channel === 'system' && !segment.provisional && <WindowSpeakers estimate={segment.live_speakers} observed={segment.call_speakers}
+        duration={(segment.end_seconds ?? 0) - (segment.start_seconds ?? 0)} />}
+      {isDev && segment.recovery?.method === 'context_window_retry' && segment.end_seconds != null && <span className="font-mono -ml-2">–{recordingTime(segment.end_seconds)}</span>}
+      {isDev && <span className="xx-transcript-source-label" title="Recording source; this label does not identify a person.">{sourceLabel}</span>}
+      {isDev && (!!segment.quality_flags?.length || segment.recovery?.requires_review) && <span className="text-amber-800">Review suggested</span>}
+    </div>
+    <p dir="auto" className="xx-transcript-message-text whitespace-pre-wrap text-[15px] leading-[1.85]">{romanizeTranscriptFillers(segment.text)}</p>
+    {isDev && !segment.provisional && <TranscriptProcessingChecks metadata={{ ...segment, original_recognition_text: segment.original_recognition_text ?? segment.recognition_original?.text }} startSeconds={segment.start_seconds} endSeconds={segment.end_seconds} />}
+  </article>;
+});
 
 export function LiveTranscriptPanel() {
   const { isDev } = useDisplayMode();
@@ -30,24 +50,56 @@ export function LiveTranscriptPanel() {
   const isFallback = run?.role === 'fallback';
   const isLegacyDraft = run?.role === 'live-draft';
   const profile = run?.preferences.profile ?? state.preferences.profile;
-  const model = run?.job?.live_engine === 'zipformer' ? 'Zipformer'
+  const fastEnglish = run?.preferences.streaming && run.preferences.languageMode === 'english'
+    && state.profiles?.some(item => item.id === profile && item.preview_english);
+  const model = (run?.job?.live_engine === 'zipformer' || fastEnglish) ? 'Zipformer'
     : localModelName(profile) ?? 'The local model';
   const windows = (run?.preferences.streaming || run?.job?.stream_id) ? 'one-second updates' : model === 'Trelis' ? trelisWindowDescription(trelisRunProfile(profile))
     : `${profileChunkSeconds(profile) || 20}-second windows`;
   const caption = isFallback ? 'Apex fallback · separate version · Roman Hinglish' : isLegacyDraft ? 'Apex live draft · Trelis final after the call' : `${model} · ${windows} plus processing`;
   const failureMessage = `Transcription needs attention. ${isRecording ? 'Your recording continues independently.' : 'Your saved audio is kept.'} Open Recording options to retry.`;
-  const partials = run?.job?.state === 'running' ? (run.job.live_partials ?? []) : [];
-  const allSegments = [...(run?.job?.segments ?? []), ...partials].filter(segment => segment.text.trim());
-  const omitted = allSegments.filter(segment => omitQuietMicrophoneText(segment));
-  const segments = allSegments.filter(segment => !omitQuietMicrophoneText(segment)).sort((a, b) => (a.start_seconds ?? 0) - (b.start_seconds ?? 0) || (a.source_track ?? '').localeCompare(b.source_track ?? ''));
+  const committed = run?.job?.segments;
+  const partials = run?.job?.state === 'running' ? run.job.live_partials : undefined;
+  const { segments, omitted } = useMemo(() => {
+    const visible: LocalSegment[] = [];
+    const omitted: LocalSegment[] = [];
+    for (const group of [committed, partials]) {
+      for (const segment of group ?? []) {
+        if (!segment.text.trim()) continue;
+        (omitQuietMicrophoneText(segment) ? omitted : visible).push(segment);
+      }
+    }
+    visible.sort((a, b) => (a.start_seconds ?? 0) - (b.start_seconds ?? 0)
+      || (a.source_track ?? '').localeCompare(b.source_track ?? ''));
+    return { segments: visible, omitted };
+  }, [committed, partials]);
+  // While following a long call, render a bounded tail. Retain every word
+  // in the transcript and keep the view still while someone reads earlier lines.
+  const [expanded, setExpanded] = useState(false);
+  const [readingFrom, setReadingFrom] = useState<number>();
+  const tail = Math.max(0, segments.length - LIVE_ROWS);
+  const firstRow = !isRecording || expanded ? 0 : Math.min(readingFrom ?? tail, tail);
+  const previousHeight = useRef<number>();
   const follow = useRef(true);
-  useLayoutEffect(() => { follow.current = true; }, [state.currentSession]);
   useLayoutEffect(() => {
-    if (isRecording && follow.current && scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
-  }, [isRecording, run?.job?.segments_revision, run?.job?.processed_audio_seconds, scroll]);
+    follow.current = true;
+    previousHeight.current = undefined;
+    setReadingFrom(undefined);
+    setExpanded(false);
+  }, [state.currentSession]);
+  useLayoutEffect(() => {
+    const panel = scroll.current;
+    if (!panel) return;
+    if (previousHeight.current !== undefined) {
+      panel.scrollTop += panel.scrollHeight - previousHeight.current;
+      previousHeight.current = undefined;
+    } else if (isRecording && follow.current) panel.scrollTop = panel.scrollHeight;
+  }, [isRecording, segments, expanded, scroll]);
   return <section ref={scroll} onScroll={event => {
     const panel = event.currentTarget;
-    follow.current = panel.scrollHeight - panel.scrollTop - panel.clientHeight < 72;
+    const nearEnd = panel.scrollHeight - panel.scrollTop - panel.clientHeight < 72;
+    if (follow.current !== nearEnd) setReadingFrom(nearEnd ? undefined : firstRow);
+    follow.current = nearEnd;
   }} className="xx-live-panel custom-scrollbar" aria-label="Live transcript">
     {!segments.length ? <div className="xx-live-empty">
       <div className="mb-6 flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--xx-canvas)] text-[var(--xx-accent)]">{isRecording ? <AudioLines size={23} /> : <NotebookPen size={23} />}</div>
@@ -63,23 +115,13 @@ export function LiveTranscriptPanel() {
       <header className="mb-5"><p className="xx-eyebrow">{isPaused ? 'Paused' : isFallback && isDev ? 'Apex fallback' : run?.job?.state === 'complete' ? 'Final transcript' : isRecording ? 'Live transcript' : 'Finishing transcript'}</p><h2 className="xx-heading text-3xl mt-2">The conversation so far</h2>{isDev && <><p className="mt-2 text-xs text-[var(--xx-muted)]">{caption}</p><p className="xx-transcript-source-help mt-2">Computer audio appears on the left and microphone audio on the right. Speaker numbers are estimates for this meeting.</p></>}</header>
       {run?.languageDetection && <div className="mb-4 text-xs text-[var(--xx-muted)]"><RecordingLanguageStatus key={run.capture.session_id} run={run} /></div>}
       {(run?.error || run?.job?.error) && <p role="alert" className="mb-4 text-xs leading-5 text-amber-800">{failureMessage}</p>}
-      {segments.map(segment => {
-        const channel = segment.source_track === 'system' || segment.source_track === 'microphone' ? segment.source_track : 'unknown';
-        const sourceLabel = channel === 'system' ? 'Computer audio' : channel === 'microphone' ? 'Microphone' : 'Source unavailable';
-        return <article key={segment.id} data-segment-id={segment.id} data-source-channel={channel} aria-label={`${sourceLabel} at ${recordingTime(segment.start_seconds)}`} className={`xx-transcript-message xx-transcript-message-${channel} space-y-2`}>
-          <div className="xx-transcript-message-meta flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--xx-muted)]">
-            <span className="font-mono">{recordingTime(segment.start_seconds)}</span>
-            {segment.provisional && <span className="text-[var(--xx-accent)]">Live</span>}
-            {channel === 'system' && !segment.provisional && <WindowSpeakers estimate={segment.live_speakers} observed={segment.call_speakers}
-              duration={(segment.end_seconds ?? 0) - (segment.start_seconds ?? 0)} />}
-            {isDev && segment.recovery?.method === 'context_window_retry' && segment.end_seconds != null && <span className="font-mono -ml-2">–{recordingTime(segment.end_seconds)}</span>}
-            {isDev && <span className="xx-transcript-source-label" title="Recording source; this label does not identify a person.">{sourceLabel}</span>}
-            {isDev && (!!segment.quality_flags?.length || segment.recovery?.requires_review) && <span className="text-amber-800">Review suggested</span>}
-          </div>
-          <p dir="auto" className="xx-transcript-message-text whitespace-pre-wrap text-[15px] leading-[1.85]">{romanizeTranscriptFillers(segment.text)}</p>
-          {isDev && !segment.provisional && <TranscriptProcessingChecks metadata={{ ...segment, original_recognition_text: segment.original_recognition_text ?? segment.recognition_original?.text }} startSeconds={segment.start_seconds} endSeconds={segment.end_seconds} />}
-        </article>;
-      })}
+      {firstRow > 0 && <button type="button" className="mb-4 text-sm text-[var(--xx-accent)] hover:underline"
+        onClick={() => {
+          previousHeight.current = scroll.current?.scrollHeight;
+          follow.current = false;
+          setExpanded(true);
+        }}>Show {firstRow} earlier {firstRow === 1 ? 'entry' : 'entries'}</button>}
+      {segments.slice(firstRow).map(segment => <TranscriptRow key={segment.id} segment={segment} isDev={isDev} />)}
       {isDev && <p className="mt-5 text-xs leading-5 text-[var(--xx-muted)]">Times mark audio windows. Numbered speakers are estimates for computer audio.</p>}
     </div>}
     {isDev && !!omitted.length && <details className="mt-4 text-xs text-[var(--xx-muted)]"><summary>{omitted.length} quiet microphone chunks omitted</summary><p>Original recognition retained for inspection; excluded from transcript exports.</p>{omitted.map(segment => <p dir="auto" key={segment.id} className="mt-2 whitespace-pre-wrap">{recordingTime(segment.start_seconds)} · {segment.text}</p>)}</details>}

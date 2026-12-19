@@ -42,6 +42,7 @@ pub mod config;
 pub mod local_workspace;
 pub mod local_transcription;
 mod live_transcription;
+mod live_projection;
 mod bundled_asr_runtime;
 mod language_id_assets;
 mod storage_retention;
@@ -656,6 +657,7 @@ pub fn run() {
             local_transcription::start_local_transcription,
             local_transcription::get_local_transcription_status,
             live_transcription::get_local_live_progress,
+            live_transcription::get_local_live_status,
             local_transcription::stop_local_transcription,
             local_transcription::resume_local_transcription,
             local_transcription::list_local_transcription_jobs,

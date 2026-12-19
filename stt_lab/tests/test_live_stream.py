@@ -157,12 +157,57 @@ class StreamingTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "does not serve"):
             worker.job_model(self.runtime, self.args)
 
+    def test_quiet_speech_gain_is_bounded_and_does_not_amplify_noise(self):
+        check = live_stream.QuietSpeech({"model_path": "test-only"})
+        signal = np.zeros(RATE, dtype=np.float32)
+        signal[::16] = .0025
+        original = signal.copy()
+        with patch.object(check, "speech", return_value=False):
+            quiet, gain = check.boost(signal)
+            self.assertEqual(gain, 1)
+            self.assertIs(quiet, signal)
+        with patch.object(check, "speech", return_value=True):
+            louder, gain = check.boost(signal)
+            self.assertEqual(gain, 20)
+            np.testing.assert_array_equal(signal, original)
+            np.testing.assert_allclose(louder, signal * 20)
+            for raw in [np.zeros(RATE, dtype=np.float32), signal * 100, signal * .04]:
+                self.assertEqual(check.boost(raw)[1], 1)
+        self.assertEqual(check.boost(signal)[1], 1)
+
+    def test_volume_assist_never_changes_the_committed_wav(self):
+        original = self.chunk("microphone", 0, samples=RATE, level=80)
+        self.finalize(1)
+        self.runtime["speech_gate"] = {"model_path": "test-only"}
+        write_json(self.config, self.runtime)
+        with patch.object(live_stream.QuietSpeech, "speech", return_value=True):
+            result = self.process()
+        segment = result["segments"][0]
+        self.assertEqual(segment["text"], "right")
+        self.assertGreater(segment["audio_provenance"]["recognition_gain"]["maximum"], 1)
+        self.assertEqual((self.job / "windows" / "microphone-0.wav").read_bytes(), original.read_bytes())
+
+    def test_verified_faint_words_survive_the_microphone_volume_gate(self):
+        track = live_stream.Track("microphone", 0.)
+        signal = np.zeros(RATE, dtype=np.float32)
+        signal[::80] = .002
+        decoder = SimpleNamespace(quiet=live_stream.QuietSpeech({"model_path": "test-only"}),
+                                  create_stream=_Stream)
+        with patch.object(decoder.quiet, "speech", return_value=True):
+            track.feed(decoder, 1., (signal, np.ones(RATE, dtype=bool), [], 0))
+        track.text = "brief"
+        self.assertEqual(track.visible_text(), "brief")
+        self.assertGreater(track.active, 0)
+        self.assertLess(track.trailing, RATE * .1)
+
     def test_preview_english_is_opt_in_and_never_changes_saved_versions(self):
         from sttbench import live_english
         runtime = {**self.runtime, "preview_english_path": str(self.root)}
         spec, options = worker.job_model(runtime, self.args)
         self.assertEqual(spec["id"], "zipformer")
         self.assertEqual(options["threads"], 1)
+        self.assertEqual(spec["decoding"]["method"], "modified_beam_search")
+        self.assertEqual(spec["decoding"]["max_active_paths"], 4)
         self.assertEqual(options["sha256"], live_english.HASHES)
         self.assertEqual(worker.job_model(runtime, {**self.args, "language_mode": "hindi"})[0]["id"], "nemotron")
         self.assertEqual(worker.job_model(runtime, {**self.args, "language_mode": "de",

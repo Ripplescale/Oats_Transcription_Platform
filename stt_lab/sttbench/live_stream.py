@@ -35,10 +35,73 @@ def decimate_48k(pcm):
     return np.convolve(pcm, _filter_48k(), mode="full")[30:30 + len(pcm):3]
 
 
+class QuietSpeech:
+    """Raise only verified quiet speech on the decoder's copy, up to twentyfold."""
+
+    def __init__(self, receipt):
+        self.receipt = receipt or {}
+        self.detector = None
+        self.disabled = not self.receipt.get("model_path")
+
+    def speech(self, samples):
+        if self.disabled:
+            return False
+        try:
+            if self.detector is None:
+                import sherpa_onnx
+                path = Path(self.receipt["model_path"])
+                digest = self.receipt["model_sha256"]
+                if (digest != "1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3"
+                        or not path.is_absolute() or file_digest(path) != digest):
+                    self.disabled = True
+                    return False
+                settings = sherpa_onnx.VadModelConfig()
+                settings.silero_vad.model = str(path)
+                settings.silero_vad.min_speech_duration = .096
+                settings.silero_vad.min_silence_duration = .1
+                settings.silero_vad.threshold = .35
+                settings.sample_rate = RATE
+                settings.num_threads = 1
+                if not settings.validate():
+                    self.disabled = True
+                    return False
+                self.detector = sherpa_onnx.VoiceActivityDetector(settings, buffer_size_in_seconds=4)
+            # A shared detector must never carry context from one track into another.
+            self.detector.reset()
+            for offset in range(0, len(samples), 512):
+                self.detector.accept_waveform(samples[offset:offset + 512])
+            self.detector.flush()
+            found = not self.detector.empty()
+            while not self.detector.empty():
+                self.detector.pop()
+            return found
+        except (ImportError, AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+            # An unavailable speech check cannot delay or block transcription.
+            self.disabled = True
+            return False
+
+    def boost(self, samples):
+        import numpy as np
+        if self.disabled or not len(samples):
+            return samples, 1.
+        rms = float(np.sqrt(np.mean(samples ** 2)))
+        if not .00015 <= rms < .015:
+            return samples, 1.
+        peak = float(np.max(np.abs(samples)))
+        if peak < .0015:
+            return samples, 1.
+        gain = min(20., .015 / rms, .95 / peak)
+        if gain <= 1:
+            return samples, 1.
+        candidate = samples * gain
+        return (candidate, gain) if self.speech(candidate) else (samples, 1.)
+
+
 class Decoder:
     """The model is loaded exactly once. Stream state is never shared across tracks."""
 
     def __init__(self, spec, config):
+        self.quiet = QuietSpeech(config.get("speech_gate"))
         self.engine = spec["id"]
         if (self.engine not in ("nemotron", "zipformer") or config["backend"] != "sherpa_onnx"
                 or config.get("device", "cpu") != "cpu"):
@@ -55,7 +118,10 @@ class Decoder:
         self.prompt = spec["language_prompts"][self.language]
         self.recognizer = sherpa_onnx.OnlineRecognizer.from_transducer(
             **verified["files"], provider="cpu", num_threads=config["threads"],
-            model_type="zipformer2" if self.engine == "zipformer" else "",
+            model_type="zipformer" if self.engine == "zipformer" else "",
+            # Keep a few candidate phrases for names and overlapping speech.
+            decoding_method=spec["decoding"].get("method", "greedy_search"),
+            max_active_paths=spec["decoding"].get("max_active_paths", 4),
             enable_endpoint_detection=False)
 
     def create_stream(self):
@@ -78,7 +144,7 @@ class Decoder:
             if track.stream is not None:
                 track.text = model.get_result(track.stream).strip()
                 if self.engine == "zipformer" and track.text:
-                    # LibriSpeech tokens are upper-case. Use sentence case on
+                    # The English tokens are upper-case. Use sentence case on
                     # screen without fabricating punctuation or new words.
                     track.text = track.text.capitalize()
         return True
@@ -96,6 +162,7 @@ class Track:
         self.closing = False
         self.nonzero = False
         self.inference_seconds = 0.0
+        self.max_gain = 1.
 
     def feed(self, decoder, end, block):
         """Accept at most one second of already verified and resampled mono audio."""
@@ -108,9 +175,14 @@ class Track:
         for row in bindings:
             if self.source.setdefault(row["sequence"], row) != row:
                 raise ValueError("A committed audio chunk changed during live transcription")
-        for offset in range(0, len(values), 320):
-            frame = values[offset:offset + 320]
-            if float(np.sqrt(np.mean(frame ** 2))) > .006:
+        inference, gain = decoder.quiet.boost(pcm.astype(np.float32) / 32768)
+        self.max_gain = max(self.max_gain, gain)
+        # A distant speaker may still fall below the fixed level after the
+        # gain cap. Apply a relative floor only to detector-confirmed speech.
+        floor = min(.006, .5 * float(np.sqrt(np.mean(inference ** 2)))) if gain > 1 else .006
+        for offset in range(0, len(inference), 320):
+            frame = inference[offset:offset + 320]
+            if float(np.sqrt(np.mean(frame ** 2))) > floor:
                 self.active += 1
                 self.trailing = 0
             else:
@@ -123,7 +195,7 @@ class Track:
         if self.stream is None and signal:
             self.stream = decoder.create_stream()
         if self.stream is not None:
-            self.stream.accept_waveform(RATE, pcm.astype(np.float32) / 32768)
+            self.stream.accept_waveform(RATE, inference)
         if (self.end - self.start >= MAX_SECONDS - .5 / RATE
                 or (self.active and self.trailing >= PAUSE_SECONDS * RATE and self.end - self.start >= 2)):
             self.close()
@@ -161,6 +233,9 @@ class Track:
                  "uncovered_seconds": self.uncovered / RATE, "overlap_seconds": self.overlaps / RATE,
                  "active_energy_seconds": self.active * .02, "digital_silence": not self.nonzero,
                  "resampler": "48 kHz Kaiser FIR or scipy.signal.resample_poly"}
+        if self.max_gain > 1:
+            audio["recognition_gain"] = {"maximum": self.max_gain, "source_audio_preserved": True,
+                                         "method": "silero_speech_only"}
         if self.name == "microphone" and self.nonzero and not self.active:
             audio["volume_gate"] = {"decision": "omit", "reason": "whole_microphone_window_below_volume_cutoff",
                                     "threshold_rms": .006, "frame_seconds": .02, "source_audio_preserved": True}

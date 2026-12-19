@@ -52,8 +52,8 @@ def stage(target: Path):
             "English streaming Zipformer model. Apache License 2.0.\n"
             "Int8 ONNX weights and tokens from the k2-fsa sherpa-onnx release, unchanged.\n"
             "https://huggingface.co/csukuangfj/" + pack.NAME + "\n"
-            "https://huggingface.co/Zengwei/icefall-asr-librispeech-streaming-zipformer-2023-05-17\n"
-            "https://github.com/k2-fsa/icefall/pull/1058\n" + pack.URL + "\n", encoding="utf-8")
+            "https://huggingface.co/marcoyang/icefall-libri-giga-pruned-transducer-stateless7-streaming-2023-04-04\n"
+            "https://github.com/k2-fsa/icefall/pull/984\n" + pack.URL + "\n", encoding="utf-8")
         folder.rename(target)
 
 

@@ -859,7 +859,13 @@ def _run_streaming(status, job, spec, runtime, session, journal, call_names, spe
             progress['live_partials'] = [t.partial(status['job_id']) for t in tracks.values() if t.visible_text()]
             write_json(job / 'live-progress.json', progress)
         else:
-            time.sleep(.2)
+            # While waiting for a one-second packet, watch the file length.
+            # Re-hash the committed prefix on every actual read, including an
+            # unchanged length at least once per second (pause or recovery).
+            for _ in range(10):
+                time.sleep(.1)
+                if not keep_running() or (session / "timeline.jsonl").stat().st_size != journal.offset:
+                    break
     status['state'] = 'stopped'
 
 
@@ -870,12 +876,14 @@ def run_locked(config_path: Path, request_path: Path):
     job = request_path.parent.resolve()
     model, seconds = PROFILES[request['profile']]
     spec, runtime = job_model(config, request)
+    streaming = streaming_request(config, request)
+    if streaming and config.get("speech_gate"):
+        runtime = {**runtime, "speech_gate": config["speech_gate"]}
     identity = {'request_sha256': file_digest(request_path), 'session_sha256': file_digest(session/'session.json'),
                 'spec': spec, 'runtime': runtime, 'worker_sha256': file_digest(Path(__file__))}
     if model == 'trelis':
         identity.update(speech_gate=config.get('speech_gate'),
                         speech_gate_worker_sha256=file_digest(Path(__file__).with_name('speech_gate.py')))
-    streaming = streaming_request(config, request)
     if streaming:
         identity['streaming_worker_sha256'] = file_digest(Path(__file__).with_name('live_stream.py'))
         if spec['id'] == 'zipformer':

@@ -9,24 +9,25 @@ import tempfile
 
 from sttbench.runtime.sherpa import verify_files
 
-NAME = "sherpa-onnx-streaming-zipformer-en-2023-06-26"
+NAME = "sherpa-onnx-streaming-zipformer-en-2023-06-21"
 URL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/" + NAME + ".tar.bz2"
-ARCHIVE = {"size": 310414022, "lfs": {"sha256": "639e25b578e9e997131402199419c13a941f8e4e198e2da1ce57dbf5cf401282"}}
+ARCHIVE = {"size": 506956414, "lfs": {"sha256": "455f40e556aa2b20ac9d3bffd603b58002075c1193b4070938540c11efe0a4da"}}
 FILES = {
-    "joiner": "joiner-epoch-99-avg-1-chunk-16-left-128.int8.onnx",
-    "decoder": "decoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx",
     "tokens": "tokens.txt",
-    "encoder": "encoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx"
+    "encoder": "encoder-epoch-99-avg-1.int8.onnx",
+    "joiner": "joiner-epoch-99-avg-1.int8.onnx",
+    "decoder": "decoder-epoch-99-avg-1.int8.onnx"
 }
 HASHES = {
-    "joiner": "abd5e30f3f16fc510605c6029dba33f10e4386bd75c5bdc30cf94076864db10d",
-    "decoder": "780c63ee94c7cfa314211172e5d09b406c0da2beab5c40ea2f54cc95670b76a5",
     "tokens": "49e3c2646595fd907228b3c6787069658f67b17377c60aeb8619c4551b2316fb",
-    "encoder": "5022b2eca5b19d1bc104fcf33e26bc32604b7df553cd2e1f62e31dc7b05e9c87"
+    "encoder": "32c98281c7bd8b63e3e142d007251b37f120572e8fdea9a4f5a79ce22b10ec4f",
+    "joiner": "831477d390e59a61f1b6a6f763b9903e6c6366ff6034f1ddba613be82637122f",
+    "decoder": "093e23c90869898f761f60aa3363f96d43b9c6e5c06a57860c3a5b3407ab8320"
 }
 SPEC = {"id": "zipformer", "model_id": "zipformer", "language_modes": ["english"],
         "repo_id": "csukuangfj/" + NAME, "source_revision": ARCHIVE["lfs"]["sha256"],
-        "decoding": {"language": "english", "task": "transcribe"}, "license": "apache-2.0",
+        "decoding": {"language": "english", "task": "transcribe", "method": "modified_beam_search",
+                     "max_active_paths": 4}, "license": "apache-2.0",
         "language_prompts": {"english": "en"}, "status": "preview"}
 
 

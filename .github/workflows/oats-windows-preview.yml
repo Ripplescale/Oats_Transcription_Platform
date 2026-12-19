@@ -92,7 +92,7 @@ jobs:
           if ($LASTEXITCODE) { throw 'Frontend dependencies failed' }
           node --test tests/lib/local-transcription-workflow.test.cjs tests/lib/transcript-workspace.test.cjs
           if ($LASTEXITCODE) { throw 'Frontend checks failed' }
-          cargo test --locked --manifest-path src-tauri/capture-core-tests/Cargo.toml --lib -- transcription_profiles memory_policy bundled_asr_runtime
+          cargo test --locked --manifest-path src-tauri/capture-core-tests/Cargo.toml --lib -- transcription_profiles live_projection memory_policy bundled_asr_runtime
           if ($LASTEXITCODE) { throw 'Native profile checks failed' }
 
       # The following edits exist only in the disposable runner checkout. The

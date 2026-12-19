@@ -37,11 +37,13 @@ export function LocalTranscriptionPanel({ sessionDir, meetingId, projectId = nul
   const selectedLanguage = meetingId ? rerunLanguage ?? (run?.languageDetection ? run.preferences.languageMode : preferences.languageMode) : recordingPreferences.languageMode;
   const selectedChunk = rerunTrelisProfile ?? trelisProfile(preferences.trelisChunkProfile ?? preferences.profile);
   const selectedProfile = meetingId ? localProfileForLanguage(selectedLanguage, selectedChunk) : recordingPreferences.profile;
-  const selectedModel = localModelName(selectedProfile) ?? 'Local model';
+  const currentProfile = profiles?.find(profile => profile.id === selectedProfile);
+  const fastEnglish = !meetingId && recordingPreferences.streaming && selectedLanguage === 'english'
+    && currentProfile?.preview_english;
+  const selectedModel = fastEnglish ? 'Zipformer' : localModelName(selectedProfile) ?? 'Local model';
   const windows = selectedModel === 'Trelis' ? trelisWindowDescription(trelisRunProfile(selectedProfile))
     : `${profileChunkSeconds(selectedProfile) || 20}-second windows`;
   const activeTranscription = state.runs.some(item => item.job && !isTerminalJob(item.job.state));
-  const currentProfile = profiles?.find(profile => profile.id === selectedProfile);
   const available = localProfileAvailable(currentProfile, selectedLanguage);
   const update = (patch: Partial<LocalPreferences>) => {
     if (meetingId) {

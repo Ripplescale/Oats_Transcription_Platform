@@ -22,20 +22,59 @@ KEYWORDS = ({"meeting", "monday", "report", "sales", "budget"},
             {"order", "friday", "price", "shipping", "customer"})
 
 
-def peak_mib():
+def limit_this_worker(mebibytes):
+    """Constrain only this synthetic test, without consuming the PC's free RAM."""
+    if os.name != "nt" or not 128 <= mebibytes <= 2048:
+        raise ValueError("Use 128 to 2048 MiB on Windows")
+    import ctypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    process = ctypes.c_void_p(-1)
+    allowed, system = ctypes.c_size_t(0), ctypes.c_size_t(0)
+    if not kernel.GetProcessAffinityMask(process, ctypes.byref(allowed), ctypes.byref(system)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if not kernel.SetProcessAffinityMask(process, ctypes.c_size_t(allowed.value & -allowed.value)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    # QUOTA_LIMITS_HARDWS_MAX_ENABLE, the documented maximum resident set.
+    if not kernel.SetProcessWorkingSetSizeEx(process, ctypes.c_size_t(1024 * 1024),
+                                             ctypes.c_size_t(mebibytes * 2**20), 4):
+        raise ctypes.WinError(ctypes.get_last_error())
+    print("Live trial", json.dumps(dict(cpu_limit=1, working_set_limit_mib=mebibytes)), flush=True)
+
+
+def word_onsets(folder):
+    if not folder:
+        return None
+    result = {}
+    for name, track, expected in zip(("mic", "far"), TRACKS, KEYWORDS):
+        timing = {}
+        for line in (folder / f"{name}-timed.txt").read_text(encoding="ascii").splitlines():
+            word, ms = line.rsplit(" ", 1)
+            if word.lower() in expected:
+                timing[word.lower()] = float(ms) / 1000
+        if set(timing) != expected:
+            raise ValueError("The timed sentences must contain the target words")
+        result[track] = timing
+    return result
+
+
+def memory_usage():
     if os.name == "nt":
         import ctypes
         from ctypes import wintypes
         class Counters(ctypes.Structure):
             _fields_ = [("cb", wintypes.DWORD), ("faults", wintypes.DWORD),
-                        ("peak", ctypes.c_size_t), ("rest", ctypes.c_size_t * 7)]
+                        ("peak", ctypes.c_size_t), ("current", ctypes.c_size_t),
+                        ("other", ctypes.c_size_t * 4), ("commit", ctypes.c_size_t),
+                        ("peak_commit", ctypes.c_size_t), ("private_commit", ctypes.c_size_t)]
         data = Counters()
         if not ctypes.windll.psapi.GetProcessMemoryInfo(ctypes.c_void_p(-1), ctypes.byref(data), ctypes.sizeof(data)):
             raise ctypes.WinError()
-        return round(data.peak / 2**20, 1)
+        return {label: round(value / 2**20, 1) for label, value in (
+            ("peak_mib", data.peak), ("resident_mib", data.current), ("private_commit_mib", data.private_commit),
+            ("peak_commit_mib", data.peak_commit))}
     import resource
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    return round(peak / (2**20 if sys.platform == "darwin" else 1024), 1)
+    return {"peak_mib": round(peak / (2**20 if sys.platform == "darwin" else 1024), 1)}
 
 
 def samples(path, rate):
@@ -84,6 +123,8 @@ def main():
     parser.add_argument("--lab", type=Path, help="Override the worker source only for local development")
     parser.add_argument("--microphone", type=Path, required=True)
     parser.add_argument("--system", type=Path, required=True)
+    parser.add_argument("--windows-budget", type=int, help="Use a single logical processor and this RAM limit in MiB")
+    parser.add_argument("--marks", type=Path, help="Word-start files from synthetic Windows voices")
     parser.add_argument("--callhome", type=Path, help="Run the optional shipped speaker estimates alongside ASR")
     parser.add_argument("--english", type=Path, help="Optional verified preview English model")
     parser.add_argument("--repeats", type=int, default=6)
@@ -93,6 +134,12 @@ def main():
     parser.add_argument("--mode", default="english")
     parser.add_argument("--require-live", action="store_true")
     args = parser.parse_args()
+    if args.marks and (not args.pace or args.alternating):
+        parser.error("Word timings require a paced overlapping call")
+    if args.windows_budget:
+        limit_this_worker(args.windows_budget)
+    onsets = word_onsets(args.marks)
+    word_delays = {}
     if args.repeats < 2:
         parser.error("Use at least two 10-second intervals")
     config = json.loads(args.config.read_text(encoding="utf-8-sig"))
@@ -127,10 +174,25 @@ def main():
         failures = []
         published = 0
 
+        def mark_words(rows, now):
+            if not onsets:
+                return
+            for row in rows:
+                # Each generated sentence starts on a 10 s boundary. Do not
+                # reassign words across a boundary when a phrase closes late.
+                window = int((row["end_seconds"] - .00001) // 10)
+                track = row["source_track"]
+                available = set(re.findall("[a-z]+", row["text"].lower()))
+                for word, offset in onsets[track].items():
+                    spoken = window * 10 + offset
+                    if word in available and row["start_seconds"] <= spoken <= row["end_seconds"]:
+                        word_delays.setdefault((window, track, word), now - spoken)
+
         def observe():
             nonlocal published
             path = job / "live-progress.json"
             last = None
+            revision = None
             try:
                 with timeline.open("a", encoding="utf-8") as out:
                     while not stop.is_set():
@@ -148,6 +210,11 @@ def main():
                                 for row in state["live_partials"]:
                                     if row["text"].strip():
                                         first.setdefault(row["source_track"], round(now, 3))
+                                mark_words(state["live_partials"], now)
+                                if onsets and state["segments_revision"] != revision:
+                                    saved = read_json(job / "status.json")
+                                    revision = saved["segments_revision"]
+                                    mark_words(saved["segments"][-4:], time.perf_counter() - start)
                                 seconds = state["processed_audio_seconds"]
                                 if seconds > 0:
                                     progress.append((seconds, max(0, now - seconds)))
@@ -196,7 +263,7 @@ def main():
                 raise RuntimeError("Words from the other source leaked into this track")
         metrics = dict(arch=platform.machine(), paced=args.pace, alternating=args.alternating, language=args.mode,
                        duration=duration, source_rate=args.source_rate, coverage=coverage, paired_seconds=round(wall, 3),
-                       model_load_s=round(load, 3), peak_mib=peak_mib(), keywords=hits,
+                       model_load_s=round(load, 3), keywords=hits, **memory_usage(),
                        engine=result["segments"][0]["model_id"], version=result["segments_revision"])
         if args.callhome:
             metrics["speaker_estimates"] = result.get("live_speaker_error") or "available"
@@ -206,6 +273,12 @@ def main():
                            finish_s=round(wall-duration, 3), observations=len(progress))
         else:
             metrics.update(warm_fraction=round((wall - load) / duration, 3))
+        if args.pace and onsets:
+            mark_words(result["segments"][-4:], wall)
+            observed = [delay for (index, _, _), delay in word_delays.items() if index >= 1]
+            metrics.update(measured_word_count=len(observed), possible_words=(args.repeats-1)*10,
+                           word_start_to_worker_p50=percentile(observed, .5),
+                           word_start_to_worker_p95=percentile(observed, .95))
         print("Live result", json.dumps(metrics), flush=True)
         if any(hit < 3 * (args.repeats if not args.alternating else (args.repeats + 1 - i)//2)
                for i, hit in enumerate(hits)):
@@ -214,7 +287,11 @@ def main():
             if args.mode == "english" and metrics["engine"] != "zipformer":
                 raise RuntimeError("Expected the fast English preview engine")
             if args.pace:
-                if len(first) != 2 or not last or statistics.median(last) > 2 or wall > duration + 4:
+                if onsets and (len(observed) < .7 * metrics["possible_words"]
+                               or metrics["word_start_to_worker_p95"] > 4):
+                    raise RuntimeError("Too few words arrived promptly on the two speech streams")
+                if (len(first) != 2 or not last or statistics.median(last) > 2
+                        or not lag or percentile(lag, .95) > 3 or wall > duration + 4):
                     raise RuntimeError("Excessive delay in paced live transcription")
             elif wall - load >= duration:
                 raise RuntimeError("Cannot keep up with both channels")

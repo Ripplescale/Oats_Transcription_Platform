@@ -235,5 +235,8 @@ mod syntax_checks {
     }
 }
 
+#[path = "../../src/live_projection.rs"]
+mod live_projection;
+
 #[path = "../../src/local_transcription/profiles.rs"]
 mod transcription_profiles;

@@ -7,7 +7,7 @@ import { isTrelisProfile, trelisProfile, isLocalLanguageMode, localActiveProfile
 export { isTrelisProfile, trelisProfile, type TrelisProfileId, type TrelisRunProfileId };
 export type WorkflowRole = 'live-draft' | 'final' | 'live-final' | 'fallback';
 export type LocalProfileId = ActiveLocalProfile | 'apex-20';
-export interface LocalProfile { id: string; model: string; chunk_seconds: number; available: boolean; reason?: string; live_qualified: boolean; recommended_timing?: LocalPreferences['timing']; live_replay_supported?: boolean; language_modes?: string[]; available_language_modes?: string[]; streaming_language_modes?: string[] }
+export interface LocalProfile { id: string; model: string; chunk_seconds: number; available: boolean; reason?: string; live_qualified: boolean; recommended_timing?: LocalPreferences['timing']; live_replay_supported?: boolean; language_modes?: string[]; available_language_modes?: string[]; preview_english?: boolean; streaming_language_modes?: string[] }
 export interface LocalSegment extends TranscriptSegmentMetadata { provisional?: boolean; id: string; text: string; source_track: string; start_seconds?: number; end_seconds?: number; recognition_original?: { text?: string } }
 export interface LocalJob { job_id: string; stream_id?: string; live_engine?: string; session_dir: string; profile: string; final_profile?: TrelisRunProfileId; state: string; phase?: string; workflow_role?: WorkflowRole; capture_session_id?: string; language_mode?: string; processed_audio_seconds?: number; available_audio_seconds?: number; backlog_seconds?: number; segments?: LocalSegment[]; live_partials?: LocalSegment[]; segments_revision?: number; superseded_segments?: TranscriptArchivedSegment[]; error?: string }
 export interface LocalPreferences { streaming?: boolean; profile: LocalProfileId; languageMode: LocalLanguageMode; timing: 'after-recording' | 'during-recording'; trelisChunkProfile?: TrelisProfileId; detectLanguage?: boolean }
@@ -626,7 +626,12 @@ export class LocalWorkflow {
         } else if (run.job) {
           try {
             if (!run.job.segments || !isTerminalJob(run.job.state)) {
-              const next = await this.dependencies.invoke<LocalJob>('get_local_transcription_status', { jobId: run.job.job_id });
+              const next = run.preferences.streaming && run.job.stream_id
+                ? await this.dependencies.invoke<LocalJob>('get_local_live_status', {
+                  jobId: run.job.job_id, knownStream: run.job.stream_id,
+                  knownRevision: run.job.segments ? run.job.segments_revision ?? null : null,
+                })
+                : await this.dependencies.invoke<LocalJob>('get_local_transcription_status', { jobId: run.job.job_id });
               const previous = run.job;
               const sameStream = next.state === 'running' && !!next.stream_id && next.stream_id === previous.stream_id
                 && next.segments_revision === previous.segments_revision;
