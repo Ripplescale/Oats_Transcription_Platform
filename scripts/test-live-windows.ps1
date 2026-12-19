@@ -4,6 +4,7 @@ param(
     [Parameter(Mandatory)][string]$Config,
     [string]$English,
     [string]$Lab,
+    [string]$Callhome,
     [ValidateRange(2, 360)][int]$Repeats = 6,
     [ValidateRange(0, 2048)][int]$WorkerMiB = 0,
     [switch]$Alternating
@@ -57,6 +58,7 @@ $arguments = @(
 )
 if ($English) { $arguments += @('--english', $English) }
 if ($Lab) { $arguments += @('--lab', $Lab) }
+if ($Callhome) { $arguments += @('--callhome', $Callhome) }
 if ($WorkerMiB) { $arguments += @('--windows-budget', $WorkerMiB) }
 if ($Alternating) { $arguments += '--alternating' } else { $arguments += @('--marks', $audioFolder) }
 & $python @arguments

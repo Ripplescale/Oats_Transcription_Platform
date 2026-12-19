@@ -113,3 +113,10 @@ test "$python" != "$quick"
 echo "English call after full setup"
 "$python" -I -B scripts/qualify-live-call.py "${args[@]}"
 "$python" -I -B scripts/qualify-live-call.py "${args[@]}" --pace
+# Smoke-test the pinned native Nemotron loader after the full upgrade too.
+# The generated voices speak English, so this exercises automatic language
+# selection and two streams without making claims about Hindi accuracy.
+echo "Multilingual model with two English inputs"
+"$python" -I -B scripts/qualify-live-call.py --config "$root/runtime.json" --mode hinglish \
+  --callhome "$app/Contents/Resources/resources/callhome/ls_eend_callhome_step.onnx" \
+  --microphone "$stage/mic.wav" --system "$stage/far.wav" --repeats 3

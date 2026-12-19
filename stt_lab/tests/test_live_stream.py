@@ -95,6 +95,7 @@ class StreamingTest(unittest.TestCase):
             self.loaded += 1
             self.assertEqual(kwargs["provider"], "cpu")
             self.assertIn(kwargs["num_threads"], [1, 2])
+            self.assertEqual(kwargs["model_type"], "nemo_transducer")
             return self.model
 
         fake = SimpleNamespace(OnlineRecognizer=SimpleNamespace(from_transducer=create))

@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import setup_windows_live as preview
@@ -64,6 +65,10 @@ class WindowsLivePreviewTests(unittest.TestCase):
                                                          "workflow_role": "live-final"})
             if mode == "english" and config.get("preview_english_path"):
                 self.assertEqual(spec["id"], "zipformer")
+                self.assertTrue(config["preview_windows_speakers"])
+                modules = self.preview / "runtime" / "windows-speakers"
+                self.assertTrue((modules / "onnxruntime/capi/onnxruntime_pybind11_state.pyd").is_file())
+                self.assertTrue((modules / "packaging/__init__.py").is_file())
                 self.assertTrue(Path(run["artifact_path"]).is_relative_to(self.preview))
             else:
                 self.assertEqual(spec["id"], "nemotron")
@@ -75,6 +80,25 @@ class WindowsLivePreviewTests(unittest.TestCase):
         self.assertTrue(database.is_file())
         with closing(sqlite3.connect(database)) as connection:
             self.assertEqual(connection.execute("SELECT name FROM sqlite_master").fetchall(), [])
+
+    def test_speaker_wheels_are_verified_and_isolated(self):
+        (self.preview / "runtime").mkdir(parents=True)
+        wheels = self.root / "speaker-wheels"
+        wheels.mkdir()
+        wheel = wheels / "onnxruntime-test.whl"
+        with zipfile.ZipFile(wheel, "w") as out:
+            out.writestr("onnxruntime/__init__.py", "# fixture")
+            out.writestr("unrelated.pth", "# fixture")
+        dest = self.preview / "runtime/windows-speakers"
+        with patch.object(preview, "SPEAKER_WHEELS", {wheel.name: "0" * 64}):
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                preview._speaker_modules(self.root, self.preview)
+            self.assertFalse(dest.exists())
+        with patch.object(preview, "SPEAKER_WHEELS", {wheel.name: hashlib.sha256(wheel.read_bytes()).hexdigest()}):
+            preview._speaker_modules(self.root, self.preview)
+        self.assertEqual((dest / "onnxruntime/__init__.py").read_text(), "# fixture")
+        self.assertFalse((dest / "unrelated.pth").exists())
+        self.assertFalse((self.python.parent.parent / "Lib/site-packages").exists())
 
     def test_es_only_receipt_uses_the_same_pack(self):
         languages = self.model["languages"]

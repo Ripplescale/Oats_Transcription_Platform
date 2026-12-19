@@ -33,7 +33,10 @@ class MacSetupTests(unittest.TestCase):
             self.assertIn(name + "==", requirements)
 
     def test_english_setup_needs_no_large_models_and_can_upgrade(self):
-        from sttbench import live_english
+        # Other tests temporarily change sys.modules. Patch the exact module
+        # resolved by the installer's local import, even after those tests run.
+        from importlib import import_module
+        live_english = import_module("sttbench.live_english")
         active = self.root / "runtime.json"
         def pack(lab, data, config):
             config["preview_english_path"] = str(data / "english")

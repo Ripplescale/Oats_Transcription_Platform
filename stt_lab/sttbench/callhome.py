@@ -3,7 +3,6 @@ from pathlib import Path
 
 import numpy as np
 import onnxruntime as ort
-from scipy.signal import firwin, get_window, lfilter
 from sttbench.manifest import file_digest
 
 
@@ -16,6 +15,20 @@ def mel_filters():
     rising = (bins - edges[:-2, None]) / np.diff(edges)[:-1, None]
     falling = (edges[2:, None] - bins) / np.diff(edges)[1:, None]
     return (np.maximum(0, np.minimum(rising, falling)) * (2 / (edges[2:] - edges[:-2]))[:, None]).astype(np.float32)
+
+
+def _window_and_taps():
+    # Periodic Hann and a unity-gain 33-tap low-pass with a symmetric
+    # Hamming window. This small filter needs no SciPy import during a call.
+    window = np.pad(np.hanning(201)[:-1], (28, 28))
+    taps = .48 * np.sinc(.48 * np.arange(-16, 17)) * np.hamming(33)
+    return window, taps / taps.sum()
+
+
+def _filtered(samples, taps, history):
+    # Save just the overlap. An odd input length can straddle a packet.
+    source = np.concatenate((history, samples))
+    return np.convolve(source, taps, mode='valid'), source[-32:].copy()
 
 
 class CallhomeStream:
@@ -31,9 +44,8 @@ class CallhomeStream:
         self.output_names = [item.name for item in self.net.get_outputs()]
         self.state = {item.name: np.zeros(item.shape, np.float32) for item in self.net.get_inputs()
                       if item.name not in ('frame', 'ingest', 'decode')}
-        self.window = np.pad(get_window('hann', 200), (28, 28))
+        self.window, self.fir = _window_and_taps()
         self.filters = mel_filters()
-        self.fir = firwin(33, .48)
         self.filter_state = np.zeros(32)
         self.input_parity = 0
         self.audio = np.empty(0, np.float32)
@@ -57,7 +69,7 @@ class CallhomeStream:
         if self.closed:
             raise ValueError('CALLHOME stream already finalized')
         if len(samples):
-            filtered, self.filter_state = lfilter(self.fir, [1.], samples, zi=self.filter_state)
+            filtered, self.filter_state = _filtered(samples, self.fir, self.filter_state)
             self.audio = np.concatenate((self.audio, filtered[self.input_parity::2].astype(np.float32)))
             self.input_parity = (self.input_parity + len(samples)) % 2
         end = self.audio_start + len(self.audio)
@@ -68,7 +80,10 @@ class CallhomeStream:
             frames = self.audio[np.clip(positions - self.audio_start, 0, len(self.audio) - 1)]
             frames *= (positions >= 0) & (positions < end)
             spectra = np.fft.rfft(frames * self.window, axis=1).astype(np.complex64)
-            logmel = np.log10(np.maximum(np.abs(spectra) ** 2 @ self.filters.T, 1e-10))
+            # A tiny projection (23 x 129) should not wake a whole BLAS
+            # thread pool for every second of computer audio.
+            power = np.einsum('ij,kj->ik', np.abs(spectra) ** 2, self.filters)
+            logmel = np.log10(np.maximum(power, 1e-10))
             sums = np.cumsum(logmel, axis=0, dtype=np.float64) + self.mel_sum
             self.base = np.concatenate((self.base, (logmel - sums / (indices[:, None] + 1)).astype(np.float32)))
             self.mel_sum = sums[-1]

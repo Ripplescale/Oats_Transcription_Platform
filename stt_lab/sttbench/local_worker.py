@@ -749,7 +749,9 @@ def job_model(config, request):
         runtime.update(entry)
         if runtime['backend'] != 'sherpa_onnx':
             raise ValueError('Live transcription requires the local Sherpa recognizer')
-        runtime['threads'] = min(2, max(1, os.cpu_count() or 1))
+        # One Windows decoder thread kept both tracks moving fastest in our
+        # tests. Leave CPU time for audio capture and the speaker thread.
+        runtime['threads'] = 1 if sys.platform == 'win32' else min(2, max(1, os.cpu_count() or 1))
         spec['language_prompts'] = prompts
         spec['language_modes'] = list(prompts)
         spec['decoding'] = {'task': 'transcribe', 'language': language}
@@ -859,6 +861,8 @@ def _run_streaming(status, job, spec, runtime, session, journal, call_names, spe
             progress = {key: status[key] for key in ('job_id', 'stream_id', 'segments_revision',
                         'available_audio_seconds', 'processed_audio_seconds', 'backlog_seconds')}
             progress['live_partials'] = [t.partial(status['job_id']) for t in tracks.values() if t.visible_text()]
+            if speakers is not None:
+                speakers.preview(progress['live_partials'])
             write_json(job / 'live-progress.json', progress)
         else:
             # While waiting for a one-second packet, watch the file length.
@@ -879,6 +883,11 @@ def run_locked(config_path: Path, request_path: Path):
     model, seconds = PROFILES[request['profile']]
     spec, runtime = job_model(config, request)
     streaming = streaming_request(config, request)
+    if streaming:
+        # A worker runs one job. Set math pool sizes before either decoder
+        # imports NumPy. These settings never change the parent application.
+        for key in ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS"):
+            os.environ[key] = "1"
     if streaming and config.get("speech_gate"):
         runtime = {**runtime, "speech_gate": config["speech_gate"]}
     identity = {'request_sha256': file_digest(request_path), 'session_sha256': file_digest(session/'session.json'),
@@ -925,8 +934,16 @@ def run_locked(config_path: Path, request_path: Path):
         if (model == 'trelis' or streaming) and config.get('callhome_model') and not stop.exists():
             status.pop('live_speaker_error', None)
             try:
+                if (sys.platform == 'win32' and config.get('preview_windows_speakers') is True
+                        and config.get('preview_english_path')):
+                    # The verified CPU wheels are isolated from the installed
+                    # Trelis and Sherpa environments. Never load their .pth files.
+                    modules = Path(config['preview_english_path']).parent / 'windows-speakers'
+                    if modules.is_absolute() and modules.is_dir() and str(modules) not in sys.path:
+                        sys.path.append(str(modules))
                 from sttbench.live_speakers import MeetingSpeakers
-                speakers = MeetingSpeakers(config['callhome_model'], session, window_pcm)
+                from functools import partial
+                speakers = MeetingSpeakers(config['callhome_model'], session, partial(window_pcm, live=streaming))
             except (ImportError, OSError, RuntimeError) as exc:
                 status['live_speaker_error'] = str(exc)
         if streaming:

@@ -90,14 +90,15 @@ def samples(path, rate):
     return array.array("h", (signal[i * RATE // rate] for i in range(10 * rate))).tobytes()
 
 
-def prepare(root, inputs, repeats, rate, alternating):
+def prepare(root, inputs, repeats, rate, alternating, second_system=None):
     rows = []
     for sec in range(repeats * 10):
         events = []
         for i, track in enumerate(TRACKS):
             path = root / f"{track}-{sec}.wav"
             offset = (sec % 10) * 2 * rate
-            raw = inputs[i][offset:offset + 2 * rate]
+            voice = second_system if second_system is not None and i == 1 and (sec // 10) % 2 else inputs[i]
+            raw = voice[offset:offset + 2 * rate]
             if alternating and (sec // 10) % 2 != i:
                 raw = bytes(len(raw))
             with wave.open(str(path), "wb") as dest:
@@ -123,6 +124,7 @@ def main():
     parser.add_argument("--lab", type=Path, help="Override the worker source only for local development")
     parser.add_argument("--microphone", type=Path, required=True)
     parser.add_argument("--system", type=Path, required=True)
+    parser.add_argument("--second-system", type=Path, help="Second remote voice saying the same words every other turn")
     parser.add_argument("--windows-budget", type=int, help="Use a single logical processor and this RAM limit in MiB")
     parser.add_argument("--marks", type=Path, help="Word-start files from synthetic Windows voices")
     parser.add_argument("--callhome", type=Path, help="Run the optional shipped speaker estimates alongside ASR")
@@ -136,6 +138,8 @@ def main():
     args = parser.parse_args()
     if args.marks and (not args.pace or args.alternating):
         parser.error("Word timings require a paced overlapping call")
+    if args.second_system and (args.marks or args.alternating or not args.callhome):
+        parser.error("A second remote voice requires the speaker model and both tracks without word timings")
     if args.windows_budget:
         limit_this_worker(args.windows_budget)
     onsets = word_onsets(args.marks)
@@ -164,11 +168,13 @@ def main():
         write_json(session / "session.json", {"session_id": "synthetic"})
         write_json(job / "request.json", {"job_id": "demo", "session_dir": str(session),
                    "profile": "nemotron-20", "workflow_role": "live-final", "language_mode": args.mode})
-        events = prepare(session, inputs, args.repeats, args.source_rate, args.alternating)
+        other = samples(args.second_system, args.source_rate) if args.second_system else None
+        events = prepare(session, inputs, args.repeats, args.source_rate, args.alternating, other)
         duration = len(events)
         timeline = session / "timeline.jsonl"
         timeline.touch()
         first = {}
+        first_speaker = {}
         progress = []
         stop = threading.Event()
         failures = []
@@ -210,6 +216,8 @@ def main():
                                 for row in state["live_partials"]:
                                     if row["text"].strip():
                                         first.setdefault(row["source_track"], round(now, 3))
+                                        if row.get("live_speakers", {}).get("slots"):
+                                            first_speaker.setdefault(row["source_track"], round(now, 3))
                                 mark_words(state["live_partials"], now)
                                 if onsets and state["segments_revision"] != revision:
                                     saved = read_json(job / "status.json")
@@ -266,7 +274,26 @@ def main():
                        model_load_s=round(load, 3), keywords=hits, **memory_usage(),
                        engine=result["segments"][0]["model_id"], version=result["segments_revision"])
         if args.callhome:
-            metrics["speaker_estimates"] = result.get("live_speaker_error") or "available"
+            remote = [s for s in result["segments"] if s["source_track"] == "system" and s["text"]]
+            labels = [s.get("live_speakers", {}).get("slots", []) for s in remote]
+            metrics.update(speaker_estimates=result.get("live_speaker_error") or "available",
+                           remote_segments=len(remote), numbered_segments=sum(bool(slots) for slots in labels),
+                           speaker_numbers=sorted({slot for slots in labels for slot in slots}))
+            if args.pace:
+                metrics["first_live_label_s"] = first_speaker.get("system")
+                if "microphone" in first_speaker:
+                    raise RuntimeError("A remote speaker number was attached to the microphone")
+            if args.second_system:
+                # Use the most active speaker in each source turn. Segment
+                # boundaries need not match the 10-second voice changes.
+                by_turn = [{} for _ in range(args.repeats)]
+                for seg in remote:
+                    for turn in seg.get("live_speakers", {}).get("turns", []):
+                        for tick in range(round(turn["start"]*10), round(turn["end"]*10)):
+                            totals = by_turn[tick // 100]
+                            for slot in turn["slots"]:
+                                totals[slot] = totals.get(slot, 0) + 1
+                metrics["remote_sequence"] = [max(t, key=t.get) if t else None for t in by_turn]
         if args.pace:
             metrics.update(first_partial_s=first, lag_after_10s_p50=percentile(lag, .5),
                            lag_after_10s_p95=percentile(lag, .95), lag_final_10s_p95=percentile(last, .95),
@@ -284,6 +311,8 @@ def main():
                for i, hit in enumerate(hits)):
             raise RuntimeError("Too few keywords for a live call")
         if args.require_live:
+            if args.callhome and (result.get("live_speaker_error") or not metrics["numbered_segments"]):
+                raise RuntimeError("Speaker model did not produce any remote speaker labels")
             if args.mode == "english" and metrics["engine"] != "zipformer":
                 raise RuntimeError("Expected the fast English preview engine")
             if args.pace:

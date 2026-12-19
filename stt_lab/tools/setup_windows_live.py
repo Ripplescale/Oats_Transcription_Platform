@@ -6,16 +6,19 @@ Choose a NEW --preview-root outside the installed data directory and OneDrive.
 Start the preview via Start-xx.ps1 -DataRoot <preview-root> -AppPath <preview-exe>
 so the user's saved data-location.json cannot select the production workspace.
 
-Only the verified Nemotron pack and its interpreter are shared, read-only. This
+The verified Nemotron pack and its interpreter are shared, read-only. This
 does not install an app, launch an executable, download assets or migrate jobs.
 """
 from __future__ import annotations
 
 import argparse
 from contextlib import closing
+import hashlib
 from pathlib import Path
 import sqlite3
 import sys
+import tempfile
+import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import install_local_worker as worker
@@ -23,6 +26,36 @@ from provision_local_asr import NEMOTRON_FILES, NEMOTRON_LANGUAGES
 from setup_macos import NEMOTRON_SHA256  # Same pinned archive on both platforms.
 from sttbench.manifest import read_json
 from sttbench.runtime.sherpa import verify_assets
+
+
+# CPython 3.12 Windows x64. The lightweight Sherpa environment has NumPy
+# and SciPy but does not expose the ONNX Runtime Python interface. Bundle
+# only the CPU runtime and its version helper. No installer runs on the PC.
+SPEAKER_WHEELS = {
+    "onnxruntime-1.30.0-cp312-cp312-win_amd64.whl": "f3501472571f1b1eee50e017851e7929f5ea37312d2d8c2494a19e8fc58b4a38",
+    "packaging-26.3-py3-none-any.whl": "d7193f7c8e4e93f444fde0262bf90af30e16fa0ad0ad44cb553c87339b23cd1c",
+}
+
+
+def _speaker_modules(lab: Path, root: Path) -> None:
+    """Extract the pinned packages into the private preview, never into either installed venv."""
+    target = root / "runtime" / "windows-speakers"
+    with tempfile.TemporaryDirectory(dir=target.parent) as temp:
+        stage = Path(temp) / target.name
+        for name, expected in SPEAKER_WHEELS.items():
+            with (lab / "speaker-wheels" / name).open("rb") as file:
+                if hashlib.file_digest(file, "sha256").hexdigest() != expected:
+                    raise ValueError("Speaker package checksum mismatch")
+                file.seek(0)
+                package = name.split("-", 1)[0]
+                with zipfile.ZipFile(file) as wheel:
+                    for member in wheel.namelist():
+                        if member.startswith((package + "/", package + "-")):
+                            wheel.extract(member, stage)
+                if not (stage / package / "__init__.py").is_file():
+                    raise ValueError("Missing speaker package")
+        # Only these two verified wheel payloads can populate the new directory.
+        stage.rename(target)
 
 
 def _local(path: Path) -> Path:
@@ -85,7 +118,11 @@ def prepare(installed_runtime: Path, preview_root: Path) -> Path:
         except (OSError, ValueError):
             pass
     from sttbench.live_english import install_if_bundled
-    install_if_bundled(Path(__file__).resolve().parents[1], root, config)
+    lab = Path(__file__).resolve().parents[1]
+    install_if_bundled(lab, root, config)
+    if config.get("preview_english_path"):
+        _speaker_modules(lab, root)
+        config["preview_windows_speakers"] = True
     worker.job_model(config, {"profile": "nemotron-live", "language_mode": "english"})
     # DatabaseManager automatically imports a legacy database if the destination
     # is absent. An empty SQLite file keeps even the first launch isolated.

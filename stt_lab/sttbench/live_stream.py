@@ -118,7 +118,9 @@ class Decoder:
         self.prompt = spec["language_prompts"][self.language]
         self.recognizer = sherpa_onnx.OnlineRecognizer.from_transducer(
             **verified["files"], provider="cpu", num_threads=config["threads"],
-            model_type="zipformer" if self.engine == "zipformer" else "",
+            # The pinned Nemotron export supports the native transducer loader.
+            # Avoid reopening the large graph to auto-detect its type at startup.
+            model_type="zipformer" if self.engine == "zipformer" else "nemo_transducer",
             # Keep a few candidate phrases for names and overlapping speech.
             decoding_method=spec["decoding"].get("method", "greedy_search"),
             max_active_paths=spec["decoding"].get("max_active_paths", 4),

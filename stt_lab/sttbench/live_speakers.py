@@ -78,6 +78,17 @@ class MeetingSpeakers:
             with self.condition:
                 self.error = str(exc)
 
+    def preview(self, partials):
+        """Label only the decoded part of a live row. No waiting or writes to saved segments."""
+        for line in partials:
+            if line.get('provisional') and line['source_track'] == 'system':
+                with self.condition:
+                    end = min(line['end_seconds'], len(self.activity) / 10)
+                    if end > line['start_seconds']:
+                        estimate = window_speakers(self.activity, line['start_seconds'], end)
+                        if estimate['slots']:
+                            line['live_speakers'] = estimate
+
     def annotate(self, status):
         changed = False
         if self.revision != status['segments_revision']:

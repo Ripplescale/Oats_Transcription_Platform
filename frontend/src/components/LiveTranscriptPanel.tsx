@@ -22,7 +22,7 @@ const TranscriptRow = memo(function TranscriptRow({ segment, isDev }: { segment:
     <div className="xx-transcript-message-meta flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--xx-muted)]">
       <span className="font-mono">{recordingTime(segment.start_seconds)}</span>
       {segment.provisional && <span className="text-[var(--xx-accent)]">Live</span>}
-      {channel === 'system' && !segment.provisional && <WindowSpeakers estimate={segment.live_speakers} observed={segment.call_speakers}
+      {channel === 'system' && <WindowSpeakers estimate={segment.live_speakers} observed={segment.call_speakers}
         duration={(segment.end_seconds ?? 0) - (segment.start_seconds ?? 0)} />}
       {isDev && segment.recovery?.method === 'context_window_retry' && segment.end_seconds != null && <span className="font-mono -ml-2">–{recordingTime(segment.end_seconds)}</span>}
       {isDev && <span className="xx-transcript-source-label" title="Recording source; this label does not identify a person.">{sourceLabel}</span>}
@@ -115,6 +115,9 @@ export function LiveTranscriptPanel() {
       <header className="mb-5"><p className="xx-eyebrow">{isPaused ? 'Paused' : isFallback && isDev ? 'Apex fallback' : run?.job?.state === 'complete' ? 'Final transcript' : isRecording ? 'Live transcript' : 'Finishing transcript'}</p><h2 className="xx-heading text-3xl mt-2">The conversation so far</h2>{isDev && <><p className="mt-2 text-xs text-[var(--xx-muted)]">{caption}</p><p className="xx-transcript-source-help mt-2">Computer audio appears on the left and microphone audio on the right. Speaker numbers are estimates for this meeting.</p></>}</header>
       {run?.languageDetection && <div className="mb-4 text-xs text-[var(--xx-muted)]"><RecordingLanguageStatus key={run.capture.session_id} run={run} /></div>}
       {(run?.error || run?.job?.error) && <p role="alert" className="mb-4 text-xs leading-5 text-amber-800">{failureMessage}</p>}
+      {run?.job?.live_speaker_error && <p role="status" className="mb-4 text-xs leading-5 text-[var(--xx-muted)]">
+        Some computer audio has no speaker numbers. You can still read both sides of the transcript.
+      </p>}
       {firstRow > 0 && <button type="button" className="mb-4 text-sm text-[var(--xx-accent)] hover:underline"
         onClick={() => {
           previousHeight.current = scroll.current?.scrollHeight;
