@@ -61,6 +61,13 @@ export function profileLabel(profile: unknown): string | null {
 }
 export const localProfileAvailable = (profile: LocalProfile | undefined, language: LocalLanguageMode) =>
   !!profile?.available && (profile.streaming_language_modes?.includes(language) === true || (profile.available_language_modes?.includes(language) ?? true));
+/** Only the English pack is present. Keep multilingual choices on full installations. */
+export function englishCallsOnly(profiles: LocalProfile[] | undefined): boolean {
+  const live = profiles?.find(item => item.id === 'nemotron-20');
+  return Boolean(live?.available && live.preview_english && live.streaming_language_modes?.length === 1
+    && live.streaming_language_modes[0] === 'english' && live.available_language_modes?.length === 0
+    && !profiles?.some(other => other.id !== live.id && other.available));
+}
 export const isTerminalJob = (state: string) => ['complete', 'failed', 'stopped'].includes(state);
 export const pathKey = (value: string) => value.replace(/^\\\\\?\\/, '').replace(/\\/g, '/').replace(/\/$/, '').toLowerCase();
 /** Global settings describe new recordings. Existing run settings are never migrated. */

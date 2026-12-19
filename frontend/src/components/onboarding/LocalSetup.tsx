@@ -1,7 +1,7 @@
 'use client';
 import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import type { LocalProfile } from '@/lib/local-transcription-workflow';
+import { englishCallsOnly, type LocalProfile } from '@/lib/local-transcription-workflow';
 import { localActiveProfile, localModelName } from '@/lib/local-transcription-languages';
 import { useOnboarding } from '@/contexts/OnboardingContext';
 import { Button } from '@/components/ui/button';
@@ -20,6 +20,7 @@ export function LocalSetup({ onComplete }: { onComplete: () => void }) {
     })
     .catch(reason => setError(String(reason)));
   useEffect(() => { void check(); }, []);
+  const englishOnly = englishCallsOnly(profiles);
   const finish = async () => {
     setBusy(true);
     try { await completeOnboarding(); onComplete(); }
@@ -28,12 +29,12 @@ export function LocalSetup({ onComplete }: { onComplete: () => void }) {
   return <main className="mx-auto my-10 max-w-xl p-9 space-y-6 xx-paper">
     <Brand tagline />
     <h1 className="xx-heading text-3xl">A home for your conversations.</h1>
-    <p className="text-gray-600 leading-7">Record your microphone and computer audio. Choose English for fast live calls. You can change the recording language in Recording options.</p>
+    <p className="text-gray-600 leading-7">Record your microphone and computer audio. {englishOnly ? 'English transcription is ready and works offline.' : 'Choose English for fast live calls. You can change the recording language in Recording options.'}</p>
     <MacSpeechSetup onReady={() => void check()} />
     <ul className="list-disc pl-5 space-y-3 text-sm text-gray-700"><li>Audio recording works independently of transcription workers.</li><li>Transcripts keep the recognized text in its original script.</li><li>Summary models are not downloaded. You choose when to copy or attach a transcript in Claude.</li></ul>
     <div className="rounded-xl border border-[var(--xx-border)] bg-[var(--xx-canvas)] p-4 space-y-3">
       <h2 className="xx-eyebrow">Models on this device</h2>
-      {profiles.map(profile => {
+      {profiles.filter(profile => !englishOnly || profile.available).map(profile => {
         const languagesReady = profile.available_language_modes?.length;
         if (profile.id === 'nemotron-20' && profile.preview_english
           && profile.streaming_language_modes?.includes('english') && !languagesReady) {
@@ -52,7 +53,7 @@ export function LocalSetup({ onComplete }: { onComplete: () => void }) {
         </div>;
       })}
       <button type="button" className="text-xs text-[var(--xx-accent)] underline" onClick={() => void check()}>Check again</button>
-      <p className="text-xs text-[var(--xx-muted)]">You can open the workspace and record while model setup is incomplete.</p>
+      {!englishOnly && <p className="text-xs text-[var(--xx-muted)]">You can open the workspace and record while model setup is incomplete.</p>}
     </div>
     {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
     <Button disabled={!databaseExists || busy} onClick={() => void finish()}>{busy ? 'Opening…' : databaseExists ? 'Open workspace' : 'Preparing local database…'}</Button>

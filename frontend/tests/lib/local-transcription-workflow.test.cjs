@@ -24,6 +24,18 @@ const segment = (id = 'synthetic-one', text = 'मीरा ने seven noteboo
 const streaming = { id: 'nemotron-20', available: true, live_replay_supported: true,
   recommended_timing: 'during-recording', streaming_language_modes: ['english', 'hindi', 'hinglish', 'ja'] };
 
+test('English-only controls require a working English preview with no other ready languages', () => {
+  const english = { ...streaming, preview_english: true, available_language_modes: [], streaming_language_modes: ['english'] };
+  const only = workflowExports.englishCallsOnly;
+  assert.equal(only(undefined), false);
+  assert.equal(only([english, { id: 'trelis-10', available: false }]), true);
+  assert.equal(only([{ ...english, available: false }]), false);
+  assert.equal(only([{ ...english, preview_english: false }]), false);
+  assert.equal(only([{ ...english, available_language_modes: ['ja'] }]), false);
+  assert.equal(only([{ ...english, streaming_language_modes: ['english', 'hindi'] }]), false);
+  assert.equal(only([english, { id: 'trelis-10', available: true }]), false);
+});
+
 test('call-only setup can transcribe English without installed multilingual assets', async () => {
   const f = fixture();
   f.workflow.configureProfiles([{ ...streaming, preview_english: true, available_language_modes: [],
