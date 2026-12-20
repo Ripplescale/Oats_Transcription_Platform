@@ -54,8 +54,12 @@ def probe(base, mode, origin):
 
     def samples(index, start, end):
         import numpy as np
-        data = np.frombuffer(buffers[index], dtype="<i2")[round(start*16000):round(end*16000)]
-        return data.astype(np.float32) / 32768
+        from sttbench.live_stream import decimate_48k
+        data = np.frombuffer(buffers[index], dtype="<i2")[round(start*48000):round(end*48000)]
+        assert len(data) == round((end-start)*48000)
+        result = decimate_48k(data.astype(np.float32) / 32768)
+        assert len(result) == round((end-start)*16000)
+        return result
 
     def speaker():
         model = base / "oats.app/Contents/Resources/resources/callhome/ls_eend_callhome_step.onnx"
@@ -117,6 +121,7 @@ def main():
     root, assets, _ = setup["prepare_mac"](base)
     for name, data in zip(("mic.raw", "far.raw"), setup["marked_audio"](base, bench)):
         (base / name).write_bytes(data)
+    assert setup["RATE"] == 48000
     config = setup["read"](root / "runtime.json")
     python = config["python_executable"]
     env = {**os.environ, "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1",
