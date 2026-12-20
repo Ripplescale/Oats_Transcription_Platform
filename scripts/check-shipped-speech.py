@@ -116,13 +116,20 @@ def check_additional_rates(python, runtime, speaker, audio, base, env, windows):
         if windows:
             args.extend(["--marks", audio[0].parent])
         subprocess.run(args, cwd=base, env=env, check=True, timeout=180)
-    if not windows:
+    if windows:
+        subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-File",
+                        TOOLS / "alternate-voice.ps1", "-Folder", base],
+                       cwd=base, env=env, check=True, timeout=45)
+        path = base / "alternate-computer.wav"
+        second = path if path.exists() else None
+    else:
         second = second_mac_voice(base, audio[1])
-        if second is not None:
-            # Report all six estimates, including repeated or missing numbers.
-            # Recognition remains available even if two voices sound alike.
-            subprocess.run([*common, "--second-system", second, "--source-rate", "48000"],
-                           cwd=base, env=env, check=True, timeout=180)
+    if second is not None:
+        assert second.read_bytes() != audio[1].read_bytes()
+        # Use a fresh worker and report all six estimates, including repeated
+        # or missing numbers. Check both saved and unfinished text for labels.
+        subprocess.run([*common, "--second-system", second, "--source-rate", "48000"],
+                       cwd=base, env=env, check=True, timeout=180)
 
 
 def main():
@@ -150,20 +157,25 @@ def main():
 
     check("english")
     quick = read(runtime)["python_executable"]
-    # Use the worker from the downloaded package, including its NumPy/SciPy
-    # versions, to compare live resampling with the reference implementation.
-    lab = Path(read(runtime)["worker_script"]).resolve(strict=True).parent
+    # Verify the installed worker, including the exact NumPy, SciPy and
+    # CPU speaker runtime used inside the package. Only the tests come
+    # from the checkout. Avoid picking up the developer's Python modules.
+    config = read(runtime)
+    lab = Path(config["worker_script"]).resolve(strict=True).parent
     tests = TOOLS.parent / "stt_lab/tests"
+    paths = [str(lab), str(tests)]
+    if windows:
+        voices = Path(config["preview_english_path"]).parent / "windows-speakers"
+        assert config["preview_windows_speakers"] and voices.is_dir()
+        paths.append(str(voices))
     verify = ("import pathlib,sys,unittest; sys.path[:0]=sys.argv[1:3]; "
-              "from sttbench import live_stream; "
-              "assert pathlib.Path(live_stream.__file__).resolve().parents[1]==pathlib.Path(sys.argv[1]); "
-              "unittest.main(module=None, argv=['filter-check', '-v', *sys.argv[3:]])")
-    cases = ("44100_live_matches_polyphase_at_boundaries_and_on_quiet_audio",
-             "live_44100_joins_adjacent_chunks_without_scipy",
-             "48khz_streaming_filter_preserves_timing_and_rejects_aliasing")
-    subprocess.run([quick, "-I", "-B", "-c", verify, lab, tests,
-                    *("test_live_stream.StreamingTest.test_" + case for case in cases)],
-                   check=True, env={**env, "TMPDIR": str(base.resolve())}, cwd=base, timeout=120)
+              "sys.path.extend(sys.argv[3:]); "
+              "from sttbench import live_stream, local_worker, live_speakers; "
+              "assert all(pathlib.Path(m.__file__).resolve().parents[1]==pathlib.Path(sys.argv[1]) "
+              "for m in (live_stream, local_worker, live_speakers)); "
+              "unittest.main(module=None, argv=['package-check', '-v', 'test_live_stream', 'test_live_speakers'])")
+    subprocess.run([quick, "-I", "-B", "-c", verify, *paths], check=True,
+                   env={**env, "TMPDIR": str(base.resolve())}, cwd=base, timeout=180)
     check_additional_rates(quick, runtime, speaker, audio, base, env, windows)
     ffmpeg = assets / "ffmpeg.exe" if windows else assets.parent / "MacOS/ffmpeg"
     quality_env = os.environ.copy()

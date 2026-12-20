@@ -3,6 +3,7 @@ on:
   push:
     branches: [codex/oats-mac-low-memory]
     paths:
+      - 'scripts/recorder-check/downloads.json'
       - '.github/workflows/repeat-intel-calls.yml'
       - 'scripts/repeat-intel-calls.py'
   workflow_dispatch:

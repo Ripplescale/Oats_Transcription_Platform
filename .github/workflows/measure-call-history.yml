@@ -1,10 +1,11 @@
-name: Check Windows live words with a long saved transcript
+name: Check Windows draft delays and Stop during a long call
 on:
   push:
     branches: [codex/oats-mac-low-memory]
     paths:
       - '.github/workflows/measure-call-history.yml'
       - 'scripts/measure-call-history.py'
+      - 'scripts/recorder-check/downloads.json'
   workflow_dispatch:
 
 permissions:
@@ -15,14 +16,9 @@ jobs:
   compare:
     if: github.ref == 'refs/heads/codex/oats-mac-low-memory'
     runs-on: windows-2022
-    strategy:
-      fail-fast: false
-      matrix:
-        speaker_core: [free, shared]
     timeout-minutes: 24
     env:
       PLATFORM: windows
-      OATS_SPEAKER_CORE: ${{ matrix.speaker_core }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -34,5 +30,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python -I -B scripts/recorder-check/download.py
-      - name: Compare independent speech timing during transcript and processor load
+      - name: Compare a five-second draft stall and ten seconds queued at Stop
         run: python -I -B scripts/measure-call-history.py

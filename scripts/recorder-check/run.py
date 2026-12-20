@@ -261,7 +261,7 @@ def main():
     record(timed, assets, config, bench, marked_audio(timed, bench), seconds, True)
 
 
-def record(base, assets, config, bench, inputs, seconds, timed, sample_processes=None):
+def record(base, assets, config, bench, inputs, seconds, timed, sample_processes=None, on_begin=None):
     sample_count = seconds * RATE + RATE * 3 // 8
     for name, data in zip(("mic", "far"), inputs):
         (base / (name + ".raw")).write_bytes(data)
@@ -289,6 +289,8 @@ def record(base, assets, config, bench, inputs, seconds, timed, sample_processes
             recorder.stdin.write("begin\n")
             recorder.stdin.flush()
             start = time.monotonic()
+            if on_begin is not None:
+                on_begin(process, recorder)
             for minute in range(1, seconds // 60):
                 try:
                     recorder.wait(timeout=max(0, start + 60 * minute - time.monotonic()))

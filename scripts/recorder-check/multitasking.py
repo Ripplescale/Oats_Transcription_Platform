@@ -152,8 +152,21 @@ def main():
         for child in tasks:
             child.stdin.write("start\n")
             child.stdin.flush()
-        helpers["record"](test, assets, config, bench, inputs, SECONDS, True,
+        observer = None
+
+        def start_counters(speech, recorder):
+            nonlocal observer
+            if os.name == "nt":
+                observer = stack.enter_context(helpers["started"]([
+                    "pwsh", "-NoProfile", "-NonInteractive", "-File", HERE.with_name("windows-samples.ps1"),
+                    "-Desktop", desktop.pid, "-Speech", speech.pid, "-Recorder", recorder.pid,
+                    "-Sheet", tasks[0].pid, "-Slides", tasks[1].pid,
+                ], cwd=test))
+
+        helpers["record"](test, assets, config, bench, inputs, SECONDS, True, on_begin=start_counters,
                           sample_processes=lambda speech, recorder: sample(helpers, desktop, speech, recorder))
+        if observer is not None:
+            assert observer.wait(timeout=12) == 0
         assert desktop.poll() is None
         for child, resident in zip(tasks, memory):
             assert child.wait(timeout=12) == 0

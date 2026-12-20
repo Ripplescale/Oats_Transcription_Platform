@@ -22,8 +22,7 @@ import threading
 HERE = Path(__file__).resolve()
 TOOLS = HERE.parent
 SECONDS = 90
-MODES = ["shipped", "follow", "decoding", "step"]
-SHARED = os.environ.get("OATS_SPEAKER_CORE") == "shared"
+MODES = ["original", "preview"]
 
 
 def prior_rows():
@@ -68,16 +67,21 @@ def launcher():
         timing = unpack("Stage result ")
         words = unpack("Word result ")
         competing = int(next(row.split()[2] for row in out.splitlines() if row.startswith("Background compression ")))
+        keys = ("word_start_to_worker_p50", "word_start_to_worker_p95", "remote_segments",
+                "lag_after_10s_p95", "lag_final_10s_p95", "finish_s", "first_partial_s", "first_live_label_s",
+                "coverage", "numbered_segments", "keywords", "speaker_estimates")
+        print("History comparison", json.dumps(dict(**timing,**words,compressions=competing,
+                **{k:speech[k] for k in keys})), flush=True)
         assert speech["coverage"] == [SECONDS,SECONDS] and speech["engine"]=="zipformer"
         assert speech["numbered_segments"] == speech["remote_segments"] > 0
         assert speech["speaker_estimates"] == "available" and timing["steps"] == SECONDS
-        assert timing["mode"] == mode and timing["hints"] >= timing["late"]
-        assert timing["shared"] == SHARED and timing["resets"] >= SECONDS-1
-        assert speech["measured_word_count"] == words["timed"] == SECONDS-10
-        keys = ("word_start_to_worker_p50", "word_start_to_worker_p95", "remote_segments",
-                "lag_after_10s_p95", "lag_final_10s_p95", "finish_s", "first_partial_s", "first_live_label_s")
-        print("History comparison", json.dumps(dict(**timing,**words,compressions=competing,
-                **{k:speech[k] for k in keys})), flush=True)
+        assert timing["mode"] == mode and timing["resets"] == SECONDS
+        assert timing["stalled_at"] >= 10 and timing["bytes"] > 2_000_000
+        assert timing["recovery_s"] is not None
+        assert timing["final_queue"] == 10 and timing["stop_s"] > 0
+        assert (timing["advances"] > 0 if mode == "preview" else timing["advances"] == 0)
+        assert timing["late_on_stop"] == (9 if mode == "preview" else 0)
+        assert speech["measured_word_count"] == words["timed"] == SECONDS - 10
 
 
 def observe():
@@ -111,7 +115,19 @@ def observe():
     sys.argv = [str(TOOLS / "qualify-live-call.py"),"--config",config,"--callhome",speaker,
                 "--microphone",mic,"--system",far,"--marks",str(Path(mic).parent),
                 "--repeats",str(SECONDS//10),"--source-rate","48000","--pace","--trace"]
-    main()
+    # Run only on one logical processor. Keep the competition alive for
+    # the last ten queued packets. Its cleanup is outside the speech timer.
+    def compress():
+        subprocess.run([sys.executable, "-I", "-B", TOOLS / "check-live-cpu.py",
+                        "compress", mic, "60"], check=True,
+                       creationflags=subprocess.NORMAL_PRIORITY_CLASS)
+    busy = threading.Timer(50, compress)
+    busy.start()
+    try:
+        main()
+    finally:
+        busy.cancel()
+        busy.join()
 
 
 def worker():
@@ -131,113 +147,81 @@ def worker():
     original = live_stream.catch_up
     read = app.journal_snapshot
     save = app.write_json
-    feed = live_stream.Track.feed
-    from sttbench.live_speakers import MeetingSpeakers
-    if SHARED:
-        run_speakers = MeetingSpeakers._run
-
-        def run_shared(instance):
-            share()
-            return run_speakers(instance)
-        MeetingSpeakers._run = run_shared
-
-    stats = dict(mode=mode, shared=SHARED, steps=0, late=0, hints=0, decode_s=0., feed_s=0.,
-                 resets=0, protected_s=0., status_s=0., progress_s=0., late_status_s=0.,
-                 writes=0, bytes=0, journal_s=0., main_wav_s=0., speaker_wav_s=0., reused=0)
-    busy = None
-    previous_late = False
+    send = app._LiveDrafts.send
     history = prior_rows()
-    until = 0.
-    main_id = threading.get_ident()
-    current = 0.
-    audio = app.window_pcm
+    stats = dict(mode=mode, steps=0, resets=0, late=0, hints=0, late_on_stop=0,
+                 stalled_at=0, advances=0, final_queue=0, stop_s=0., writes=0)
+    stopped = None
+    interrupted = False
+    released = None
+    stats["recovery_s"] = None
 
-    def sound(session, rows, start, end, **kwargs):
-        before = time.perf_counter()
-        value = audio(session, rows, start, end, **kwargs)
-        stats["speaker_wav_s" if threading.get_ident() != main_id else "main_wav_s"] += time.perf_counter()-before
+    def publish(path, payload):
+        nonlocal released
+        if path.name == "status.json":
+            payload["superseded_segments"] = history
+        if path.name == "live-progress.json":
+            stats["writes"] += 1
+            if interrupted and not stats["stalled_at"]:
+                # Simulate a slow write, distinct from a denied atomic swap.
+                stats["stalled_at"] = stats["steps"]
+                time.sleep(5)
+                stats["advances"] = stats["steps"] - stats["stalled_at"]
+                released = time.perf_counter()
+        written = save(path, payload)
+        if (path.name == "live-progress.json" and written is not False and released is not None
+                and stats["recovery_s"] is None and payload["processed_audio_seconds"] > stats["stalled_at"]
+                and payload["backlog_seconds"] <= 1):
+            stats["recovery_s"] = round(time.perf_counter() - released, 3)
+        return written
+
+    def snapshot(session, cache):
+        nonlocal interrupted, stopped
+        if stats["steps"] == 15 and not interrupted:
+            # Introduce a real queue on both sides before the slow draft.
+            time.sleep(4)
+            interrupted = True
+        value = read(session, cache)
+        if stats["steps"] == SECONDS - 10 and stopped is None:
+            # The input clock continues independently, so both cases see
+            # exactly ten seconds still to be decoded when Stop arrives.
+            deadline = time.monotonic() + 20
+            while not value[1]:
+                assert time.monotonic() < deadline
+                time.sleep(.02)
+                value = read(session, cache)
+            share()
+            stopped = time.perf_counter()
+            stats["final_queue"] = int(value[2]) - stats["steps"]
         return value
-
-    def restore():
-        assert kernel.GetThreadPriority(thread) == 0
-        stats["resets"] += 1
-
-    def snapshot(session,cache):
-        nonlocal current
-        restore()
-        current = start = time.perf_counter()
-        value = read(session,cache)
-        stats["journal_s"] += time.perf_counter()-start
-        return value
-
-    def timed_feed(*args, **kwargs):
-        start = time.perf_counter()
-        feed(*args, **kwargs)
-        stats["feed_s"] += time.perf_counter()-start
 
     @contextlib.contextmanager
     def schedule(late):
-        nonlocal busy, previous_late, until
-        previous_late = late
-        if stats["steps"]==9:
-            share()
-            busy = subprocess.Popen([sys.executable,"-I","-B",competitor,"compress",mic,"60"],
-                                    creationflags=subprocess.NORMAL_PRIORITY_CLASS)
+        apply = late and (mode == "preview" or stopped is None)
         stats["steps"] += 1
         stats["late"] += int(late)
-        if late:
-            until = time.perf_counter() + 4.
-        now = time.perf_counter()
-        if mode == "step" and now - current >= .6:
-            until = now + 4.
-        active = late or (mode != "shipped" and now < until)
-        with original(active):
+        with original(apply):
             level = kernel.GetThreadPriority(thread)
-            assert level == int(active)
+            assert level == int(apply)
             stats["hints"] += level
-            start = time.perf_counter()
+            if stopped is not None:
+                stats["late_on_stop"] += level
             yield
-            elapsed = time.perf_counter() - start
-            stats["decode_s"] += elapsed
-            if level:
-                stats["protected_s"] += elapsed
-        restore()
-        if ((mode == "decoding" and elapsed >= .6)
-                or (mode == "step" and time.perf_counter() - current >= .6)):
-            until = time.perf_counter() + 4.
+        assert kernel.GetThreadPriority(thread) == 0
+        stats["resets"] += 1
 
-    def publish(path,payload):
-        is_status = path.name=="status.json"
-        if is_status:
-            payload["superseded_segments"] = history
-        before = time.perf_counter()
-        result = save(path,payload)
-        elapsed = time.perf_counter()-before
-        if is_status:
-            stats["writes"] += 1
-            stats["status_s"] += elapsed
-            if previous_late:
-                stats["late_status_s"] += elapsed
-        else:
-            stats["progress_s"] += elapsed
-            restore()
-        return result
-
-    app.window_pcm = sound
+    if mode == "original":
+        # Hold constant the archive, models, input, fake history, background
+        # work and observer. Disable just the two queue changes in memory.
+        app._LiveDrafts.send = lambda instance, doc, behind: send(instance, doc, False)
     app.journal_snapshot = snapshot
     app.write_json = publish
     live_stream.catch_up = schedule
-    live_stream.Track.feed = timed_feed
-    try:
-        outcome = app.run(cfg,request)
-        assert outcome["state"]=="complete"
-    finally:
-        restore()
-        if busy is not None:
-            assert busy.wait(timeout=75)==0
-    stats["bytes"] = (request.parent/"status.json").stat().st_size
-    print("Stage result",json.dumps({k:round(v,4) if isinstance(v,float) else v
-                                    for k,v in stats.items()}),flush=True)
+    outcome = app.run(cfg, request)
+    assert outcome["state"] == "complete" and stopped is not None
+    stats["stop_s"] = round(time.perf_counter() - stopped, 3)
+    stats["bytes"] = (request.parent / "status.json").stat().st_size
+    print("Stage result", json.dumps(stats), flush=True)
 
 
 if __name__ == "__main__":
