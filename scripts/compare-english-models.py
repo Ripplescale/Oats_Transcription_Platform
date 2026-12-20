@@ -49,7 +49,8 @@ def prepare():
         for variant in VARIANTS:
             print("Speech candidate", scenario, variant, flush=True)
             subprocess.run([python, "-I", "-B", HERE, scenario, variant, config, assets, small, *audio],
-                           env=env, cwd=base, check=True)
+                           env=env, cwd=base, check=True, timeout=240,
+                           creationflags=subprocess.NORMAL_PRIORITY_CLASS)
 
 
 def compare():
