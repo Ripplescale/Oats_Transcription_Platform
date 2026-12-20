@@ -163,18 +163,29 @@ def main():
     config = read(runtime)
     lab = Path(config["worker_script"]).resolve(strict=True).parent
     tests = TOOLS.parent / "stt_lab/tests"
-    paths = [str(lab), str(tests)]
     if windows:
-        voices = Path(config["preview_english_path"]).parent / "windows-speakers"
-        assert config["preview_windows_speakers"] and voices.is_dir()
-        paths.append(str(voices))
+        # This is the self-contained English ZIP. Its dedicated Python ships
+        # the four wheels together, with no dependency on an Oats install.
+        package_check = """
+from pathlib import Path
+import sys
+import numpy, scipy.signal, onnxruntime, sherpa_onnx
+python = Path(sys.executable).resolve(strict=True)
+packages = (python.parent / "Lib/site-packages").resolve(strict=True)
+assert python.is_relative_to(Path(sys.argv[1]).resolve(strict=True))
+for module in (numpy, scipy, onnxruntime, sherpa_onnx):
+    assert Path(module.__file__).resolve(strict=True).is_relative_to(packages), module.__name__
+assert onnxruntime.__version__ == "1.30.0"
+print("Packaged Windows speaker module", onnxruntime.__version__, flush=True)
+"""
+        subprocess.run([quick, "-I", "-B", "-c", package_check, root],
+                       check=True, env=env, cwd=base, timeout=90)
     verify = ("import pathlib,sys,unittest; sys.path[:0]=sys.argv[1:3]; "
-              "sys.path.extend(sys.argv[3:]); "
               "from sttbench import live_stream, local_worker, live_speakers; "
               "assert all(pathlib.Path(m.__file__).resolve().parents[1]==pathlib.Path(sys.argv[1]) "
               "for m in (live_stream, local_worker, live_speakers)); "
               "unittest.main(module=None, argv=['package-check', '-v', 'test_live_stream', 'test_live_speakers'])")
-    subprocess.run([quick, "-I", "-B", "-c", verify, *paths], check=True,
+    subprocess.run([quick, "-I", "-B", "-c", verify, lab, tests], check=True,
                    env={**env, "TMPDIR": str(base.resolve())}, cwd=base, timeout=180)
     check_additional_rates(quick, runtime, speaker, audio, base, env, windows)
     ffmpeg = assets / "ffmpeg.exe" if windows else assets.parent / "MacOS/ffmpeg"
