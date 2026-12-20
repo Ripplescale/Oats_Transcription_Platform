@@ -125,8 +125,11 @@ class StreamingTest(unittest.TestCase):
     def finalize(self, duration):
         self.append({"kind": "capture_stopped", "at_seconds": duration}, {"kind": "capture_finalized"})
 
-    def process(self, wait=None, expected="complete"):
-        with patch.object(worker.time, "sleep", side_effect=wait or self.unexpected_wait):
+    def process(self, wait=None, expected="complete", now=None):
+        # Intercept only the worker's wait for audio. The manifest writer
+        # also uses time.sleep to retry a busy Windows file at Stop.
+        clock = SimpleNamespace(monotonic=now or worker.time.monotonic, sleep=wait or self.unexpected_wait)
+        with patch.object(worker, "time", clock):
             result = worker.run(self.config, self.request)
         self.assertEqual(result["state"], expected, result.get("error"))
         self.assertNotIn("live_partials", read_json(self.job / "status.json"))
@@ -279,7 +282,7 @@ class StreamingTest(unittest.TestCase):
                 with live_stream.catch_up(True):
                     pass
 
-    def test_catch_up_needs_an_extra_packet_on_a_live_call(self):
+    def test_catch_up_helps_with_the_next_packet_after_a_queue(self):
         for index in range(3):
             for name in worker.TRACKS:
                 self.chunk(name, index)
@@ -290,10 +293,213 @@ class StreamingTest(unittest.TestCase):
         def finish(_):
             self.finalize(3)
         with patch.object(live_stream, "_windows_call_thread", return_value=change):
-            result = self.process(finish)
-        self.assertEqual(levels, [1, 0, 1, 0])
+            result = self.process(finish, now=lambda: 10.)
+        self.assertEqual(levels, [1, 0] * 3)
         self.assertEqual(result["cursors"], dict.fromkeys(worker.TRACKS, 3))
         self.assertEqual(self.loaded, 1)
+
+    def test_overdue_audio_restores_priority_before_idle_and_finalization(self):
+        for n in range(4):
+            for name in worker.TRACKS:
+                self.chunk(name, n, 0 if n == 1 else 800)
+        import threading
+        priority = threading.local()
+        priority.value = 0
+        reads, updates, saves = [], [], []
+        def change(level):
+            self.assertNotEqual(priority.value, level)
+            priority.value = level
+            return True
+        fetch, write = worker.window_pcm, worker.write_json
+        def observe_audio(*args, **kwargs):
+            reads.append(priority.value)
+            return fetch(*args, **kwargs)
+        def observe_save(path, value):
+            if path.name == "live-progress.json":
+                updates.append(getattr(priority, 'value', 0))
+            elif value.get("segments"):
+                saves.append((value["state"], priority.value))
+            return write(path, value)
+        def finish(_):
+            self.assertEqual(priority.value, 0)
+            self.finalize(4)
+        with patch.object(live_stream, "_windows_call_thread", return_value=change), \
+             patch.object(worker, "window_pcm", observe_audio), patch.object(worker, "write_json", observe_save):
+            status = self.process(finish)
+        self.assertEqual(priority.value, 0)
+        self.assertEqual(reads, [0]*8)
+        self.assertTrue(updates)
+        self.assertTrue(all(p == 0 for p in updates))
+        self.assertIn(("running", 0), saves)
+        self.assertEqual(saves[-1], ("complete", 0))
+        self.assertEqual(status["cursors"], dict.fromkeys(worker.TRACKS, 4))
+
+    def test_overdue_hint_expires_four_seconds_after_the_queue(self):
+        self.chunk("system", 0)
+        self.chunk("system", 1)
+        levels = []
+        current = 20.
+        def offer(_):
+            nonlocal current
+            if current == 20.:
+                self.assertEqual(levels, [1, 0, 1, 0])
+                current += 4.
+                self.chunk("system", 2)
+            else:
+                self.finalize(3)
+        def change(level):
+            levels.append(level)
+            return True
+        with patch.object(live_stream, "_windows_call_thread", return_value=change):
+            status = self.process(offer, now=lambda: current)
+        self.assertEqual(status["cursors"]["system"], 3)
+        self.assertEqual(levels, [1, 0, 1, 0])
+
+    def test_overdue_audio_does_not_boost_an_existing_saved_recording(self):
+        for n in range(5):
+            self.chunk("system", n)
+        self.finalize(5)
+        with patch.object(live_stream, "_windows_call_thread") as setter:
+            status = self.process()
+        setter.assert_not_called()
+        self.assertEqual(status["cursors"]["system"], 5)
+
+    def test_overdue_audio_continues_catching_up_on_stop(self):
+        self.chunk("system", 0)
+        levels = []
+        def publish(_):
+            for n in range(1, 5):
+                self.chunk("system", n)
+            self.finalize(5)
+        def change(level):
+            levels.append(level)
+            return True
+        with patch.object(live_stream, "_windows_call_thread", return_value=change):
+            status = self.process(publish)
+        self.assertEqual(levels, [1, 0] * 3)
+        self.assertEqual(status["cursors"]["system"], 5)
+
+    def test_overdue_drafts_use_one_write_and_retry_the_latest(self):
+        import threading
+        started = threading.Event()
+        release = threading.Event()
+        attempts = []
+        path = self.job / "live-progress.json"
+        drafts = worker._LiveDrafts(path)
+        def busy(target, data):
+            self.assertEqual(target, path)
+            attempts.append(data["position"])
+            if len(attempts) == 1:
+                started.set()
+                self.assertTrue(release.wait(timeout=10))
+                return False
+            return True
+        with patch.object(worker, "_WINDOWS_SNAPSHOTS", True), patch.object(worker, "write_json", busy):
+            try:
+                self.assertTrue(drafts.ready(True))
+                drafts.send({"position": 1}, True)
+                self.assertTrue(started.wait(timeout=10))
+                for _ in range(100):
+                    self.assertFalse(drafts.ready(True))
+                self.assertEqual(attempts, [1])
+                release.set()
+                self.assertFalse(drafts.writing.result(timeout=10))
+                self.assertTrue(drafts.ready(False))
+                drafts.send({"position": 101}, False)
+            finally:
+                release.set()
+                drafts.close()
+        self.assertEqual(attempts, [1, 101])
+
+    def test_overdue_draft_retry_while_quiet(self):
+        path = self.job / "live-progress.json"
+        drafts = worker._LiveDrafts(path)
+        with patch.object(worker, "_WINDOWS_SNAPSHOTS", True), \
+             patch.object(worker, "write_json", side_effect=[False, True]) as publish:
+            try:
+                self.assertTrue(drafts.ready(True))
+                drafts.send({"position": 5}, True)
+                self.assertFalse(drafts.writing.result(timeout=10))
+                self.assertTrue(drafts.ready(False))
+                drafts.send({"position": 5}, False)
+                self.assertTrue(drafts.writing.result(timeout=10))
+                self.assertFalse(drafts.ready(False))
+                self.assertEqual(publish.call_count, 2)
+            finally:
+                drafts.close()
+
+    def test_overdue_disk_error_surfaces_before_the_next_draft(self):
+        path = self.job / "live-progress.json"
+        drafts = worker._LiveDrafts(path)
+        with patch.object(worker, "_WINDOWS_SNAPSHOTS", True), \
+             patch.object(worker, "write_json", side_effect=OSError("disk full")) as publish:
+            try:
+                self.assertTrue(drafts.ready(True))
+                drafts.send({"position": 5}, True)
+                self.assertIsInstance(drafts.writing.exception(timeout=10), OSError)
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    drafts.ready(True)
+                self.assertEqual(publish.call_count, 1)
+            finally:
+                drafts.close()
+
+    def test_overdue_draft_failure_is_reported_on_close(self):
+        drafts = worker._LiveDrafts(self.job / "live-progress.json")
+        with patch.object(worker, "_WINDOWS_SNAPSHOTS", True), \
+             patch.object(worker, "write_json", side_effect=OSError("disk full")):
+            self.assertTrue(drafts.ready(True))
+            drafts.send({"position": 1}, True)
+            with self.assertRaisesRegex(OSError, "disk full"):
+                drafts.close()
+
+    def test_overdue_slow_draft_never_holds_up_finished_speech(self):
+        import threading
+        for i in range(6):
+            for track in worker.TRACKS:
+                self.chunk(track, i)
+        started, release = threading.Event(), threading.Event()
+        published = []
+        original = worker.write_json
+        def hold(path, data):
+            if path.name == "live-progress.json":
+                published.append(data["processed_audio_seconds"])
+                started.set()
+                if not release.wait(timeout=20):
+                    raise AssertionError("Live transcription blocked on draft")
+            return original(path, data)
+        def stop(_):
+            self.assertTrue(started.wait(timeout=10))
+            self.assertEqual(len(self.model.streams), 2)
+            self.assertTrue(all(len(s.words) == 6 for s in self.model.streams))
+            self.assertEqual(published, [1])
+            self.finalize(6)
+            release.set()
+        with patch.object(worker, "_WINDOWS_SNAPSHOTS", True), patch.object(worker, "write_json", hold):
+            try:
+                status = self.process(stop)
+            finally:
+                release.set()
+        self.assertEqual(status["cursors"], dict.fromkeys(worker.TRACKS, 6))
+        self.assertEqual(read_json(self.job / "status.json"), status)
+        self.assertEqual([len(s["text"].split()) for s in status["segments"]], [6, 6])
+
+    def test_final_file_retry_does_not_wait_for_more_audio(self):
+        self.finalize(0)
+        attempts = 0
+        replace = Path.replace
+        def publish(source, target):
+            nonlocal attempts
+            if target.name == "status.json" and read_json(source).get("state") == "complete":
+                attempts += 1
+                if attempts == 1:
+                    busy = PermissionError("brief reader conflict at Stop")
+                    busy.winerror = 5
+                    raise busy
+            return replace(source, target)
+        with patch.object(worker, "_WINDOWS_SNAPSHOTS", True), patch.object(Path, "replace", publish):
+            status = self.process()
+        self.assertGreaterEqual(attempts, 2)
+        self.assertEqual(read_json(self.job / "status.json"), status)
 
     def test_busy_snapshot_never_stops_the_decoder(self):
         for i in range(22):

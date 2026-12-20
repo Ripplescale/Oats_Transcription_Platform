@@ -796,6 +796,58 @@ def job_model(config, request):
 
 def _run_streaming(status, job, spec, runtime, session, journal, call_names, speakers, keep_running):
     """Feed each source once per tick. Resume only from its last sealed utterance."""
+    # Only provisional text can be replaced by a newer update. Keep the
+    # durable transcript, source audio and final checkpoint on the main path.
+    drafts = _LiveDrafts(job / 'live-progress.json')
+    try:
+        return _stream_packets(status, job, spec, runtime, session, journal, call_names,
+                               speakers, keep_running, drafts)
+    finally:
+        drafts.close()
+
+
+class _LiveDrafts:
+    """At most one in-flight file, never a queue of out-of-date drafts."""
+
+    def __init__(self, path):
+        self.path = path
+        self.pool = self.writing = None
+        self.dirty = False
+
+    def ready(self, changed):
+        self.dirty |= changed
+        if self.writing is not None:
+            if not self.writing.done():
+                return False
+            completed, self.writing = self.writing, None
+            if completed.result() is False:
+                self.dirty = True
+        return self.dirty
+
+    def send(self, document, behind):
+        # Late Windows writes can take several seconds even for a small
+        # file. Do not allocate another thread on a call keeping pace.
+        if self.pool is None and behind and _WINDOWS_SNAPSHOTS:
+            from concurrent.futures import ThreadPoolExecutor
+            self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='live-draft')
+        if self.pool is None:
+            self.dirty = write_json(self.path, document) is False
+        else:
+            # Only reached after ready(). This document contains independent
+            # snapshots. Saved segments and tracks stay on this thread.
+            self.writing = self.pool.submit(write_json, self.path, document)
+            self.dirty = False
+
+    def close(self):
+        if self.pool is not None:
+            self.pool.shutdown(wait=True)
+            # Surface I/O failures. A sharing conflict may drop the last
+            # provisional update, never the authoritative final snapshot.
+            if self.writing is not None:
+                self.writing.result()
+
+
+def _stream_packets(status, job, spec, runtime, session, journal, call_names, speakers, keep_running, drafts):
     from sttbench.live_stream import Decoder, Track, RATE, catch_up
 
     status_path = job / 'status.json'
@@ -809,9 +861,10 @@ def _run_streaming(status, job, spec, runtime, session, journal, call_names, spe
     tracks = {name: Track(name, status['cursors'].get(name, 0)) for name in TRACKS}
     status['phase'] = 'streaming'
     checkpoint_due = write_json(status_path, status) is False
-    progress_due = False
     last_input = time.monotonic()
     revision = status['segments_revision']
+    served_live = False
+    hint_until = 0.
     while keep_running():
         rows, final, duration, events = journal_snapshot(session, journal)
         available = {name: duration if final and rows[name] else max(
@@ -841,8 +894,16 @@ def _run_streaming(status, job, spec, runtime, session, journal, call_names, spe
             # If another whole second is already waiting, give just this
             # decoding step a small Windows scheduling hint. Keep both
             # tracks, speaker estimates, output quality and every sample.
-            late = not final and any(available[t.name] - t.end >= 1 - .5 / RATE for t in pending)
-            with catch_up(late):
+            # Stop may leave live audio in the queue. Continue helping
+            # that call drain, but never elevate a saved recording opened later.
+            if not final:
+                served_live = True
+            late = served_live and any(available[t.name] - t.end >= 1 - .5 / RATE for t in pending)
+            # Avoid alternating between falling behind and catching up.
+            # Remember the signal briefly, only during individual decodes.
+            if late:
+                hint_until = started + 4.
+            with catch_up(late or (not final and started < hint_until)):
                 if not decoder.decode(pending, keep_running):
                     break
             last_input = time.monotonic()
@@ -888,8 +949,7 @@ def _run_streaming(status, job, spec, runtime, session, journal, call_names, spe
             else:
                 revision = status['segments_revision']
                 checkpoint_due = False
-        progress_due = progress_due or bool(pending)
-        if progress_due and not checkpoint_due:
+        if drafts.ready(bool(pending)) and not checkpoint_due:
             # Provisional text never enters a transcript, export or correction.
             # The revision and run nonce prevent a stale preview on crash/resume.
             progress = {key: status[key] for key in ('job_id', 'stream_id', 'segments_revision',
@@ -897,14 +957,15 @@ def _run_streaming(status, job, spec, runtime, session, journal, call_names, spe
             progress['live_partials'] = [t.partial(status['job_id']) for t in tracks.values() if t.visible_text()]
             if speakers is not None:
                 speakers.preview(progress['live_partials'])
-            progress_due = write_json(job / 'live-progress.json', progress) is False
+            drafts.send(progress, served_live and status['backlog_seconds'] >= 2 - .5 / RATE)
         if not pending:
             # While waiting for a one-second packet, watch the file length.
             # Re-hash the committed prefix on every actual read, including an
             # unchanged length at least once per second (pause or recovery).
             for _ in range(10):
                 time.sleep(.1)
-                if not keep_running() or (session / "timeline.jsonl").stat().st_size != journal.offset:
+                if (not keep_running() or (session / "timeline.jsonl").stat().st_size != journal.offset
+                        or (drafts.writing is not None and drafts.writing.done())):
                     break
     status['state'] = 'stopped'
 

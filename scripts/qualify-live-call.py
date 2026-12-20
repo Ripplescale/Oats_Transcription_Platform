@@ -251,6 +251,7 @@ def main():
         timeline.touch()
         first = {}
         first_speaker = {}
+        first_saved_speaker = {}
         progress = []
         stop = threading.Event()
         failures = []
@@ -273,7 +274,8 @@ def main():
         def observe():
             nonlocal published
             path = job / "live-progress.json"
-            last = None
+            last = last_saved = None
+            saved_path = job / "status.json"
             revision = None
             try:
                 with timeline.open("a", encoding="utf-8") as out:
@@ -306,6 +308,20 @@ def main():
                                     progress.append((seconds, max(0, now - seconds)))
                         except (FileNotFoundError, PermissionError):
                             pass
+                        if args.second_system:
+                            # A completed phrase may have a number before any
+                            # provisional row. Poll both files independently.
+                            try:
+                                stamp = saved_path.stat().st_mtime_ns
+                                if stamp != last_saved:
+                                    snapshot = read_json(saved_path)
+                                    last_saved = stamp
+                                    observed = time.perf_counter() - start
+                                    for row in snapshot.get("segments", []):
+                                        if row.get("text") and row.get("live_speakers", {}).get("slots"):
+                                            first_saved_speaker.setdefault(row["source_track"], round(observed, 3))
+                            except (FileNotFoundError, PermissionError):
+                                pass
                         stop.wait(.04)
             except Exception as exc:
                 failures.append(exc)
@@ -360,7 +376,12 @@ def main():
                            speaker_numbers=sorted({slot for slots in labels for slot in slots}))
             if args.pace:
                 metrics["first_live_label_s"] = first_speaker.get("system")
-                if "microphone" in first_speaker:
+                if args.second_system:
+                    metrics["first_saved_label_s"] = first_saved_speaker.get("system")
+                    observed_labels = [v for v in (first_speaker.get("system"), first_saved_speaker.get("system"))
+                                       if v is not None and v < duration]
+                    metrics["first_number_during_call_s"] = min(observed_labels, default=None)
+                if "microphone" in first_speaker or "microphone" in first_saved_speaker:
                     raise RuntimeError("A remote speaker number was attached to the microphone")
             if args.second_system:
                 # Use the most active speaker in each source turn. Segment
@@ -392,8 +413,14 @@ def main():
                for i, hit in enumerate(hits)):
             raise RuntimeError("Too few keywords for a live call")
         if args.require_live:
-            if args.callhome and (result.get("live_speaker_error") or not metrics["numbered_segments"]):
-                raise RuntimeError("Speaker model did not produce any remote speaker labels")
+            if args.callhome:
+                if result.get("live_speaker_error"):
+                    raise RuntimeError(f"Numbered {metrics['numbered_segments']} of {metrics['remote_segments']} "
+                                       f"remote segments. {result['live_speaker_error']}")
+                if not metrics["numbered_segments"]:
+                    raise RuntimeError("The saved transcript contains no numbered remote segments")
+                if args.second_system and args.pace and metrics["first_number_during_call_s"] is None:
+                    raise RuntimeError("Remote voices were numbered only after the recording ended")
             if args.mode == "english" and metrics["engine"] != "zipformer":
                 raise RuntimeError("Expected the fast English preview engine")
             if args.pace:
