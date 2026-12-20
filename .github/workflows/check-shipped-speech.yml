@@ -1,0 +1,44 @@
+name: Check downloaded English speech and compare memory on Macs
+on:
+  push:
+    branches: [codex/oats-mac-low-memory]
+    paths:
+      - '.github/workflows/check-shipped-speech.yml'
+      - 'scripts/check-shipped-speech.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  speech:
+    if: github.ref == 'refs/heads/codex/oats-mac-low-memory'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2022
+            platform: windows
+          - runner: macos-15
+            platform: arm64
+          - runner: macos-15-intel
+            platform: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Verify the exact Windows or Mac archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -I -B scripts/recorder-check/download.py
+      - name: Run the downloaded worker and compare speech checks on the same audio
+        run: python -I -B scripts/check-shipped-speech.py
