@@ -56,6 +56,44 @@ class TestMetalWorker(unittest.TestCase):
         self.assertNotEqual(api.warmup(self.spec, self.config)["status"], "ok")
         self.engine.assert_not_called()
 
+    def test_separate_results_and_rejection_of_partial_pairs(self):
+        engine = self.engine.return_value
+        engine.pair.return_value = [([1, 50257], "local"), ([2, 3, 50257], "remote")]
+        a, b = api.transcribe_mlx_pair(self.spec, ["mic.wav", "system.wav"], self.config)
+        self.assertEqual((a["text"], b["text"]), ("local", "remote"))
+        self.assertEqual([r["decoding_diagnostics"]["generated_token_count"] for r in (a, b)], [2, 3])
+        self.assertIsNot(a["provenance"], b["provenance"])
+        engine.pair.return_value = [([1, 50257], "partial")]
+        pair = api.transcribe_mlx_pair(self.spec, ["mic.wav", "system.wav"], self.config)
+        self.assertTrue(all(not r["text"] and r["status"] == "failed" for r in pair))
+        with patch.object(api, "_read_pcm", side_effect=[(b"a", 5), (b"b", 10)]):
+            result = api.transcribe_mlx_pair(self.spec, ["mic.wav", "system.wav"], self.config)
+            self.assertEqual(result[0]["error"]["code"], "unaligned_audio")
+        self.assertEqual(engine.pair.call_count, 2)
+
+    def test_pair_only_when_both_sides_are_ready_and_require_inference(self):
+        from sttbench import local_worker as worker
+        status = dict(segments=[], cursors={})
+        available = dict(microphone=10, system=4)
+        def attempt():
+            return worker._ready_mlx_pair(self.spec, self.config, status, Path.cwd(),
+                {"microphone": [], "system": []}, available, Path.cwd(), "trelis-auto",
+                10, False, lambda: True)
+        self.assertEqual(attempt(), {})
+        available["system"] = 5
+        with patch.object(worker, "_prepare_window") as prepare:
+            quiet = {"status": "ok", "text": ""}
+            prepare.side_effect = [(quiet, {}), (None, {})]
+            self.assertEqual(attempt(), {"microphone": (quiet, {}), "system": (None, {})})
+            self.engine.assert_not_called()
+            prepare.side_effect = [(None, {}), (None, {})]
+            self.engine.return_value.pair.return_value = [([50257], "left"), ([50257], "right")]
+            result = attempt()
+            self.assertEqual(result["microphone"][0]["text"], "left")
+            self.assertEqual(result["system"][0]["text"], "right")
+            status["cursors"]["system"] = 5
+            self.assertEqual(attempt(), {})
+
     def test_cap_and_cancel_do_not_publish_false_completion(self):
         self.engine.return_value.generate.return_value = ([17], "short")
         result = api.transcribe(self.spec, "in.wav", dict(self.config, max_new_tokens=1))

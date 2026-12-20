@@ -285,8 +285,7 @@ def review_flags(text: str, audio: dict, duration: float, language=None) -> list
     return flags
 
 
-def _recognize_window(spec, config, session, rows, start, end, target, infer, speech_gate, gate,
-                      *, allow_gate_skip=True):
+def _prepare_window(spec, session, rows, start, end, target, speech_gate, gate, *, allow_gate_skip=True):
     audio = materialize(session, rows, start, end, target)
     if audio['digital_silence']:
         return ({'status': 'ok', 'text': '', 'segments': [],
@@ -320,12 +319,20 @@ def _recognize_window(spec, config, session, rows, start, end, target, infer, sp
             return ({'status': 'ok', 'text': '', 'segments': [],
                      'warnings': ['Silero found no speech evidence in either original or analysis-gain pass.'],
                      'provenance': {'speech_gate': assessment}, 'timing': {}}, audio)
-    try:
-        result = infer(spec, target, config)
-    except _RecoveryInterrupted:
-        raise
-    except Exception as exc:
-        result = {'status': 'failed', 'text': '', 'error': str(exc)}
+    return None, audio
+
+
+def _recognize_window(spec, config, session, rows, start, end, target, infer, speech_gate, gate,
+                      *, allow_gate_skip=True, prepared=None):
+    result, audio = prepared or _prepare_window(spec, session, rows, start, end, target,
+                                               speech_gate, gate, allow_gate_skip=allow_gate_skip)
+    if result is None:
+        try:
+            result = infer(spec, target, config)
+        except _RecoveryInterrupted:
+            raise
+        except Exception as exc:
+            result = {'status': 'failed', 'text': '', 'error': str(exc)}
     if audio.get('speech_gate', {}).get('status') == 'unavailable':
         result = copy.deepcopy(result)
         result.setdefault('warnings', []).append('speech_gate_unavailable: original audio retained for recognition.')
@@ -412,12 +419,38 @@ def _shorter_retry(spec, config, session, rows, start, end, target, evaluated, i
             'quality_flags': flags, 'alternative': alternative}
 
 
+def _ready_mlx_pair(spec, runtime, status, session, rows, available, job, profile, seconds,
+                    finalized, keep_running):
+    """Batch only aligned, committed windows that would both run this pass."""
+    from sttbench.runtime.api import transcribe_mlx_pair
+    if any(_pending_recovery(status, t) is not None for t in TRACKS):
+        return {}
+    starts = [status['cursors'].get(t, 0) for t in TRACKS]
+    if starts[0] != starts[1]:
+        return {}
+    start = starts[0]
+    ends = [window_end(profile, seconds, start, available[t], finalized) for t in TRACKS]
+    if ends[0] is None or ends[0] != ends[1]:
+        return {}
+    paths = [job/'windows'/f'{track}-{round(start*16000)}.wav' for track in TRACKS]
+    prepared = {t: _prepare_window(spec, session, rows[t], start, ends[0], target,
+                                   runtime.get('speech_gate'), assess_window)
+                for t, target in zip(TRACKS, paths)}
+    if any(result is not None for result, _ in prepared.values()):
+        # One side is silent. Send only the other through ordinary recognition.
+        return prepared
+    results = transcribe_mlx_pair(spec, paths, runtime, should_continue=keep_running)
+    if any(result.get('status') == 'cancelled' for result in results):
+        raise _RecoveryInterrupted()
+    return {t: (result, prepared[t][1]) for t, result in zip(TRACKS, results)}
+
+
 def evaluate_window(spec, config, session, rows, start, end, target, infer=transcribe,
-                    speech_gate=None, gate=assess_window, *, defer_recovery=False):
+                    speech_gate=None, gate=assess_window, *, defer_recovery=False, prepared=None):
     if speech_gate is None:
         speech_gate = config.get('speech_gate')
     result, audio = _recognize_window(spec, config, session, rows, start, end, target,
-                                      infer, speech_gate, gate)
+                                      infer, speech_gate, gate, prepared=prepared)
     trelis = spec.get('id') == 'trelis'
     if result.get('status') != 'ok':
         raise RuntimeError(result.get('error', 'Local model failed'))
@@ -1074,9 +1107,13 @@ def run_locked(config_path: Path, request_path: Path):
             status['available_audio_seconds'] = max(available.values())
             status['capture_finalized'] = finalized
             status['capture_event_count'] = len(events)
-            # Round-robin tracks; one bounded window per track per pass.
+            window_runtime = {**runtime, 'speech_gate': config.get('speech_gate')} if model == 'trelis' else runtime
+            prepared = {}
+            if model == 'trelis' and runtime.get('backend') == 'mlx' and runtime.get('mlx_pair') is True:
+                prepared = _ready_mlx_pair(spec, window_runtime, status, session, rows, available, job,
+                                           request['profile'], seconds, finalized, keep_running)
+            # Each track still has its own checkpoint, recovery and journal cursor.
             for track in TRACKS:
-                window_runtime = {**runtime, 'speech_gate': config.get('speech_gate')} if model == 'trelis' else runtime
                 if _pending_recovery(status, track) is not None:
                     if not recover_pending_segment(status, status_path, job, spec, window_runtime,
                             session, rows[track], track, finalized, infer=infer_window, gate=assess_window,
@@ -1094,7 +1131,8 @@ def run_locked(config_path: Path, request_path: Path):
                     write_json(status_path, status)
                     evaluated = evaluate_window(spec, window_runtime, session, rows[track], cursor,
                                                  end, target, infer=infer_window, gate=assess_window,
-                                                 defer_recovery=model == 'trelis')
+                                                 defer_recovery=model == 'trelis',
+                                                 **({'prepared': prepared[track]} if track in prepared else {}))
                     segment = _segment_record(segment_id, track, request['profile'], model, cursor, end, evaluated)
                     if model == 'trelis' and needs_context_recovery(evaluated['result'], evaluated['quality_flags']):
                         committed_end = max((row['end_seconds'] for row in rows[track]), default=0)

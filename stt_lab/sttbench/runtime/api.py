@@ -638,13 +638,22 @@ def _mlx_trelis(spec, raw, config, result, checkpoint):
     if raw is None:
         return
     started = time.perf_counter()
-    ids, text = engine.generate(raw, lang, maximum, checkpoint)
-    observer = _GenerationObserver(maximum, 50257)
-    for i, token in enumerate(ids):
-        observer.observe(i+1, token)
-    result["text"] = text
     result["provenance"]["max_new_tokens"] = maximum
-    result["decoding_diagnostics"] = observer.diagnostics(text)
+
+    def recognized(ids, text):
+        observer = _GenerationObserver(maximum, 50257)
+        for n, token in enumerate(ids, 1):
+            observer.observe(n, token)
+        return {"text": text, "decoding_diagnostics": observer.diagnostics(text)}
+
+    if isinstance(raw, tuple):
+        decoded = engine.pair(raw, lang, maximum, checkpoint)
+        if len(decoded) != 2:
+            raise RuntimeFailure("incomplete_pair", "Expected exactly two independent Trelis outputs.")
+        result["tracks"] = [recognized(*output) for output in decoded]
+        result["provenance"]["shared_pair_timing"] = True
+    else:
+        result.update(recognized(*engine.generate(raw, lang, maximum, checkpoint)))
     result["timing"]["inference_seconds"] = time.perf_counter() - started
 
 
@@ -683,8 +692,14 @@ def _run_stock(spec, audio_path, backend, config, result, warmup_only, checkpoin
                 raise RuntimeFailure("direct_assets_unverified", str(exc), "unavailable") from exc
     audio, raw = None, None
     if not warmup_only:
-        audio = local_path(audio_path)
-        raw, result["audio_seconds"] = _read_pcm(audio)
+        if backend == "mlx" and isinstance(audio_path, tuple):
+            first, second = (_read_pcm(local_path(path)) for path in audio_path)
+            if first[1] != second[1]:
+                raise RuntimeFailure("unaligned_audio", "Trelis pair durations must match.")
+            raw, result["audio_seconds"] = (first[0], second[0]), first[1]
+        else:
+            audio = local_path(audio_path)
+            raw, result["audio_seconds"] = _read_pcm(audio)
     # Environment variables and cached model objects are process-global.
     with _LOCK, _offline_environment():
         checkpoint()
@@ -702,6 +717,17 @@ def _run_stock(spec, audio_path, backend, config, result, warmup_only, checkpoin
 def transcribe(model_spec: dict, audio_path: Path, runtime_config: dict | None = None, *, should_continue=None) -> dict:
     """Transcribe one local normalized WAV, with optional cooperative cancellation."""
     return _run(model_spec, audio_path, runtime_config, should_continue=should_continue)
+
+
+def transcribe_mlx_pair(spec, paths, config, *, should_continue=None):
+    """Run two already-ready windows in order, with no waiting or track mixing."""
+    if config.get("backend") != "mlx" or len(paths) != 2:
+        raise ValueError("Expected a Trelis Metal pair.")
+    result = _run(spec, tuple(paths), config, should_continue=should_continue)
+    tracks = result.pop("tracks", None)
+    if result["status"] != "ok":
+        return [copy.deepcopy(result), result]
+    return [dict(copy.deepcopy(result), **track) for track in tracks]
 
 
 def warmup(model_spec: dict, runtime_config: dict | None = None, *, should_continue=None) -> dict:

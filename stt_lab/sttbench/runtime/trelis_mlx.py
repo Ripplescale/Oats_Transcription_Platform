@@ -236,6 +236,11 @@ class Engine:
         self.decode = load(path, mode, checkpoint)
 
     def generate(self, raw, language, maximum, checkpoint):
-        ids = self.decode(raw, language, maximum, checkpoint)
+        return self._text(self.decode(raw, language, maximum, checkpoint))
+
+    def pair(self, windows, language, maximum, checkpoint):
+        return [self._text(ids) for ids in self.decode.batch(windows, language, maximum, checkpoint)]
+
+    def _text(self, ids):
         text = self.decoder.decode([self.tokens[i] for i in ids if i < 50257]).strip()
         return ids, text
