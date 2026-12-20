@@ -1,0 +1,69 @@
+name: Oats Trelis Apple silicon test download
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/oats-mac-low-memory]
+    paths:
+      - '.github/workflows/trelis-mac-download.yml'
+permissions:
+  contents: read
+
+jobs:
+  package:
+    if: github.ref == 'refs/heads/codex/oats-mac-low-memory'
+    runs-on: macos-15
+    timeout-minutes: 75
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+      NEXT_TELEMETRY_DISABLED: '1'
+      NEXT_PUBLIC_OATS_MAC: '1'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Prepare native toolchain
+        run: |
+          test "$(uname -m)" = "arm64"
+          rustup update stable --no-self-update
+          rustup default stable
+          npm install --global pnpm@9.15.9 --ignore-scripts --no-audit --no-fund
+          pnpm --dir frontend install --frozen-lockfile
+          (cd frontend && node --test tests/lib/dictation-settings.test.cjs tests/lib/recording-settings.test.cjs tests/lib/display-mode.test.cjs)
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/release
+          key: mac-arm64-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: mac-arm64-${{ hashFiles('Cargo.lock') }}-
+      - name: Stage isolated Trelis-only preview
+        run: |
+          python3 -I -B scripts/trelis_native/stage_preview.py
+          bash scripts/prepare-macos.sh
+          dest=frontend/src-tauri/binaries/mac-setup/stt_lab/tools
+          cp scripts/trelis_native/{macos-py312.lock.txt,setup_macos.py} "$dest/"
+          test ! -e "$dest/../live-english"
+      - name: Build Apple silicon application
+        working-directory: frontend
+        run: pnpm exec tauri build --bundles app,dmg -- --locked
+      - name: Check native application and disk image
+        run: |
+          mkdir preview
+          cp target/release/bundle/dmg/*.dmg "preview/Oats-Trelis-arm64.dmg"
+          cd preview
+          hdiutil verify *.dmg
+          shasum -a 256 *.dmg > SHA256SUMS
+      - name: Test the packaged installer and Trelis on both tracks
+        run: bash scripts/trelis_native/verify_dmg.sh "preview/Oats-Trelis-arm64.dmg"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: Oats-Trelis-Apple-silicon
+          path: preview/
+          if-no-files-found: error
+          retention-days: 14

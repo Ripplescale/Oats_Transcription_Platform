@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   speech:
-    if: github.ref == 'refs/heads/codex/oats-mac-low-memory'
+    if: github.ref == 'refs/heads/codex/oats-mac-low-memory' && !contains(github.event.head_commit.message, '[dmg only]')
     strategy:
       fail-fast: false
       matrix:
