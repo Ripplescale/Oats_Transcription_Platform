@@ -825,6 +825,8 @@ fn spawn_capture_health_monitor<R: Runtime>(app: AppHandle<R>, session: Arc<supe
                     checked_system_audio = true;
                     if !session.has_system_callbacks() {
                         let _ = app.emit("recording-warning", "No system audio has arrived. If another app is playing sound, check Oats in System Settings > Privacy & Security > Screen & System Audio Recording.");
+                    } else if !session.has_system_sound() {
+                        let _ = app.emit("recording-warning", "Computer audio has been silent so far. If another app is playing sound, check Oats in System Settings > Privacy & Security > Screen & System Audio Recording. Recording continues.");
                     }
                 }
             }

@@ -9,8 +9,12 @@ mod call_window;
 // Compile the production state machine too, substituting only the opaque
 // device handle. These tests never open a microphone or a speaker.
 #[cfg(test)]
+#[path = "../../src/audio/tap_packets.rs"]
+mod tap_packets;
+#[cfg(test)]
 mod audio {
     pub use crate::durable_capture;
+    pub(crate) use crate::tap_packets;
     pub mod devices {
         pub struct AudioDevice;
     }

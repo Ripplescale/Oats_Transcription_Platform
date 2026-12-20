@@ -126,6 +126,21 @@ impl AudioStream {
         device_type: DeviceType,
         recording_sender: Option<mpsc::UnboundedSender<super::recording_state::AudioChunk>>,
     ) -> Result<Self> {
+        // The local recorder has a durable sink. Keep the queue reader
+        // with the session so a late Tokio wakeup cannot move the remote
+        // voice in time or lose already queued packets at Pause or Stop.
+        if state.has_capture_sink() {
+            let (writer, reader) = super::tap_packets::channel();
+            let mut stream = tokio::task::spawn_blocking(move || CoreAudioCapture::new()?.record(writer)).await??;
+            state.attach_system_tap(reader);
+            let task = tokio::spawn(async move {
+                while state.is_recording() {
+                    stream.wait_for_packet().await;
+                    state.drain_system_tap();
+                }
+            });
+            return Ok(Self { device, backend: StreamBackend::CoreAudio(CoreAudioTask(task)) });
+        }
         // Device startup can block on the first macOS permission prompt.
         let mut stream = tokio::task::spawn_blocking(|| CoreAudioCapture::new()?.stream()).await??;
         let source = device.clone();

@@ -120,23 +120,30 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
       });
 
       // Parse error message to provide user-friendly feedback
-      const errorMsg = error instanceof Error ? error.message : String(error);
+      const errorMsg = (error instanceof Error ? error.message : String(error)).toLowerCase();
+      const macBuild = process.env.NEXT_PUBLIC_OATS_MAC === '1';
 
       // Check for device-related errors
       if (errorMsg.includes('microphone') || errorMsg.includes('mic') || errorMsg.includes('input')) {
         setDeviceError({
           title: 'Microphone Not Available',
-          message: 'Unable to access your microphone. Please check that:\n• Your microphone is connected\n• The app has microphone permissions\n• No other app is using the microphone'
+          message: macBuild
+            ? 'Check your microphone connection and allow Oats in System Settings → Privacy & Security → Microphone.'
+            : 'Check that your microphone is connected, the app has permission to use it and no other app is using it exclusively.'
         });
       } else if (errorMsg.includes('system audio') || errorMsg.includes('speaker') || errorMsg.includes('output')) {
         setDeviceError({
           title: 'System Audio Not Available',
-          message: 'Unable to capture system audio. Please check that:\n• A virtual audio device (like BlackHole) is installed\n• The app has screen recording permissions (macOS)\n• System audio is properly configured'
+          message: macBuild
+            ? 'Check the current audio output and allow Oats to record system audio in System Settings → Privacy & Security → Screen & System Audio Recording.'
+            : 'Check that your speakers or headphones are connected and the correct audio output is selected.'
         });
       } else if (errorMsg.includes('permission')) {
         setDeviceError({
           title: 'Permission Required',
-          message: 'Recording permissions are required. Please:\n• Grant microphone access in System Settings\n• Grant screen recording access for system audio (macOS)\n• Restart the app after granting permissions'
+          message: macBuild
+            ? 'Open System Settings → Privacy & Security. Give Oats microphone and system audio access, then try again.'
+            : 'Allow microphone access in your system settings, then try again.'
         });
       } else {
         setDeviceError({

@@ -4,6 +4,7 @@ import { listen } from '@tauri-apps/api/event';
 import { RefreshCw, Mic, Speaker } from 'lucide-react';
 import { AudioLevelMeter, CompactAudioLevelMeter } from './AudioLevelMeter';
 import { AudioBackendSelector } from './AudioBackendSelector';
+import { macBuild } from '@/components/MacSpeechSetup';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Label } from '@/components/ui/label';
 import Analytics from '@/lib/analytics';
@@ -110,6 +111,7 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
       next = { ...next, micDevice: null };
     }
     if (
+      !macBuild &&
       selectedDevices.systemDevice &&
       outputs.length > 0 &&
       !outputs.some(d => `${d.name} (output)` === selectedDevices.systemDevice)
@@ -193,7 +195,7 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
   // Handle microphone device selection
   const handleMicDeviceChange = (deviceName: string) => {
     const newDevices = {
-      ...selectedDevices,
+      systemDevice: macBuild ? null : selectedDevices.systemDevice,
       micDevice: deviceName === 'default' ? null : deviceName
     };
     onDeviceChange(newDevices);
@@ -203,7 +205,7 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
     Analytics.track('microphone_selected', {
       device_category: metadata.category,
       is_bluetooth: metadata.isBluetooth.toString(),
-      has_system_audio: (!!selectedDevices.systemDevice).toString()
+      has_system_audio: (!!newDevices.systemDevice).toString()
     }).catch(err => console.error('Failed to track microphone selection:', err));
   };
 
@@ -282,20 +284,9 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
       <div className="flex items-center justify-between">
         <h4 className="text-sm font-medium text-gray-900">Audio Devices</h4>
         <div className="flex items-center space-x-2">
-          {/* TODO: Monitoring */}
-          {/* <button */}
-          {/*   onClick={toggleAudioLevelMonitoring} */}
-          {/*   disabled={disabled || inputDevices.length === 0} */}
-          {/*   className={`px-3 py-1 text-xs font-medium rounded-md transition-colors ${ */}
-          {/*     isMonitoring */}
-          {/*       ? 'bg-red-100 text-red-700 hover:bg-red-200' */}
-          {/*       : 'bg-green-100 text-green-700 hover:bg-green-200' */}
-          {/*   } disabled:pointer-events-none disabled:opacity-50`} */}
-          {/*   title={inputDevices.length === 0 ? 'No microphones available to test' : ''} */}
-          {/* > */}
-          {/*   {isMonitoring ? 'Stop Test' : 'Test Mic'} */}
-          {/* </button> */}
           <button
+            type="button"
+            aria-label="Refresh audio devices"
             onClick={handleRefresh}
             disabled={refreshing || disabled}
             className="h-8 w-8 p-0 inline-flex items-center justify-center rounded-md text-sm font-medium transition-colors hover:bg-gray-100 disabled:pointer-events-none disabled:opacity-50"
@@ -380,58 +371,71 @@ export function DeviceSelection({ selectedDevices, onDeviceChange, disabled = fa
           )}
         </div>
 
-        {/* System Audio Selection */}
-        <div className="space-y-2">
-          <div className="flex items-center gap-2">
-            <Speaker className="h-4 w-4 text-gray-600" />
-            <Label htmlFor="system-selection" className="text-sm font-medium text-gray-700">
+        {macBuild ? (
+          <div className="space-y-2">
+            <div className="flex items-center gap-2 text-sm font-medium text-gray-700">
+              <Speaker className="h-4 w-4 text-gray-600" aria-hidden="true" />
               System Audio
-            </Label>
-          </div>
-
-          <Select
-            value={selectedDevices.systemDevice || 'default'}
-            onValueChange={handleSystemDeviceChange}
-            disabled={disabled}
-          >
-            <SelectTrigger id="system-selection" className="w-full">
-              <SelectValue placeholder="Select System Audio" />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="default">Default System Audio</SelectItem>
-              {outputDevices.map((device) => (
-                <SelectItem
-                  key={device.name}
-                  value={`${device.name} (${device.device_type.toLowerCase()})`}
-                >
-                  {device.name}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-
-          {outputDevices.length === 0 && (
-            <p className="text-xs text-gray-500">No system audio devices found</p>
-          )}
-
-          {/* Backend Selection - available on all platforms */}
-          {!disabled && (
-            <div className="pt-3 border-t border-gray-100">
-              <AudioBackendSelector disabled={disabled} />
             </div>
-          )}
-        </div>
+            <p className="text-sm text-gray-600">
+              Oats records the sound playing through your Mac’s current output. This can include your call, other apps and notifications.
+            </p>
+            <p className="text-xs text-gray-500">
+              Allow microphone and system audio access when macOS asks. You can review both in System Settings → Privacy &amp; Security.
+            </p>
+          </div>
+        ) : (
+          <div className="space-y-2">
+            <div className="flex items-center gap-2">
+              <Speaker className="h-4 w-4 text-gray-600" />
+              <Label htmlFor="system-selection" className="text-sm font-medium text-gray-700">
+                System Audio
+              </Label>
+            </div>
+
+            <Select
+              value={selectedDevices.systemDevice || 'default'}
+              onValueChange={handleSystemDeviceChange}
+              disabled={disabled}
+            >
+              <SelectTrigger id="system-selection" className="w-full">
+                <SelectValue placeholder="Select System Audio" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="default">Default System Audio</SelectItem>
+                {outputDevices.map((device) => (
+                  <SelectItem
+                    key={device.name}
+                    value={`${device.name} (${device.device_type.toLowerCase()})`}
+                  >
+                    {device.name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+
+            {outputDevices.length === 0 && (
+              <p className="text-xs text-gray-500">No system audio devices found</p>
+            )}
+
+            {!disabled && (
+              <div className="pt-3 border-t border-gray-100">
+                <AudioBackendSelector disabled={disabled} />
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Info text */}
       <div className="text-xs text-gray-500 space-y-1">
-        <p>• <strong>Microphone:</strong> Records your voice and ambient sound</p>
-        <p>• <strong>System Audio:</strong> Records computer audio (music, calls, etc.)</p>
+        <p>Your microphone picks up your voice and nearby sounds.</p>
+        {!macBuild && <p>System audio includes calls, music and other sounds playing on your computer.</p>}
         {isMonitoring && (
           <p>• <strong>Mic Levels:</strong> Green = good, Yellow = loud, Red = too loud</p>
         )}
         {!isMonitoring && inputDevices.length > 0 && (
-          <p>• <strong>Tip:</strong> Click "Test Mic" to check if your microphone is working</p>
+          <p>Before a call, make a short test recording and play back both tracks.</p>
         )}
       </div>
     </div>

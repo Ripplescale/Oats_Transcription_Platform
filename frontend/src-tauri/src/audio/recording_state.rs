@@ -106,6 +106,8 @@ pub struct RecordingState {
     capture_sink: Mutex<Option<super::durable_capture::CaptureSink>>,
     #[cfg(any(target_os = "macos", test))]
     system_callbacks: AtomicBool,
+    #[cfg(any(target_os = "macos", test))]
+    system_tap: Mutex<super::tap_packets::Session>,
 
     // Memory optimization
     buffer_pool: AudioBufferPool,
@@ -138,6 +140,8 @@ impl RecordingState {
             capture_sink: Mutex::new(None),
             #[cfg(any(target_os = "macos", test))]
             system_callbacks: AtomicBool::new(false),
+            #[cfg(any(target_os = "macos", test))]
+            system_tap: Mutex::new(super::tap_packets::Session::default()),
             buffer_pool: AudioBufferPool::new(16, 48000), // Pool of 16 buffers with 48kHz samples capacity
             error_count: AtomicU32::new(0),
             recoverable_error_count: AtomicU32::new(0),
@@ -155,9 +159,12 @@ impl RecordingState {
     pub fn start_recording(&self) -> Result<()> {
         #[cfg(any(target_os = "macos", test))]
         self.system_callbacks.store(false, Ordering::Relaxed);
-        self.is_recording.store(true, Ordering::SeqCst);
-        *self.recording_start.lock().unwrap() = Some(Instant::now());
+        let start = Instant::now();
+        *self.recording_start.lock().unwrap() = Some(start);
         *self.recording_end_seconds.lock().unwrap() = None;
+        #[cfg(any(target_os = "macos", test))]
+        self.system_tap.lock().unwrap().start(start);
+        self.is_recording.store(true, Ordering::SeqCst);
         self.error_count.store(0, Ordering::SeqCst);
         self.recoverable_error_count.store(0, Ordering::SeqCst);
         *self.last_error.lock().unwrap() = None;
@@ -168,6 +175,10 @@ impl RecordingState {
         if self.is_recording.swap(false, Ordering::SeqCst) {
             *self.recording_end_seconds.lock().unwrap() = self.recording_start.lock().unwrap().map(|start| start.elapsed().as_secs_f64().min(super::durable_capture::MAX_CAPTURE_SECONDS));
         }
+        // The tap queues timed packets outside the CPAL callback path.
+        // Drain the accepted input before closing the writer on Stop.
+        #[cfg(any(target_os = "macos", test))]
+        self.with_system_tap(|tap, sink| tap.suspend(sink, true));
         // Barrier: any callback that saw is_active=true has now enqueued its
         // source data before the writer's producer can be closed.
         let _capture_barrier = self.capture_sink.lock().unwrap();
@@ -192,8 +203,10 @@ impl RecordingState {
             return Err(anyhow::anyhow!("Recording is already paused"));
         }
 
-        self.capture_event("pause", serde_json::json!({}));
         self.is_paused.store(true, Ordering::SeqCst);
+        #[cfg(any(target_os = "macos", test))]
+        self.with_system_tap(|tap, sink| tap.suspend(sink, false));
+        self.capture_event("pause", serde_json::json!({}));
         *self.pause_start.lock().unwrap() = Some(Instant::now());
         log::info!("Recording paused");
         Ok(())
@@ -215,6 +228,8 @@ impl RecordingState {
         }
 
         self.capture_event("resume", serde_json::json!({}));
+        #[cfg(any(target_os = "macos", test))]
+        self.system_tap.lock().unwrap().resume(Instant::now());
         self.is_paused.store(false, Ordering::SeqCst);
         Ok(())
     }
@@ -259,7 +274,34 @@ impl RecordingState {
 
     #[cfg(any(target_os = "macos", test))]
     pub fn has_system_callbacks(&self) -> bool {
-        self.system_callbacks.load(Ordering::Relaxed)
+        self.system_callbacks.load(Ordering::Relaxed) || self.system_tap.lock().unwrap().received
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn has_system_sound(&self) -> bool {
+        self.system_tap.lock().unwrap().audible
+    }
+
+    // The callback never acquires these locks. The receiver, device swap,
+    // Pause and Stop serialize on the same reader before acquiring the sink.
+    #[cfg(any(target_os = "macos", test))]
+    fn with_system_tap(&self, apply: impl FnOnce(&mut super::tap_packets::Session, &super::durable_capture::CaptureSink)) {
+        let mut tap = self.system_tap.lock().unwrap();
+        if let Some(sink) = self.capture_sink.lock().unwrap().as_ref() {
+            apply(&mut tap, sink);
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn attach_system_tap(&self, reader: super::tap_packets::Reader) {
+        self.with_system_tap(|tap, sink| {
+            if self.is_recording() { tap.attach(reader, sink); }
+        });
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn drain_system_tap(&self) {
+        self.with_system_tap(|tap, sink| tap.drain(sink));
     }
 
     pub fn capture_source(&self, track: &str, rate: u32, timestamp: f64, samples: &[f32]) -> bool {
@@ -468,6 +510,8 @@ impl Default for RecordingState {
             capture_sink: Mutex::new(None),
             #[cfg(any(target_os = "macos", test))]
             system_callbacks: AtomicBool::new(false),
+            #[cfg(any(target_os = "macos", test))]
+            system_tap: Mutex::new(super::tap_packets::Session::default()),
             buffer_pool: AudioBufferPool::new(16, 48000), // Pool of 16 buffers with 48kHz samples capacity
             error_count: AtomicU32::new(0),
             recoverable_error_count: AtomicU32::new(0),
@@ -496,6 +540,34 @@ impl Clone for RecordingStats {
 #[cfg(test)]
 mod limit_tests {
     use super::*;
+
+    #[test]
+    fn pause_and_stop_flush_the_system_tap_even_without_a_reader_task() {
+        let root = tempfile::tempdir().unwrap();
+        let mut recorder = super::super::durable_capture::DurableRecorder::start(root.path(), None, None, None).unwrap();
+        let state = RecordingState::new();
+        state.set_capture_sink(recorder.sink.clone());
+        state.start_recording().unwrap();
+        let (mut writer, reader) = super::super::tap_packets::channel();
+        state.attach_system_tap(reader);
+        let end = || Instant::now() + std::time::Duration::from_millis(10);
+        assert!(writer.push(end(), 16000, &[0.; 160]));
+        state.pause_recording().unwrap();
+        assert!(state.has_system_callbacks() && !state.has_system_sound());
+        assert!(!writer.push(end(), 16000, &[0.9; 160]));
+        state.resume_recording().unwrap();
+        assert!(writer.push(end(), 16000, &[0.2; 160]));
+        state.stop_recording();
+        state.drain_system_tap();
+        state.stop_recording();
+        assert!(state.has_system_sound());
+        assert!(!writer.push(end(), 16000, &[0.9; 160]));
+        let info = recorder.finish(0.1).unwrap();
+        let samples: u64 = std::fs::read_to_string(info.timeline_path).unwrap().lines()
+            .filter_map(|row| serde_json::from_str::<serde_json::Value>(row).unwrap()["sample_count"].as_u64())
+            .sum();
+        assert_eq!(samples, 320);
+    }
 
     #[test]
     fn a_paused_or_missing_system_track_is_distinct_from_digital_silence() {

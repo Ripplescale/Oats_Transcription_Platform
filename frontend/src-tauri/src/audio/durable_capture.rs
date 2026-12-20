@@ -102,6 +102,15 @@ impl CaptureSink {
         gap.duration += count as f64 / rate as f64;
     }
 
+    /// Audio lost before reaching the writer still belongs in the final
+    /// dropped-sample total, including when Stop follows an overflow.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn tap_overflow(&self, at: f64, count: u64) {
+        self.dropped.fetch_add(count, Ordering::Relaxed);
+        self.event(json!({"kind":"tap_overflow", "at_seconds":at,
+            "details":{"track":"system", "dropped_samples":count}}));
+    }
+
     pub fn event(&self, event: Value) {
         if let Some(sender) = self.sender.lock().unwrap().as_ref() {
             match sender.try_send(Message::Event(event)) {

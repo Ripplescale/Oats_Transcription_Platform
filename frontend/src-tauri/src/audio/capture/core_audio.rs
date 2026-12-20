@@ -2,7 +2,9 @@
 
 #[cfg(target_os = "macos")]
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::time::Instant;
+use super::super::tap_packets;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use anyhow::Result;
@@ -22,6 +24,7 @@ use cidre::{arc, av, cat, cf, core_audio as ca, os};
 struct StreamSignals {
     waker: AtomicWaker,
     dropped: AtomicU64,
+    pending: AtomicBool,
 }
 
 /// Core Audio speaker input using aggregate device + tap
@@ -47,6 +50,7 @@ pub struct CoreAudioStream {
 struct AudioContext {
     format: arc::R<av::AudioFormat>,
     producer: HeapProd<f32>,
+    recording: Option<tap_packets::Writer>,
     signals: Arc<StreamSignals>,
     current_sample_rate: Arc<AtomicU32>,
 }
@@ -165,6 +169,7 @@ impl CoreAudioCapture {
             _output_time: &cat::AudioTimeStamp,
             ctx: Option<&mut AudioContext>,
         ) -> os::Status {
+            let arrived = Instant::now();
             let Some(ctx) = ctx else { return os::Status::NO_ERR };
 
             // Check for sample rate changes
@@ -182,7 +187,7 @@ impl CoreAudioCapture {
                 av::AudioPcmBuf::with_buf_list_no_copy(&ctx.format, input_data, None)
             {
                 if let Some(data) = view.data_f32_at(0) {
-                    process_audio_data(ctx, data);
+                    process_audio_data(ctx, data, arrived);
                 }
             } else if ctx.format.common_format() == av::audio::CommonFormat::PcmF32 {
                 // Fallback: manual extraction if AudioPcmBuf fails
@@ -194,7 +199,7 @@ impl CoreAudioCapture {
                     let data = unsafe {
                         std::slice::from_raw_parts(first_buffer.data as *const f32, float_count)
                     };
-                    process_audio_data(ctx, data);
+                    process_audio_data(ctx, data, arrived);
                 }
             }
 
@@ -239,8 +244,16 @@ impl CoreAudioCapture {
         Ok(started_device)
     }
 
-    /// Create a stream from this capture
+    /// Create a sample stream for audio checks and legacy callers.
     pub fn stream(self) -> Result<CoreAudioStream> {
+        self.open(None)
+    }
+
+    pub(crate) fn record(self, writer: tap_packets::Writer) -> Result<CoreAudioStream> {
+        self.open(Some(writer))
+    }
+
+    fn open(self, recording: Option<tap_packets::Writer>) -> Result<CoreAudioStream> {
         info!("🎙️ CoreAudio: Creating CoreAudioStream...");
 
         // Get tap audio format
@@ -263,8 +276,9 @@ impl CoreAudioCapture {
             "Unsupported Core Audio tap format ({} channels, {} Hz)",
             asbd.channels_per_frame, asbd.sample_rate
         );
-        // 128 Ki samples (512 KiB), about 2.7 seconds at 48 kHz.
-        let buffer_size = 1024 * 128;
+        // The recorder owns its own timed ring. Keep only the minimum
+        // capacity in the separate sample-reader interface for that mode.
+        let buffer_size = if recording.is_some() { 1 } else { 1024 * 128 };
         let rb = HeapRb::<f32>::new(buffer_size);
         let (producer, consumer) = rb.split();
 
@@ -276,6 +290,7 @@ impl CoreAudioCapture {
         let mut ctx = Box::new(AudioContext {
             format,
             producer,
+            recording,
             signals: signals.clone(),
             current_sample_rate: current_sample_rate.clone(),
         });
@@ -298,7 +313,15 @@ impl CoreAudioCapture {
 
 /// Process audio data from the IO proc callback
 #[cfg(target_os = "macos")]
-fn process_audio_data(ctx: &mut AudioContext, data: &[f32]) {
+fn process_audio_data(ctx: &mut AudioContext, data: &[f32], arrived: Instant) {
+    if let Some(writer) = &mut ctx.recording {
+        let rate = ctx.current_sample_rate.load(Ordering::Acquire);
+        if writer.push(arrived, rate, data) {
+            ctx.signals.pending.store(true, Ordering::Release);
+            ctx.signals.waker.wake();
+        }
+        return;
+    }
     let pushed = ctx.producer.push_slice(data);
     if pushed < data.len() {
         ctx.signals.dropped.fetch_add((data.len() - pushed) as u64, Ordering::Relaxed);
@@ -313,6 +336,17 @@ impl CoreAudioStream {
     /// Get current sample rate
     pub fn sample_rate(&self) -> u32 {
         self.current_sample_rate.load(Ordering::Acquire)
+    }
+
+    pub(crate) async fn wait_for_packet(&mut self) {
+        std::future::poll_fn(|cx| {
+            self.signals.waker.register(cx.waker());
+            if self.signals.pending.swap(false, Ordering::AcqRel) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        }).await
     }
 
     pub fn take_dropped_samples(&self) -> u64 {
