@@ -19,9 +19,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        host: [first, second]
+        mode: [regular, prepared]
     env:
       PLATFORM: x86_64
+      OATS_COMPARE_GRAPHS: ${{ matrix.mode == 'prepared' && '1' || '0' }}
       NEXT_TELEMETRY_DISABLED: '1'
       PYTHONDONTWRITEBYTECODE: '1'
     steps:

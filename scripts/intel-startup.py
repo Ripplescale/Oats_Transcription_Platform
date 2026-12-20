@@ -77,7 +77,14 @@ def probe(base, mode, origin):
     verify = live_english.verify
 
     def verified(*args, **kwargs):
-        info = verify(*args, **kwargs)
+        if mode in ("ort", "onnx"):
+            import hashlib
+            info = json.loads((base / mode / "trial.json").read_text())
+            for k, path in info["files"].items():
+                with Path(path).open("rb") as stream:
+                    assert hashlib.file_digest(stream, "sha256").hexdigest() == info["hashes"][k]
+        else:
+            info = verify(*args, **kwargs)
         mark("verify")
         return info
 
@@ -102,11 +109,52 @@ def probe(base, mode, origin):
     speakers.thread.join(timeout=20)
     assert not speakers.error and speakers.finished, speakers.error
     words = [t.text for t in tracks]
-    assert all(words)
+    assert "monday" in words[0].lower() and "friday" in words[1].lower(), words
     import resource
     print("Intel probe", json.dumps(dict(mode=mode, qos=[old, qos], entry_s=round(ENTRY-origin, 4),
             ready_s=round(ready, 4), decoded_s=round(end, 4), text=words, stages=timing,
             peak_mib=round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20, 1))), flush=True)
+
+
+
+def optimize(base):
+    """Compare machine-local graph preparation with original verified files.
+
+    Only in this disposable fixture. A result must meet all word checks before
+    even being considered. An optimized file is never an app model receipt.
+    """
+    import hashlib
+    import onnxruntime as ort
+    config = json.loads((base / "speech workspace/runtime.json").read_text())
+    sys.path.insert(0, str(Path(config["worker_script"]).parent))
+    from sttbench import live_english
+    verified = live_english.verify(config["preview_english_path"])
+    import resource
+    for kind in ("onnx", "ort"):
+        target = base / kind
+        target.mkdir()
+        files = {}
+        started = time.monotonic()
+        for name, value in verified["files"].items():
+            if name == "tokens":
+                files[name] = value
+                continue
+            path = target / (name + "." + kind)
+            options = ort.SessionOptions()
+            options.intra_op_num_threads = options.inter_op_num_threads = 1
+            options.optimized_model_filepath = str(path)
+            options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_EXTENDED
+            model = ort.InferenceSession(value, sess_options=options, providers=["CPUExecutionProvider"])
+            assert model.get_inputs() and model.get_outputs()
+            del model
+            files[name] = str(path)
+        hashes = {}
+        for key, value in files.items():
+            with Path(value).open("rb") as stream:
+                hashes[key] = hashlib.file_digest(stream, "sha256").hexdigest()
+        (target / "trial.json").write_text(json.dumps(dict(files=files, hashes=hashes)))
+        print("Trial graph", json.dumps(dict(kind=kind, total_bytes=sum(Path(s).stat().st_size for s in files.values()),
+              seconds=round(time.monotonic()-started,3), peak_mib=round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20,1))), flush=True)
 
 
 def main():
@@ -127,6 +175,11 @@ def main():
     env = {**os.environ, "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1",
            "VECLIB_MAXIMUM_THREADS": "1", "MKL_NUM_THREADS": "1"}
     print("CPUs", os.cpu_count(), "timings are seconds for wall, process CPU, thread CPU", flush=True)
+    if os.environ.get("OATS_COMPARE_GRAPHS") == "1":
+        subprocess.run([python, "-I", "-B", HERE, base, "optimize"], cwd=base, check=True, timeout=240)
+        cases = ("control", "onnx", "ort", "control", "ort", "onnx", "control")
+    else:
+        cases = ("control", "hint", "limited", "later", "later", "limited", "hint", "control")
     with ExitStack() as stack:
         desktop = doc["open_window"](stack, setup, root, assets, base)
         tasks = [stack.enter_context(setup["started"](
@@ -138,11 +191,16 @@ def main():
         for child in tasks:
             child.stdin.write("start\n")
             child.stdin.flush()
-        for mode in ("control", "hint", "limited", "later", "later", "limited", "hint", "control"):
+        failed = []
+        for mode in cases:
             assert all(p.poll() is None for p in [desktop, *tasks]), "Document load ended"
-            subprocess.run([python, "-I", "-B", HERE, base, mode, str(time.monotonic())],
-                           cwd=base, check=True, timeout=50)
+            trial = subprocess.run([python, "-I", "-B", HERE, base, mode, str(time.monotonic())],
+                                   cwd=base, timeout=50)
+            if trial.returncode:
+                failed.append(mode)
+                print("Unusable case", mode, trial.returncode, flush=True)
             assert all(p.poll() is None for p in [desktop, *tasks]), "Document load ended"
+        assert not failed, failed
 
 
 if __name__ == "__main__":
@@ -151,5 +209,7 @@ if __name__ == "__main__":
         raise SystemExit("Use a disposable Intel Mac")
     if len(sys.argv) == 1:
         main()
+    elif sys.argv[2] == 'optimize':
+        optimize(Path(sys.argv[1]))
     else:
         probe(Path(sys.argv[1]), sys.argv[2], float(sys.argv[3]))
