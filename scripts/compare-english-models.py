@@ -17,16 +17,16 @@ import time
 
 HERE = Path(__file__).resolve()
 TOOLS = HERE.parent
-# Apache-2.0, https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-en-20M-2023-02-17
-REPO = "csukuangfj/sherpa-onnx-streaming-zipformer-en-20M-2023-02-17"
-REV = "d42f2d9f7ca24806fb667456a18a9f1b60f70d16"
+# Apache-2.0. Compare a second candidate after the 20M model spoke on a quiet control.
+REPO = "csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26"
+REV = "672fbf1b30579d6585301139bb363f42a0ad4a24"
 DIGESTS = {
-    "decoder-epoch-99-avg-1.int8.onnx": "21e2a2acd961b3ac72f55be2f10f1a285e1b0b0ba010d7c0b6eab141411b163c",
-    "encoder-epoch-99-avg-1.int8.onnx": "3810755ce7c3ab26b42a8bcf39d191308fa27fb0f53358823ba46141d03b7eb3",
-    "joiner-epoch-99-avg-1.int8.onnx": "e085d73b593cf9b0707f370dbd656d58327d3fe36d80d849202ef81df02cb01e",
-    "tokens.txt": "49e3c2646595fd907228b3c6787069658f67b17377c60aeb8619c4551b2316fb"
+    "decoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx": "98da299f471e38bb4e1a8df579b8cc9122d6039576a77e357b3c60f17dd83b02",
+    "encoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx": "563fde436d16cf7607cf408cd6b30909819d03162652ef389c2450ced3f45ac1",
+    "joiner-epoch-99-avg-1-chunk-16-left-128.int8.onnx": "d944208d660d67c8d72cd2acaeac971fa5ceb8c80e76c1968148846fedd6e297",
+    "tokens.txt": "49e3c2646595fd907228b3c6787069658f67b17377c60aeb8619c4551b2316fb",
 }
-VARIANTS = ("preview", "greedy", "small")
+VARIANTS = ("preview", "compact")
 
 
 def prepare():
@@ -45,9 +45,9 @@ def prepare():
         assert hashlib.sha256(dst.read_bytes()).hexdigest() == expected
     # Benchmark with the shipped private Python interpreter, in fresh processes.
     env = {**os.environ, "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"}
-    for scenario in ("speed", "timing", "quality"):
+    for scenario in ("speed", "timing", "pressure", "quality"):
         for variant in VARIANTS:
-            print("Testing", scenario, variant, flush=True)
+            print("Speech candidate", scenario, variant, flush=True)
             subprocess.run([python, "-I", "-B", HERE, scenario, variant, config, assets, small, *audio],
                            env=env, cwd=base, check=True)
 
@@ -60,14 +60,37 @@ def compare():
     from sttbench import live_english as pack, live_stream
     assert variant in VARIANTS
     model = Path(receipt["preview_english_path"])
-    if variant == "small":
+    if variant == "compact":
         # Only this process sees the alternative verified model and revision.
         model = small
         pack.SPEC.update(repo_id=REPO, source_revision=REV)
+        pack.FILES = {role: next(f for f in DIGESTS if f.startswith(role)) for role in pack.FILES}
         pack.HASHES = {role: DIGESTS[file] for role, file in pack.FILES.items()}
-    elif variant == "greedy":
-        pack.SPEC["decoding"].update(method="greedy_search")
+        # Use the new graph layout only in this alternative model's test process.
+        import sherpa_onnx
+        factory = sherpa_onnx.OnlineRecognizer.from_transducer
+
+        def zipformer2(**params):
+            assert params["model_type"] == "zipformer"
+            params["model_type"] = "zipformer2"
+            return factory(**params)
+
+        sherpa_onnx.OnlineRecognizer.from_transducer = staticmethod(zipformer2)
     pack.verify(model)
+
+    if scenario == "pressure":
+        # Run the same 90 s pressure test, with 60 s of competition and a
+        # hard limit for resident pages. Do not alter the activated config.
+        receipt["preview_english_path"] = str(model)
+        selected = config.with_name(f"compare-{variant}.json")
+        with selected.open("x", encoding="utf-8") as f:
+            json.dump(receipt, f)
+        script = TOOLS / "measure-call-pressure.py"
+        os.environ["EXPERIMENT"] = "budget"
+        sys.argv = [str(script), "shipped", "192", str(selected),
+                    str(assets / "resources/callhome/ls_eend_callhome_step.onnx"), str(mic), str(far)]
+        runpy.run_path(str(script))["trial"]()
+        return
 
     if scenario == "quality":
         script = TOOLS / "qualify-live-english.py"
