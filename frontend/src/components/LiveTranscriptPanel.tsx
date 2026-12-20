@@ -1,5 +1,5 @@
 'use client';
-import { memo, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { AudioLines, Check, Mic, NotebookPen } from 'lucide-react';
 import { useLocalWorkflow } from '@/contexts/LocalWorkflowContext';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
@@ -14,6 +14,29 @@ import { RecordingLanguageStatus } from '@/components/RecordingLanguageStatus';
 import { useDisplayMode, useDisplayModeScroll } from '@/contexts/DisplayModeContext';
 
 const LIVE_ROWS = 100;
+
+// A scroll and a synchronous transcript refresh can land in the same frame.
+// Read the user's position even when React has not flushed the scroll event.
+// This store belongs to a single panel and is discarded on session change.
+function useReadingPosition(session?: string) {
+  const position = useMemo(() => {
+    let first: number | undefined;
+    let notify: (() => void) | undefined;
+    return {
+      read: () => first,
+      subscribe(refresh: () => void) {
+        notify = refresh;
+        return () => { notify = undefined; };
+      },
+      set(next?: number) {
+        if (first === next) return;
+        first = next;
+        notify?.();
+      },
+    };
+  }, [session]);
+  return [useSyncExternalStore(position.subscribe, position.read, position.read), position.set] as const;
+}
 
 const TranscriptRow = memo(function TranscriptRow({ segment, isDev }: { segment: LocalSegment; isDev: boolean }) {
   const channel = segment.source_track === 'system' || segment.source_track === 'microphone' ? segment.source_track : 'unknown';
@@ -31,6 +54,18 @@ const TranscriptRow = memo(function TranscriptRow({ segment, isDev }: { segment:
     <p dir="auto" className="xx-transcript-message-text whitespace-pre-wrap text-[15px] leading-[1.85]">{romanizeTranscriptFillers(segment.text)}</p>
     {isDev && !segment.provisional && <TranscriptProcessingChecks metadata={{ ...segment, original_recognition_text: segment.original_recognition_text ?? segment.recognition_original?.text }} startSeconds={segment.start_seconds} endSeconds={segment.end_seconds} />}
   </article>;
+}, (before, after) => {
+  // A full checkpoint can contain fresh objects for every old sentence.
+  // Developer view includes extra metadata and must reflect any change.
+  if (before.isDev !== after.isDev) return false;
+  const a = before.segment;
+  const b = after.segment;
+  if (a === b) return true;
+  if (after.isDev || a.id !== b.id || a.text !== b.text || a.start_seconds !== b.start_seconds
+    || a.end_seconds !== b.end_seconds || a.source_track !== b.source_track || a.provisional !== b.provisional) return false;
+  if (a.source_track !== 'system') return true;
+  return (a.live_speakers === b.live_speakers || JSON.stringify(a.live_speakers) === JSON.stringify(b.live_speakers))
+    && (a.call_speakers === b.call_speakers || JSON.stringify(a.call_speakers) === JSON.stringify(b.call_speakers));
 });
 
 export function LiveTranscriptPanel() {
@@ -76,30 +111,55 @@ export function LiveTranscriptPanel() {
   // While following a long call, render a bounded tail. Retain every word
   // in the transcript and keep the view still while someone reads earlier lines.
   const [expanded, setExpanded] = useState(false);
-  const [readingFrom, setReadingFrom] = useState<number>();
+  const [readingFrom, setReadingFrom] = useReadingPosition(state.currentSession);
   const tail = Math.max(0, segments.length - LIVE_ROWS);
   const firstRow = !isRecording || expanded ? 0 : Math.min(readingFrom ?? tail, tail);
-  const previousHeight = useRef<number>();
+  // Leave a second page for new words while someone reads. After that, keep
+  // the view still and offer a way to see every new word or return to live.
+  const lastRow = isRecording && !expanded && readingFrom !== undefined
+    ? Math.min(segments.length, firstRow + 2 * LIVE_ROWS) : segments.length;
+  const newer = segments.length - lastRow;
+  const anchor = useRef<{ id: string; top: number }>();
+  const showHistory = (atEnd: boolean) => {
+    const rows = scroll.current?.querySelectorAll<HTMLElement>('article[data-segment-id]');
+    const selected = rows?.length ? rows[atEnd ? rows.length - 1 : 0] : undefined;
+    if (selected?.dataset.segmentId) {
+      anchor.current = { id: selected.dataset.segmentId, top: selected.getBoundingClientRect().top };
+    }
+    follow.current = false;
+    setExpanded(true);
+  };
   const follow = useRef(true);
   useLayoutEffect(() => {
     follow.current = true;
-    previousHeight.current = undefined;
-    setReadingFrom(undefined);
+    anchor.current = undefined;
     setExpanded(false);
   }, [state.currentSession]);
   useLayoutEffect(() => {
     const panel = scroll.current;
     if (!panel) return;
-    if (previousHeight.current !== undefined) {
-      panel.scrollTop += panel.scrollHeight - previousHeight.current;
-      previousHeight.current = undefined;
+    const saved = anchor.current;
+    if (saved) {
+      anchor.current = undefined;
+      const rows = panel.querySelectorAll<HTMLElement>('article[data-segment-id]');
+      const row = Array.from(rows).find(node => node.dataset.segmentId === saved.id);
+      if (row) panel.scrollTop += row.getBoundingClientRect().top - saved.top;
     } else if (isRecording && follow.current) panel.scrollTop = panel.scrollHeight;
-  }, [isRecording, segments, expanded, scroll]);
+  }, [isRecording, segments, expanded, readingFrom, scroll]);
+  const followLatest = () => {
+    anchor.current = undefined;
+    follow.current = true;
+    setReadingFrom(undefined);
+    setExpanded(false);
+    const panel = scroll.current;
+    if (panel) panel.scrollTop = panel.scrollHeight;
+  };
   return <section ref={scroll} onScroll={event => {
     const panel = event.currentTarget;
-    const nearEnd = panel.scrollHeight - panel.scrollTop - panel.clientHeight < 72;
-    if (follow.current !== nearEnd) setReadingFrom(nearEnd ? undefined : firstRow);
+    const nearEnd = newer === 0 && panel.scrollHeight - panel.scrollTop - panel.clientHeight < 72;
+    if (follow.current === nearEnd) return;
     follow.current = nearEnd;
+    setReadingFrom(nearEnd ? undefined : firstRow);
   }} className="xx-live-panel custom-scrollbar" aria-label="Live transcript">
     {!segments.length ? <div className="xx-live-empty">
       <div className="mb-6 flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--xx-canvas)] text-[var(--xx-accent)]">{isRecording ? <AudioLines size={23} /> : <NotebookPen size={23} />}</div>
@@ -119,12 +179,16 @@ export function LiveTranscriptPanel() {
         Some computer audio has no speaker numbers. You can still read both sides of the transcript.
       </p>}
       {firstRow > 0 && <button type="button" className="mb-4 text-sm text-[var(--xx-accent)] hover:underline"
-        onClick={() => {
-          previousHeight.current = scroll.current?.scrollHeight;
-          follow.current = false;
-          setExpanded(true);
-        }}>Show {firstRow} earlier {firstRow === 1 ? 'entry' : 'entries'}</button>}
-      {segments.slice(firstRow).map(segment => <TranscriptRow key={segment.id} segment={segment} isDev={isDev} />)}
+        onClick={() => showHistory(false)}>Show {firstRow} earlier {firstRow === 1 ? 'entry' : 'entries'}</button>}
+      {isRecording && expanded && <button type="button" className="mb-4 text-sm text-[var(--xx-accent)] hover:underline"
+        onClick={followLatest}>Back to live transcript</button>}
+      {segments.slice(firstRow, lastRow).map(segment => <TranscriptRow key={segment.id} segment={segment} isDev={isDev} />)}
+      {isRecording && (newer > 0 || expanded) && <div className="mt-4 flex flex-wrap gap-4 text-sm text-[var(--xx-accent)]">
+        {newer > 0 && <button type="button" className="hover:underline" onClick={() => showHistory(true)}>
+          Show full transcript ({newer} newer {newer === 1 ? 'entry' : 'entries'})
+        </button>}
+        <button type="button" className="hover:underline" onClick={followLatest}>Back to live transcript</button>
+      </div>}
       {isDev && <p className="mt-5 text-xs leading-5 text-[var(--xx-muted)]">Times mark audio windows. Numbered speakers are estimates for computer audio.</p>}
     </div>}
     {isDev && !!omitted.length && <details className="mt-4 text-xs text-[var(--xx-muted)]"><summary>{omitted.length} quiet microphone chunks omitted</summary><p>Original recognition retained for inspection; excluded from transcript exports.</p>{omitted.map(segment => <p dir="auto" key={segment.id} className="mt-2 whitespace-pre-wrap">{recordingTime(segment.start_seconds)} · {segment.text}</p>)}</details>}

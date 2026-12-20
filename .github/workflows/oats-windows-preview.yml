@@ -12,6 +12,7 @@ on:
     branches: [codex/oats-mac-low-memory]
     paths:
       - .github/workflows/oats-windows-preview.yml
+      - frontend/src/components/LiveTranscriptPanel.tsx
       - frontend/src-tauri/src/local_transcription.rs
       - frontend/src-tauri/src/audio/durable_capture.rs
       - frontend/src-tauri/src/live_projection.rs

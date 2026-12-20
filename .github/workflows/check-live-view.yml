@@ -5,6 +5,8 @@ on:
     paths:
       - '.github/workflows/check-live-view.yml'
       - 'scripts/check-live-view.*'
+      - 'frontend/src/components/LiveTranscriptPanel.tsx'
+      - 'frontend/tests/lib/transcript-fillers-render.test.cjs'
   workflow_dispatch:
 
 permissions:
@@ -40,4 +42,6 @@ jobs:
         run: |
           npm install --global pnpm@9.15.9 --ignore-scripts --no-audit --no-fund
           pnpm --dir frontend install --frozen-lockfile
+          (cd frontend && node --test tests/lib/transcript-fillers-render.test.cjs)
+          node scripts/qualify-live-panel.cjs
           node scripts/check-live-view.cjs
