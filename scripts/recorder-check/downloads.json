@@ -1,26 +1,26 @@
 {
   "arm64": {
-    "artifact": 17335398600,
-    "run": 50549958686,
+    "artifact": 17336802570,
+    "run": 50554231267,
     "name": "Oats-Mac-arm64",
-    "sha": "59d3503058d8fd335a020b6e130612d64e0a7b61",
+    "sha": "822e208cc65dce4ccbea9bb021bc37f7d392e20c",
     "filename": "Oats-arm64.dmg",
-    "archive_sha256": "74572fd43d8771c04bcc6fa110d128bc6bfc49fc6971de7724ab0c3e89dafcbe"
+    "archive_sha256": "8d5f3b3931fc86e395d67eea83041009b64f7a57cd00327b541c43433c9064b3"
   },
   "x86_64": {
-    "artifact": 17336425324,
-    "run": 50549958686,
+    "artifact": 17338240222,
+    "run": 50554231267,
     "name": "Oats-Mac-x86_64",
-    "sha": "59d3503058d8fd335a020b6e130612d64e0a7b61",
+    "sha": "822e208cc65dce4ccbea9bb021bc37f7d392e20c",
     "filename": "Oats-x86_64.dmg",
-    "archive_sha256": "f5db879c6f9892ee279b6f6c458a598b9db7e87d06e04c0498db676bf3a298ed"
+    "archive_sha256": "65906d49d5491f8d83f55253d6326094c9b3f6bc3256cd5f4d95dcd615feb3c3"
   },
   "windows": {
-    "artifact": 17335476381,
-    "run": 50549958651,
+    "artifact": 17337167548,
+    "run": 50554703561,
     "name": "Oats-Windows-x64-English-Preview",
-    "sha": "59d3503058d8fd335a020b6e130612d64e0a7b61",
+    "sha": "407c5307192e791a788d8f0498c1b3e12e7f968f",
     "filename": "Oats-Windows-x64-English-Preview.zip",
-    "archive_sha256": "fd2449fcf20ba89d3f765b509e0b3ee5f2f40844526526eca7ff4f337525d19e"
+    "archive_sha256": "1f61b63b8f0fd1f0a1ed6eae8e37e5d617b0ca5278704a00a6a229462924f9a0"
   }
 }

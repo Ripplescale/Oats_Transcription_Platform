@@ -120,6 +120,10 @@ def main():
     if os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         raise SystemExit("Use the disposable playback workflow")
     root = Path(os.environ["RUNNER_TEMP"]).resolve()
+    if sys.platform == "darwin":
+        # Rust tempdirs must use the physical path. The default /var path
+        # is a symlink and is deliberately rejected for recording storage.
+        os.environ["TMPDIR"] = str(root)
     examples = LIB / "examples"
     source = examples / "reference"
     source.mkdir(parents=True)
