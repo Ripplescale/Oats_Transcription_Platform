@@ -15,9 +15,14 @@ jobs:
   compare:
     if: github.ref == 'refs/heads/codex/oats-mac-low-memory'
     runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        speaker_core: [free, shared]
     timeout-minutes: 24
     env:
       PLATFORM: windows
+      OATS_SPEAKER_CORE: ${{ matrix.speaker_core }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:

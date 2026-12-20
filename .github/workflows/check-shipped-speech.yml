@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/check-shipped-speech.yml'
       - 'scripts/check-shipped-speech.py'
+      - 'scripts/qualify-live-turns.py'
   workflow_dispatch:
 
 permissions:

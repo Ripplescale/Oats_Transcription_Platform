@@ -21,7 +21,8 @@ import time
 HERE = Path(__file__).resolve()
 TOOLS = HERE.parent
 SECONDS = 90
-MODES = ["control", "shipped", "prepare", "tick"]
+MODES = ["shipped", "tick", "follow", "wake"]
+SHARED = os.environ.get("OATS_SPEAKER_CORE") == "shared"
 
 
 def prior_rows():
@@ -69,7 +70,8 @@ def launcher():
         assert speech["coverage"] == [SECONDS,SECONDS] and speech["engine"]=="zipformer"
         assert speech["numbered_segments"] == speech["remote_segments"] > 0
         assert speech["speaker_estimates"] == "available" and timing["steps"] == SECONDS
-        assert timing["mode"] == mode and timing["hints"] == timing["late"]
+        assert timing["mode"] == mode and timing["hints"] >= timing["late"]
+        assert timing["shared"] == SHARED and timing["resets"] >= SECONDS-1
         assert speech["measured_word_count"] == words["timed"] == SECONDS-10
         keys = ("word_start_to_worker_p50", "word_start_to_worker_p95", "remote_segments",
                 "lag_after_10s_p95", "lag_final_10s_p95", "finish_s", "first_partial_s")
@@ -129,33 +131,64 @@ def worker():
     read = app.journal_snapshot
     save = app.write_json
     feed = live_stream.Track.feed
-    stats = dict(mode=mode,steps=0,late=0,hints=0,extended=0,decode_s=0.,feed_s=0.,
+    if SHARED:
+        from sttbench.live_speakers import MeetingSpeakers
+        run_speakers = MeetingSpeakers._run
+
+        def run_shared(instance):
+            # Only this synthetic worker's speech and speaker threads use
+            # the same busy CPU. No other host processor is loaded.
+            share()
+            return run_speakers(instance)
+        MeetingSpeakers._run = run_shared
+
+    stats = dict(mode=mode,shared=SHARED,steps=0,late=0,hints=0,extended=0,decode_s=0.,feed_s=0.,
+                 resets=0,early=0,protected_s=0.,
                  status_s=0.,progress_s=0.,late_status_s=0.,writes=0,bytes=0,journal_s=0.)
     busy = guard = None
     previous_late = False
-    history = [] if mode=="control" else prior_rows()
+    history = prior_rows()
+    until = opened = 0.
+
+    def protect():
+        nonlocal guard, opened
+        assert guard is None
+        guard = original(True)
+        guard.__enter__()
+        opened = time.perf_counter()
+        assert kernel.GetThreadPriority(thread) == 1
 
     def restore():
         nonlocal guard
         if guard is not None:
             guard.__exit__(None,None,None)
             guard = None
+            stats["protected_s"] += time.perf_counter() - opened
         assert kernel.GetThreadPriority(thread) == 0
+        stats["resets"] += 1
 
     def snapshot(session,cache):
-        nonlocal guard
+        nonlocal until
         restore()
         start = time.perf_counter()
+        if mode=="wake" and start < until:
+            protect()
+            stats["early"] += 1
         value = read(session,cache)
         stats["journal_s"] += time.perf_counter()-start
         chunks,final,_,_ = value
         # In this diagnostic exactly one packet arrives on each side every
         # second, with an integer cursor and no dropouts or saved audio.
         late = not final and any(len(rows) >= stats["steps"]+2 for rows in chunks.values())
-        if late and mode in ("prepare","tick"):
-            guard = original(True)
-            guard.__enter__()
+        pending = not final and any(len(rows) > stats["steps"] for rows in chunks.values())
+        if late:
+            until = time.perf_counter() + 4
+        if mode != "shipped" and pending and (late or (mode != "tick" and start < until)):
+            if guard is None:
+                protect()
             stats["extended"] += 1
+        else:
+            restore()
         return value
 
     def timed_feed(*args, **kwargs):
@@ -173,19 +206,18 @@ def worker():
                                     creationflags=subprocess.NORMAL_PRIORITY_CLASS)
         stats["steps"] += 1
         stats["late"] += int(late)
-        if guard is not None:
-            assert late
-        try:
-            with (original(late) if guard is None else contextlib.nullcontext()):
-                level = kernel.GetThreadPriority(thread)
-                assert level == int(late)
-                stats["hints"] += level
-                start = time.perf_counter()
-                yield
-                stats["decode_s"] += time.perf_counter()-start
-        finally:
-            if mode != "tick":
-                restore()
+        with (original(late) if guard is None else contextlib.nullcontext()):
+            level = kernel.GetThreadPriority(thread)
+            assert level == int(late or guard is not None)
+            stats["hints"] += level
+            start = time.perf_counter()
+            yield
+            elapsed = time.perf_counter() - start
+            stats["decode_s"] += elapsed
+            if level and guard is None:
+                stats["protected_s"] += elapsed
+        if guard is None:
+            assert kernel.GetThreadPriority(thread)==0
 
     def publish(path,payload):
         is_status = path.name=="status.json"

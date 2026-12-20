@@ -174,6 +174,8 @@ def main():
     # audio and text hashes before disabling networking for recognition.
     quality = subprocess.run([quick, "-I", "-B", TOOLS / "qualify-live-english.py",
                               "--config", runtime, "--ffmpeg", ffmpeg], cwd=base, env=quality_env, timeout=480)
+    subprocess.run([quick, "-I", "-B", TOOLS / "qualify-live-turns.py", runtime, speaker, ffmpeg],
+                   check=True, cwd=base, env=quality_env, timeout=620)
     if not windows:
         # Upgrade the same Mac workspace, then compare engines with an identical
         # interpreter, configuration, recorder input and speaker estimator.
