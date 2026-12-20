@@ -42,7 +42,7 @@ def _prefix(tokens, generation, language):
     return ids
 
 
-def _weights(mx, root, mode):
+def _weights(mx, root, mode, checkpoint):
     # Loading by path keeps safetensors lazy. Materialize each converted
     # tensor separately so the full float32 checkpoint never needs to fit.
     index = json.loads((root / "model.safetensors.index.json").read_bytes())["weight_map"]
@@ -55,23 +55,24 @@ def _weights(mx, root, mode):
         if set(arrays) != {key for key, file in index.items() if file == shard}:
             raise ValueError("Checkpoint and tensor index disagree")
         for key in sorted(arrays):
+            checkpoint()
             value = arrays.pop(key).astype(mx.float16)
             name = key.removeprefix("model.")
             if value.ndim == 3:
                 # Conv1d on MLX uses [output, kernel, input].
                 value = mx.contiguous(value.transpose(0, 2, 1))
             if value.ndim == 2 and ".layers." in name and (
-                    mode == "q8" or (mode == "decoder_q8" and name.startswith("decoder."))):
+                    mode in ("q8", "pipeline", "compact") or (mode == "decoder_q8" and name.startswith("decoder."))):
                 value = tuple(mx.quantize(value, group_size=64, bits=8))
             mx.eval(value)
             weights[name] = value
     return weights
 
 
-def load(model_path: Path, mode: str):
+def load(model_path: Path, mode: str, checkpoint=lambda: None):
     """Load directly from the local HF-format Trelis model and return a decoder."""
-    if mode not in ("fp16", "q8", "decoder_q8"):
-        raise ValueError("Expected fp16, q8 or decoder_q8")
+    if mode not in ("fp16", "q8", "decoder_q8", "pipeline", "compact"):
+        raise ValueError("Unknown Trelis precision or scheduling mode")
     import mlx.core as mx
     import mlx.nn as nn
 
@@ -93,9 +94,10 @@ def load(model_path: Path, mode: str):
     if not mx.metal.is_available():
         raise RuntimeError("This benchmark requires Apple Metal")
     mx.set_default_device(mx.gpu)
-    mx.set_cache_limit(96 * 2**20)
+    pipeline = mode in ("pipeline", "compact")
+    mx.set_cache_limit((32 if mode == "compact" else 96) * 2**20)
     mx.reset_peak_memory()
-    weights = _weights(mx, root, mode)
+    weights = _weights(mx, root, mode, checkpoint)
     mx.clear_cache()
     blocked = np.zeros(config["vocab_size"], dtype=np.float32)
     blocked[generation["suppress_tokens"]] = -np.inf
@@ -148,7 +150,7 @@ def load(model_path: Path, mode: str):
             x = x + linear(nn.gelu(linear(state, layer + "fc1")), layer + "fc2")
         return norm(x, side + ".layer_norm")
 
-    def batch(windows, language, max_tokens=440):
+    def batch(windows, language, max_tokens=440, checkpoint=lambda: None):
         """Two tracks may share the weight reads, never their attention state."""
         if not 1 <= len(windows) <= 2:
             raise ValueError("Expected a single window or a two-track pair")
@@ -162,12 +164,29 @@ def load(model_path: Path, mode: str):
             x = mx.conv1d(x, weights[base + ".weight"], stride=stride, padding=1)
             x = nn.gelu(x + weights[base + ".bias"])
         audio = stack(x + weights["encoder.embed_positions.weight"], "encoder")
+        if mode == "compact":
+            # Finish the encoder before allocating each track’s decoder state.
+            mx.eval(audio)
         cache = {}
         generated = [[] for _ in windows]
         eos = generation["eos_token_id"]
         ids = mx.array([prompt] * len(windows), dtype=mx.int32)
         offset = 0
+        indices = list(range(len(windows)))
+        pending = None
+
+        def consume(ready):
+            ids_ready, is_finite, order = ready
+            for index, row, valid in zip(order, ids_ready.tolist(), is_finite.tolist()):
+                seq = generated[index]
+                if seq and seq[-1] == eos:
+                    continue
+                if not valid:
+                    raise RuntimeError("Non-finite Trelis token score")
+                seq.append(row[0])
+
         for step in range(max_tokens):
+            checkpoint()
             width = ids.shape[1]
             position = weights["decoder.embed_positions.weight"][offset:offset + width]
             state = stack(embedding[ids] + position, "decoder", audio, cache)
@@ -175,20 +194,34 @@ def load(model_path: Path, mode: str):
             scores = scores + (mask if step else first_mask)
             ids = mx.argmax(scores, axis=1, keepdims=True)
             finite = mx.isfinite(mx.max(scores, axis=1))
-            mx.eval(ids, finite)
-            for seq, row, valid in zip(generated, ids.tolist(), finite.tolist()):
-                if seq and seq[-1] == eos:
+            offset += width
+            current = ids, finite, indices
+            if pipeline:
+                # Enqueue one more greedy step while the host reads the previous
+                # token. Never publish tokens past EOS or reuse the other track.
+                mx.async_eval(ids, finite)
+                if pending is None:
+                    pending = current
                     continue
-                if not valid:
-                    raise RuntimeError("Non-finite Trelis token score")
-                seq.append(row[0])
+                consume(pending)
+                pending = current
+            else:
+                mx.eval(ids, finite)
+                consume(current)
             if all(seq[-1] == eos for seq in generated):
                 break
-            offset += width
+            if pipeline and len(indices) == 2 and any(seq[-1] == eos for seq in generated):
+                keep = 1 if generated[0][-1] == eos else 0
+                indices = [keep]
+                ids = ids[keep:keep+1]
+                audio = audio[keep:keep+1]
+                cache = {name: tuple(t[keep:keep+1] for t in pair) for name, pair in cache.items()}
+        if pending is not None:
+            consume(pending)
         return generated
 
-    def decode(raw_pcm_16k_bytes: bytes, language: str, max_tokens: int = 440) -> list[int]:
-        return batch([raw_pcm_16k_bytes], language, max_tokens)[0]
+    def decode(raw_pcm_16k_bytes: bytes, language: str, max_tokens: int = 440, checkpoint=lambda: None) -> list[int]:
+        return batch([raw_pcm_16k_bytes], language, max_tokens, checkpoint)[0]
 
     decode.batch = batch
     return decode

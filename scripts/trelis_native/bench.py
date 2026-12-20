@@ -167,6 +167,8 @@ def bench(root, mode):
                        json.dumps(public["normalized"](text)).encode()), **memory())
         if mode not in ("ref", "ct2"):
             row["allocator"] = mlx.memory()
+        if not isinstance(out, str):
+            row["tokens"] = len(out)
         print("WARMUP" if not rows else "SAMPLE", json.dumps(row), flush=True)
         rows.append(row)
     meta.update(warmup=rows[0], samples=rows[1:])
@@ -181,6 +183,8 @@ def bench(root, mode):
             output = infer.batch(windows, clips[i]["language"])
             if len(output) != 2:
                 raise RuntimeError("Lost a track")
+            if any(len(seq) >= 440 and seq[-1] != 50257 for seq in output):
+                raise RuntimeError("Incomplete paired output")
             texts = [decoder.decode([vocab[t] for t in seq if t < 50257]).strip() for seq in output]
             duration = time.perf_counter()-start
             pair = dict(indices=[i, j], seconds=round(duration, 3),
@@ -189,6 +193,7 @@ def bench(root, mode):
                         text_hashes=[digest(text.encode()) for text in texts], **memory())
             if mode != "ct2":
                 pair["allocator"] = mlx.memory()
+            pair["token_counts"] = [len(seq) for seq in output]
             pairs.append(pair)
             print("PAIR", json.dumps(pair), flush=True)
         meta["pairs"] = pairs
