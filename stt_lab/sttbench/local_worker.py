@@ -710,7 +710,7 @@ def prewarm_then_run(config_path: Path, handoff_path: Path):
         spec = next(model for model in registry['models'] if model['id'] == 'trelis')
         runtime = config['models']['trelis']
         loaded = (warmup(spec, runtime, should_continue=parent_alive)
-                  if runtime.get('meeting_direct_openvino') is True else warmup(spec, runtime))
+                  if runtime.get('meeting_direct_openvino') is True or runtime.get('backend') == 'mlx' else warmup(spec, runtime))
         if loaded['status'] != 'ok':
             print(f"Meeting model preload: {loaded.get('error')}", file=sys.stderr, flush=True)
     except (OSError, ValueError, KeyError, StopIteration) as exc:
@@ -1012,7 +1012,7 @@ def run_locked(config_path: Path, request_path: Path):
         return not stop.exists() and parent_alive()
 
     def infer_window(spec, path, options):
-        if options.get('meeting_direct_openvino') is not True:
+        if options.get('meeting_direct_openvino') is not True and options.get('backend') != 'mlx':
             return transcribe(spec, path, options)
         result = transcribe(spec, path, options, should_continue=keep_running)
         if result.get('status') == 'cancelled':
@@ -1047,13 +1047,13 @@ def run_locked(config_path: Path, request_path: Path):
             else:
                 status['state'] = 'stopped'
             return status
-        if runtime.get('backend') in ('openvino','sherpa_onnx') and not stop.exists() and parent_alive():
+        if runtime.get('backend') in ('openvino','sherpa_onnx','mlx') and not stop.exists() and parent_alive():
             # Compile while the independent recorder accumulates its first window.
             # No dummy inference or fabricated transcript enters the checkpoint.
             status.update(state='running', phase='loading_model')
             write_json(status_path, status)
             loaded = (warmup(spec, runtime, should_continue=keep_running)
-                      if runtime.get('meeting_direct_openvino') is True else warmup(spec, runtime))
+                      if runtime.get('meeting_direct_openvino') is True or runtime.get('backend') == 'mlx' else warmup(spec, runtime))
             status['model_startup'] = loaded
             if loaded.get('status') == 'cancelled':
                 raise _RecoveryInterrupted()

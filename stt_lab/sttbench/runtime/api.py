@@ -32,6 +32,7 @@ _CACHE: dict[tuple, object] = {}
 _DIRECT_FALLBACKS: dict[tuple, dict] = {}
 _LOCK = threading.RLock()
 _BACKENDS = {
+    "mlx": ("mlx", "numpy", "tokenizers"),
     "transformers": ("torch", "transformers", "numpy"),
     "openvino": ("torch", "transformers", "numpy", "openvino", "optimum.intel.openvino"),
     "whisper_cpp": (),
@@ -596,6 +597,59 @@ def _try_direct_openvino(spec, audio_path, config, result, warmup_only, checkpoi
         return True, None
 
 
+def _mlx_trelis(spec, raw, config, result, checkpoint):
+    """Opt-in Apple silicon Trelis worker. Never select a different model on failure."""
+    if not direct_openvino_assets.supports_model(spec):
+        raise RuntimeFailure("model_mismatch", "The Metal adapter requires the pinned Trelis model.")
+    proof = result["provenance"]["asset_verification"]
+    required = {"config.json", "generation_config.json", "preprocessor_config.json", "vocab.json",
+                "added_tokens.json", "model.safetensors.index.json"}
+    if proof["integrity"] != "manifest_files_verified" or not required.issubset(proof["verified_hashes"]):
+        raise RuntimeFailure("model_assets_invalid", "Missing verified Trelis assets.", "unavailable")
+    schedule = config.get("mlx_schedule")
+    if (schedule not in ("pipeline", "compact", "q8") or config.get("device") != "gpu"
+            or config.get("num_beams", 1) != 1 or config.get("timestamps")):
+        raise RuntimeFailure("unsupported_configuration", "Expected an explicit Trelis Metal schedule, GPU and greedy text decoding.")
+    decoding = _decoding(spec)
+    if decoding["mixed_code"] and decoding["language"] != "hi":
+        raise RuntimeFailure("decoder_mismatch", "Mixed-code Trelis requires the Hindi language token.")
+    lang = "hinglish" if decoding["mixed_code"] else {"hi": "hindi", "en": "english"}[decoding["language"]]
+    maximum = min(440, _positive(config.get("max_new_tokens", decoding.get("max_new_tokens", 440)),
+                                 "max_new_tokens", integer=True))
+    started = time.perf_counter()
+    key = ("mlx", spec["artifact_path"], spec["source_revision"], proof["manifest_sha256"], schedule)
+    reuse = config.get("reuse_model", True)
+    engine = _CACHE.get(key) if reuse else None
+    cached = engine is not None
+    if not cached:
+        from . import trelis_mlx
+        # Only one Trelis engine may remain resident between windows.
+        for previous in list(_CACHE):
+            if previous[0] == "mlx":
+                del _CACHE[previous]
+        engine = trelis_mlx.Engine(Path(spec["artifact_path"]), schedule, checkpoint)
+        if reuse:
+            _CACHE[key] = engine
+    result["timing"]["load_seconds"] = time.perf_counter() - started
+    result["provenance"].update(implementation="trelis_mlx", device="gpu", mlx_precision="q8",
+                                mlx_schedule=schedule,
+                                model_reused=cached, decoding=decoding, language=lang)
+    checkpoint()
+    if raw is None:
+        return
+    started = time.perf_counter()
+    ids, text = engine.generate(raw, lang, maximum, checkpoint)
+    observer = _GenerationObserver(maximum, 50257)
+    for i, token in enumerate(ids):
+        observer.observe(i+1, token)
+    result["text"] = text
+    result["provenance"]["max_new_tokens"] = maximum
+    result["decoding_diagnostics"] = observer.diagnostics(text)
+    result["timing"]["inference_seconds"] = time.perf_counter() - started
+
+
+
+
 def _run_stock(spec, audio_path, backend, config, result, warmup_only, checkpoint, fallback):
     if fallback is not None:
         result["provenance"].update(implementation="optimum_openvino", direct_openvino_fallback=fallback)
@@ -636,6 +690,8 @@ def _run_stock(spec, audio_path, backend, config, result, warmup_only, checkpoin
         checkpoint()
         if backend == "openvino":
             _openvino_whisper(spec, audio, raw, config, result, checkpoint)
+        elif backend == "mlx":
+            _mlx_trelis(spec, raw, config, result, checkpoint)
         elif backend == "sherpa_onnx":
             sherpa.recognize(spec, raw, config, result, _CACHE, _load_dependency)
         else:
@@ -649,7 +705,7 @@ def transcribe(model_spec: dict, audio_path: Path, runtime_config: dict | None =
 
 
 def warmup(model_spec: dict, runtime_config: dict | None = None, *, should_continue=None) -> dict:
-    """Validate and compile OpenVINO, with optional cooperative cancellation."""
+    """Validate and load the configured speech engine, with optional cooperative cancellation."""
     return _run(model_spec, None, runtime_config, warmup_only=True, should_continue=should_continue)
 
 
@@ -675,7 +731,7 @@ def _run(model_spec, audio_path, runtime_config, *, warmup_only=False, should_co
         checkpoint()
         if backend not in _BACKENDS:
             raise RuntimeFailure("backend_unknown", f"Unknown ASR backend: {backend}", "unavailable")
-        if warmup_only and backend not in ("openvino", "sherpa_onnx"):
+        if warmup_only and backend not in ("openvino", "sherpa_onnx", "mlx"):
             raise RuntimeFailure("warmup_unsupported", f"Load-only warmup is unavailable for {backend}.", "unavailable")
         if "artifact_path" in config:
             spec["artifact_path"] = config["artifact_path"]
