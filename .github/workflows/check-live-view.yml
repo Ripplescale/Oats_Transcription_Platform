@@ -5,6 +5,9 @@ on:
     paths:
       - '.github/workflows/check-live-view.yml'
       - 'scripts/check-live-view.*'
+      - 'scripts/check-initial-setup.cjs'
+      - 'frontend/src/components/onboarding/LocalSetup.tsx'
+      - 'frontend/src/components/MacSpeechSetup.tsx'
       - 'frontend/src/components/LiveTranscriptPanel.tsx'
       - 'frontend/tests/lib/transcript-fillers-render.test.cjs'
   workflow_dispatch:
@@ -45,3 +48,5 @@ jobs:
           (cd frontend && node --test tests/lib/transcript-fillers-render.test.cjs)
           node scripts/qualify-live-panel.cjs
           node scripts/check-live-view.cjs
+      - name: Check setup and Open workspace at the default and minimum app sizes
+        run: node scripts/check-initial-setup.cjs
