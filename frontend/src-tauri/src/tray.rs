@@ -48,7 +48,7 @@ fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, item_id: &str) {
                 let _ = window.eval("window.location.assign('/settings')");
             }
         }
-        "quit" => request_quit(app),
+        "quit" => finish_and_exit(app, true),
         _ => {}
     }
 }
@@ -56,6 +56,10 @@ fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, item_id: &str) {
 /// A deliberate Quit drains active meeting audio before the process exits.
 /// A stalled driver keeps the app open with its source files and quarantine.
 pub(crate) fn request_quit<R: Runtime>(app: &AppHandle<R>) {
+    finish_and_exit(app, false);
+}
+
+fn finish_and_exit<R: Runtime>(app: &AppHandle<R>, _from_tray: bool) {
     static QUIT_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if QUIT_PENDING.swap(true, std::sync::atomic::Ordering::SeqCst) { return; }
     let app = app.clone();
@@ -65,7 +69,17 @@ pub(crate) fn request_quit<R: Runtime>(app: &AppHandle<R>) {
         } else { Ok(StopOutcome::Finished) };
         QUIT_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
         match result {
-            Ok(StopOutcome::Finished) => app.exit(0),
+            Ok(StopOutcome::Finished) => {
+                #[cfg(windows)]
+                if _from_tray && !crate::audio::recording_commands::recovery_restart_requested() {
+                    if let Ok(_lease) = crate::updates::start_lease() {
+                        if let Err(error) = crate::trelis_signin::after_quit() {
+                            log::warn!("Could not restart background Trelis: {error}");
+                        }
+                    }
+                }
+                app.exit(0)
+            },
             Ok(StopOutcome::Finishing) => focus_main_window(&app),
             Err(error) => {
                 let _ = app.emit("recording-error", format!("oats stayed open to protect the recording. {error}"));

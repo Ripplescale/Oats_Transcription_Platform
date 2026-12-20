@@ -25,6 +25,11 @@ fn main() {
     let transcription = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("../src/local_transcription.rs");
     println!("cargo:rerun-if-changed={}", transcription.display());
     let parsed = syn::parse_file(&fs::read_to_string(transcription).unwrap()).unwrap();
+    let prewarm: Vec<_> = parsed.items.iter().filter(|item| matches!(item,
+        syn::Item::Fn(function) if ["read", "worker_command"].contains(&function.sig.ident.to_string().as_str())
+    )).collect();
+    assert_eq!(prewarm.len(), 2);
+    fs::write(PathBuf::from(env::var("OUT_DIR").unwrap()).join("prewarm_helpers.rs"), quote!(#(#prewarm)*).to_string()).unwrap();
     let lifecycle = parsed.items.iter().find(|item| matches!(item, syn::Item::Fn(function) if function.sig.ident == "project_worker_lifecycle")).unwrap();
     fs::write(PathBuf::from(env::var("OUT_DIR").unwrap()).join("worker_lifecycle.rs"), quote!(#lifecycle).to_string()).unwrap();
     let activity = parsed.items.iter().find(|item| matches!(item, syn::Item::Fn(function) if function.sig.ident == "worker_activity")).unwrap();
