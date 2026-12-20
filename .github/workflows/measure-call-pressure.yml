@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        experiment: [budget, scheduling]
+        experiment: [sustained, standard, recovery]
     timeout-minutes: 25
     env:
       PLATFORM: windows
@@ -34,5 +34,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python -I -B scripts/recorder-check/download.py
-      - name: Measure 90-second calls with matched competition and report each timing target
+      - name: Compare sustained calls and short recovery policies with matched competition and report each timing target
         run: python -I -B scripts/measure-call-pressure.py

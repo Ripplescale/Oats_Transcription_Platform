@@ -1,4 +1,4 @@
-"""Diagnostic only. Compare the same 90 seconds of generated speech on Windows.
+"""Diagnostic only. Compare 90 seconds or ten minutes of generated speech on Windows.
 
 A run reports timing failures as data so the next memory budget can be
 measured too. The separate download and recorder checks enforce the goals.
@@ -21,13 +21,22 @@ HERE = Path(__file__).resolve()
 TOOLS = HERE.parent
 CPU = TOOLS / "check-live-cpu.py"
 SCENARIOS = {
+    "sustained": [("shipped", 352)],
+    "standard": [("shipped", 0)],
+    "recovery": [(mode, size) for size in (0, 320, 352)
+                 for mode in ("shipped", "short-hold", "short-hold", "shipped")],
     "budget": [("shipped", n) for n in (0, 192, 224, 256, 288, 320, 0)],
     "scheduling": [(name, 192) for name in
                    ("shipped", "no-competition", "serial", "short-hold", "follow", "follow-hold", "both", "batch", "shipped")],
 }
 
 
+def duration():
+    return 600 if os.environ["EXPERIMENT"] in ("sustained", "standard") else 90
+
+
 def run_all():
+    seconds = duration()
     setup = runpy.run_path(str(TOOLS / "recorder-check/run.py"))
     base = Path(os.environ["RUNNER_TEMP"]).resolve() / "oats-recording-test"
     root, assets, audio = setup["prepare_windows"](base)
@@ -36,16 +45,16 @@ def run_all():
     speaker = assets / "resources/callhome/ls_eend_callhome_step.onnx"
     for name, limit in SCENARIOS[os.environ["EXPERIMENT"]]:
         output = subprocess.check_output([python, "-I", "-B", HERE, name, str(limit), config, speaker, *audio],
-                                         cwd=base, text=True, timeout=220, creationflags=subprocess.NORMAL_PRIORITY_CLASS)
+                                         cwd=base, text=True, timeout=seconds + 130, creationflags=subprocess.NORMAL_PRIORITY_CLASS)
         print(output, flush=True)
         def item(label):
             return json.loads(next(line[len(label):] for line in output.splitlines() if line.startswith(label)))
         report, metrics = item("Live result "), item("Measured work ")
-        assert report["engine"] == "zipformer" and report["coverage"] == [90, 90]
+        assert report["engine"] == "zipformer" and report["coverage"] == [seconds, seconds]
         assert report["numbered_segments"] and report["speaker_estimates"] == "available"
-        assert report["measured_word_count"] and report["possible_words"] == 80
-        assert metrics["steps"] == 90
-        met = (report["measured_word_count"] == 80 and report["word_start_to_worker_p95"] <= 4
+        assert report["measured_word_count"] and report["possible_words"] == seconds - 10
+        assert metrics["steps"] == seconds
+        met = (report["measured_word_count"] == seconds - 10 and report["word_start_to_worker_p95"] <= 4
                and report["lag_after_10s_p95"] <= 3 and report["finish_s"] <= 4
                and report["numbered_segments"] == report["remote_segments"])
         print("Budget result", json.dumps(dict(mode=name, cap_mib=limit, met_target=met,
@@ -57,6 +66,8 @@ def run_all():
 
 def trial():
     name, raw, config, speaker, mic, far = sys.argv[1:]
+    seconds = duration()
+    competition = 480 if seconds == 600 else 60
     limit = int(raw)
     assert (name, limit) in SCENARIOS[os.environ["EXPERIMENT"]]
     runtime = Path(config).resolve(strict=True)
@@ -151,7 +162,7 @@ def trial():
             shared["share_processor"]()
             before = counters()
             if name != "no-competition":
-                busy = subprocess.Popen([sys.executable, "-I", "-B", CPU, "compress", mic, "60"],
+                busy = subprocess.Popen([sys.executable, "-I", "-B", CPU, "compress", mic, str(competition)],
                                         creationflags=subprocess.NORMAL_PRIORITY_CLASS)
         stats["steps"] += 1
         stats["late"] += int(late)
@@ -177,13 +188,13 @@ def trial():
     script = TOOLS / "qualify-live-call.py"
     sys.argv = [str(script), "--config", config, "--callhome", speaker,
                 "--microphone", mic, "--system", far, "--marks", str(Path(mic).parent),
-                "--pace", "--trace", "--repeats", "9"]
+                "--pace", "--trace", "--repeats", str(seconds // 10)]
     try:
         runpy.run_path(str(script), run_name="__main__")
     finally:
         if busy is not None:
-            assert busy.wait(timeout=75) == 0
-    assert stats["label_steps"] >= 90 and before
+            assert busy.wait(timeout=competition + 15) == 0
+    assert stats["label_steps"] >= seconds and before
     end = counters()
     stats.update(delta(end, first))
     print("Measured work", json.dumps({**{k: round(v, 3) for k, v in stats.items()},
