@@ -1,0 +1,33 @@
+name: Check Windows live words with a long saved transcript
+on:
+  push:
+    branches: [codex/oats-mac-low-memory]
+    paths:
+      - '.github/workflows/measure-call-history.yml'
+      - 'scripts/measure-call-history.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  compare:
+    if: github.ref == 'refs/heads/codex/oats-mac-low-memory'
+    runs-on: windows-2022
+    timeout-minutes: 24
+    env:
+      PLATFORM: windows
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Verify the pinned isolated Windows English preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -I -B scripts/recorder-check/download.py
+      - name: Compare independent speech timing during transcript and processor load
+        run: python -I -B scripts/measure-call-history.py
