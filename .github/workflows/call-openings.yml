@@ -1,0 +1,53 @@
+name: Measure speech at the start of a call under document load
+on:
+  push:
+    branches: [codex/oats-mac-low-memory]
+    paths:
+      - '.github/workflows/call-openings.yml'
+      - 'scripts/compare-call-openings.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  start:
+    name: start (${{ matrix.platform }}, ${{ matrix.order }})
+    if: github.ref == 'refs/heads/codex/oats-mac-low-memory'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2022
+            platform: windows
+            order: direct
+          - runner: macos-15
+            platform: arm64
+            order: quiet
+          - runner: macos-15-intel
+            platform: x86_64
+            order: quiet
+          - runner: macos-15-intel
+            platform: x86_64
+            order: direct
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      FIRST_TRIAL: ${{ matrix.order }}
+      NEXT_TELEMETRY_DISABLED: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Verify the preview for this platform
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -I -B scripts/recorder-check/download.py
+      - name: Time two direct starts and two quiet openings
+        run: python -I -B scripts/compare-call-openings.py
