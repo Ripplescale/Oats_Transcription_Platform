@@ -5,7 +5,7 @@ front end and the first of 32 encoder blocks, useful on busy laptops. It
 measures kernels only and cannot establish transcription speed or accuracy.
 --full runs the actual decoder. --wav must be a synthetic 16 kHz mono PCM16
 clip. Only hashes, timing and memory results are emitted. No cache, model or
-configuration is written. Launch only on an idle machine. Supply --watch-pid
+configuration is written. With --fixtures the user selects a new report file. Launch only on an idle machine. Supply --watch-pid
 for each idle worker to stop the probe if another speech session starts.
 
 Each variant runs in its own process. Windows samples the child every 25 ms.
@@ -128,7 +128,54 @@ def _prefix_engine(direct, pins, export, source, properties, np, variant):
     return model, compiled, core
 
 
-def _trial(config, wav, wav_sha256, language, full, variant):
+def _corpus_trial(config, fixtures):
+    """Measure the public Mac test set using the pinned Windows GPU graphs."""
+    from sttbench.local_worker import disable_network, job_model
+    from sttbench.manifest import read_json
+    from sttbench.runtime import api, direct_openvino as direct, direct_openvino_assets as pins
+    disable_network()
+    sys.path.insert(0, str(LAB.parent / "scripts" / "trelis_native"))
+    import bench
+    setup = read_json(Path(config))
+    info = {}
+
+    def load():
+        spec, opts = job_model(setup, {"profile": "trelis-auto", "language_mode": "english"})
+        spec["artifact_path"] = opts["artifact_path"]
+        if (opts.get("backend") != "openvino" or not pins.supports_model(spec)
+                or not pins.recognizes_export(spec, opts) or spec["source_revision"] != bench.REVISION):
+            raise ValueError("Use a matching, verified Oats Trelis installation")
+        _, device, properties = api._openvino_settings(spec, opts)
+        if device != "GPU":
+            raise ValueError("The Windows baseline requires an Intel GPU")
+        _, conversion, _, _ = pins.verify(spec, opts, lambda: None)
+        model = direct.load(spec["artifact_path"], conversion, device,
+                            {**properties, "CACHE_DIR": "", "COMPILATION_NUM_THREADS": 2}, {}, lambda: None)
+        info["devices"] = {name: api._compiled_execution_devices(graph, name, device)
+                           for name, graph in model.models.items()}
+
+        def infer(raw, language):
+            spec, _ = job_model(setup, {"profile": "trelis-auto", "language_mode": language})
+            _, prompt = direct.decoder_prompt(model, api._decoding(spec))
+            ids, text = direct.generate(model, raw, prompt, 440, lambda: None)
+            if not ids or ids[-1] != model.generation["eos_token_id"]:
+                raise RuntimeError("Unfinished Trelis generation")
+            return text
+
+        infer.batch = lambda inputs, language: [infer(data, language) for data in inputs]
+        return infer
+
+    from contextlib import redirect_stdout
+    with redirect_stdout(sys.stderr):
+        out = bench.bench(Path(fixtures), "worker_openvino", windows_factory=load)
+    return {**out, **info}
+
+
+def _trial(config, wav, wav_sha256, language, full, variant, fixtures=None):
+    if fixtures is not None:
+        if not full or variant != "baseline" or wav:
+            raise ValueError("Public speech requires an isolated full baseline")
+        return _corpus_trial(config, fixtures)
     from sttbench.local_worker import disable_network, job_model
     from sttbench.manifest import read_json
     from sttbench.runtime import api, direct_openvino as direct, direct_openvino_assets as pins
@@ -281,7 +328,12 @@ def main():
     parser.add_argument("--wav-sha256", help="Expected digest of the original WAV, before padding to 10 seconds")
     parser.add_argument("--language", choices=("english", "hindi", "hinglish"), default="english")
     parser.add_argument("--full", action="store_true")
+    parser.add_argument("--fixtures", type=Path, help="With --full, compare the prepared Trelis public clips on GPU")
+    parser.add_argument("--report", type=Path, help="New JSON file for --fixtures output")
     args = parser.parse_args()
+    if args.fixtures or args.report:
+        if not (args.full and args.fixtures and args.report) or args.wav or args.report.exists():
+            parser.error("Use --full --fixtures DIR --report NEW.json without --wav")
     if sys.platform != "win32":
         parser.error("This benchmark requires Windows")
     if bool(args.wav) != bool(args.wav_sha256):
@@ -294,6 +346,16 @@ def main():
     with ExitStack() as stack:
         watchers = [stack.enter_context(_activity_monitor(pid)) for pid in args.watch_pid]
         deadline = time.monotonic() + (600 if args.full else 210)
+        if args.fixtures:
+            report = _run({**spec, "variant": "baseline", "fixtures": str(args.fixtures.resolve(strict=True))},
+                          deadline, lambda: any(fn() for fn in watchers))
+            if "stopped" in report:
+                print(json.dumps(report), flush=True)
+                return 1
+            with args.report.open("x", encoding="utf-8") as result:
+                json.dump(report, result, indent=2)
+            print("Saved Trelis GPU report", args.report)
+            return 0
         for variant in ("baseline", "fixed", "fixed-release"):
             report = _run({**spec, "variant": variant}, deadline, lambda: any(fn() for fn in watchers))
             reports[variant] = report

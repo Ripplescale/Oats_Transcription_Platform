@@ -1,10 +1,14 @@
 """Run with unittest discover. No model, audio devices or network are used."""
 from copy import deepcopy
+from contextlib import redirect_stdout
+from io import StringIO
+from unittest.mock import patch
 from pathlib import Path
 import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bench
 from bench import get_prompt
 from compare import analyze
 from trelis_mlx_probe import _prefix
@@ -69,6 +73,24 @@ class TrelisTests(unittest.TestCase):
         sample["pairs"][0]["indices"] = [1, 1]
         with self.assertRaises(ValueError):
             analyze(sample, ref, ref)
+
+    def test_windows_gpu_report_uses_identical_clips_and_sequential_pairs(self):
+        clips = [dict(reference="word", language="english", seconds=10, name=f"clip/{i}",
+                      pcm_sha256=str(i)) for i in range(10)]
+        calls = []
+        def infer(raw, language):
+            calls.append(raw)
+            return "word"
+        infer.batch = lambda windows, language: [infer(raw, language) for raw in windows]
+        with patch.object(bench, "read", return_value=clips), patch.object(
+                bench, "pcm", side_effect=lambda path, digest: digest), patch.object(
+                bench, "memory", return_value={"rss_mib": 100, "peak_mib": 150}), patch(
+                "sttbench.local_worker.disable_network"), redirect_stdout(StringIO()):
+            measured = bench.bench(Path.cwd(), "worker_openvino", windows_factory=lambda: infer)
+        self.assertEqual(len(calls), 17)
+        self.assertEqual(calls[-6:], ["0", "1", "2", "4", "7", "8"])
+        self.assertEqual([row["errors"] for row in measured["samples"]], [0] * 10)
+        self.assertTrue(all(r["strategy"] == "sequential_oats" for r in measured["pairs"]))
 
     def test_apple_memory_check_requires_physical_footprint(self):
         sample = report()

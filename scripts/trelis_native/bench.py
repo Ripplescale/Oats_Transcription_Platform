@@ -154,30 +154,35 @@ def worker_runner(root, path, clips, mode):
     return infer
 
 
-def bench(root, mode):
+def bench(root, mode, *, windows_factory=None):
     from tokenizers.decoders import ByteLevel
     from sttbench.local_worker import disable_network
     disable_network()
     public = runpy.run_path(str(HERE.parent/"qualify-live-english.py"))
     clips = read(root/"clips.json")
-    path = root/"models"/"trelis"/REVISION
-    source = read(path/"artifact-manifest.json")
-    if source["source_revision"] != REVISION or source["model_id"] != "trelis":
-        raise ValueError("Expected verified Trelis assets")
-    tokens = read(path/"added_tokens.json")
-    vocab = {v: k for k, v in read(path/"vocab.json").items()}
-    decoder = ByteLevel()
-    start = time.perf_counter()
-    if mode == "ref":
-        infer = reference(path)
-    elif mode == "ct2":
-        infer = ct2_runner(root, path, tokens)
+    use_mlx = mode not in ("ref", "ct2", "worker_openvino")
+    if mode == "worker_openvino":
+        start = time.perf_counter()
+        infer = windows_factory()
     else:
-        import trelis_mlx_probe as mlx
-        if mode.startswith("worker_"):
-            infer = worker_runner(root, path, clips, mode.removeprefix("worker_"))
+        path = root/"models"/"trelis"/REVISION
+        source = read(path/"artifact-manifest.json")
+        if source["source_revision"] != REVISION or source["model_id"] != "trelis":
+            raise ValueError("Expected verified Trelis assets")
+        tokens = read(path/"added_tokens.json")
+        vocab = {v: k for k, v in read(path/"vocab.json").items()}
+        decoder = ByteLevel()
+        start = time.perf_counter()
+        if mode == "ref":
+            infer = reference(path)
+        elif mode == "ct2":
+            infer = ct2_runner(root, path, tokens)
         else:
-            infer = mlx.load(path, mode)
+            import trelis_mlx_probe as mlx
+            if mode.startswith("worker_"):
+                infer = worker_runner(root, path, clips, mode.removeprefix("worker_"))
+            else:
+                infer = mlx.load(path, mode)
     meta = dict(mode=mode, revision=REVISION, host=platform.system(), arch=platform.machine(),
                 load_s=round(time.perf_counter()-start, 3), loaded=memory())
     print("LOAD", json.dumps(meta), flush=True)
@@ -200,7 +205,7 @@ def bench(root, mode):
                    audio_s=entry["seconds"], seconds=round(elapsed, 3), errors=errors, words=count,
                    text_hash=digest(text.encode()), normalized_hash=digest(
                        json.dumps(public["normalized"](text)).encode()), **memory())
-        if mode not in ("ref", "ct2"):
+        if use_mlx:
             row["allocator"] = mlx.memory()
         if not isinstance(out, str):
             row["tokens"] = len(out)
@@ -229,7 +234,7 @@ def bench(root, mode):
                         edits=[public["edits"](clips[k]["reference"], text)[0]
                                for k, text in zip((i,j), texts)],
                         text_hashes=[digest(text.encode()) for text in texts], **memory())
-            if mode != "ct2":
+            if use_mlx:
                 pair["allocator"] = mlx.memory()
             if mode.startswith("worker_"):
                 pair["strategy"] = "sequential_oats"
@@ -242,6 +247,8 @@ def bench(root, mode):
     total = round(sum(r["seconds"] for r in rows[1:]), 3)
     print("TOTAL", mode, "seconds", total, "edits", sum(r["errors"] for r in rows[1:]),
           "words", sum(r["words"] for r in rows[1:]), "peak", memory(), flush=True)
+    if mode == "worker_openvino":
+        return meta
     out = root.parent/"trelis-reports"
     out.mkdir(exist_ok=True)
     (out/(mode+".json")).write_text(json.dumps(meta, indent=2), encoding="utf-8")
