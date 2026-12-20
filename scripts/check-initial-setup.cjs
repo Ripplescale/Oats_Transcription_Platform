@@ -83,17 +83,23 @@ async function exercise(mac) {
   const [first,second]=await exercise(true);
   const [windows]=await exercise(false);
   const head='<!doctype html><html><head><meta charset="utf-8"><style>'+css+'</style></head><body class="font-sans antialiased" style="--font-source-sans-3: Segoe UI, Arial,sans-serif">';
-  const measure = pages => {
+  const measure = (pages, nativeSize) => {
     const out=[];
-    // Each frame has its own viewport and loads the actual generated styles.
-    // The parent can be taller or shorter than an individual app window.
     for (const [phase,page] of Object.entries(pages)) {
-      for(const [w,h] of [[600,560],[680,820]]) {
-        const frame=document.createElement('iframe');
-        frame.style.cssText='display:block;border:0;width:'+w+'px;height:'+h+'px';
-        document.body.appendChild(frame);
-        const d=frame.contentDocument;
-        d.open();d.write(page);d.close();
+      for(const [w,h] of (nativeSize ? [nativeSize] : [[600,560],[680,820]])) {
+        let frame, d;
+        if(nativeSize) {
+          // WKWebView can defer the first layout of a dynamic iframe.
+          // Measure the app's actual top-level viewport instead.
+          d=document;
+          d.body.innerHTML=page;
+        } else {
+          frame=document.createElement('iframe');
+          frame.style.cssText='display:block;border:0;width:'+w+'px;height:'+h+'px';
+          document.body.appendChild(frame);
+          d=frame.contentDocument;
+          d.open();d.write(page);d.close();
+        }
         const container=d.querySelector('[data-oats-setup]');
         const buttons=[...d.querySelectorAll('button')];
         const workspace=buttons.find(b=>b.textContent.includes('Open workspace'));
@@ -109,23 +115,33 @@ async function exercise(mac) {
         out.push({phase,w,h,content:container.scrollHeight,viewport:container.clientHeight,
           horizontal:container.scrollWidth-container.clientWidth,scroll:container.scrollTop,
           workspace:!!workspace && !workspace.disabled && exposed(workspace),actions:buttons.length,reachable});
-        frame.remove();
+        frame?.remove();
       }
     }
     return out;
   };
-  const pages=Object.fromEntries(Object.entries({first,second,windows}).map(([k,body])=>[k,head+body+'</body></html>']));
+  const mac = process.platform==='darwin';
+  const pages=Object.fromEntries(Object.entries({first,second,windows}).map(([k,body])=>[k,mac?body:head+body+'</body></html>']));
   const dir=fs.mkdtempSync(path.join(process.env.RUNNER_TEMP,'initial-layout-'));
   const filename=path.join(dir,'test.html');
   const payload=JSON.stringify(pages).replace(/</g,'\\u003c');
-  fs.writeFileSync(filename,'<!doctype html><html><body style="margin:0"><pre id="result"></pre><script>'+
-    'let result;try{result=JSON.stringify(('+measure.toString()+')('+payload+'))}catch(e){result=String(e)}'+
-    'document.getElementById("result").textContent=result;window.webkit?.messageHandlers?.result?.postMessage(result);'+
-    '</script></body></html>');
+  const html=(size=null)=>(mac?head:'<!doctype html><html><body style="margin:0"><pre id="result"></pre>')+
+    '<script>function run(){let result;try{result=JSON.stringify(('+measure.toString()+')('+payload+','+JSON.stringify(size)+'))}catch(e){result=String(e)}'+
+    'if(window.webkit?.messageHandlers?.result){window.webkit.messageHandlers.result.postMessage(result)}else{document.getElementById("result").textContent=result}}'+
+    (mac?'window.addEventListener("load",()=>setTimeout(run,100));':'run();')+
+    '</script></body></html>';
   let data;
-  if (process.platform==='darwin'){
-    data=execFileSync('swift',[path.join(__dirname,'check-live-view.swift'),filename],{encoding:'utf8',timeout:120000}).trim();
+  if(mac) {
+    const rows=[];
+    for(const [label,dimensions] of [['minimum',[600,560]],['default',[680,820]]]){
+      fs.writeFileSync(filename,html(dimensions));
+      const result=execFileSync('swift',[path.join(__dirname,'check-live-view.swift'),filename,label],{encoding:'utf8',timeout:120000}).trim();
+      console.log('Native setup window',label,result.slice(0,1000));
+      rows.push(...JSON.parse(result));
+    }
+    data=JSON.stringify(rows);
   }else{
+    fs.writeFileSync(filename,html());
     const exe=['ProgramFiles(x86)','ProgramFiles'].map(k=>path.join(process.env[k],'Microsoft/Edge/Application/msedge.exe')).find(p=>fs.existsSync(p));
     assert.ok(exe);
     const dump=execFileSync(exe,['--headless','--disable-gpu','--disable-sync','--no-first-run','--disable-background-networking',

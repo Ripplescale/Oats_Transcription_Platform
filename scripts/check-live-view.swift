@@ -16,7 +16,15 @@ let reader = ResultReader()
 let config = WKWebViewConfiguration()
 config.websiteDataStore = .nonPersistent()
 config.userContentController.add(reader, name: "result")
-let rect = NSRect(x: 0, y: 0, width: 900, height: 760)
+// The setup check uses a top-level web view at the app's actual sizes.
+let size: NSSize
+switch CommandLine.arguments.dropFirst(2).first {
+case "minimum": size = NSSize(width: 600, height: 560)
+case "default": size = NSSize(width: 680, height: 820)
+case nil: size = NSSize(width: 900, height: 760)
+default: exit(4)
+}
+let rect = NSRect(origin: .zero, size: size)
 let view = WKWebView(frame: rect, configuration: config)
 let window = NSWindow(contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
 window.contentView = view
