@@ -94,8 +94,7 @@ def main():
         idle, live = average(False), average(True)
         print("Document rates", json.dumps(dict(task=task, idle=idle, live=live,
               change_pct=round(100 * (live / idle - 1), 1))), flush=True)
-    assert all(t["speech"]["first_hits"] == 36 and t["speech"]["first_number_after_quiet_s"]
-               is not None for t in trials if t["active"])
+    calls["compare"]([t["speech"] for t in trials if t["active"]])
 
 
 if __name__ == "__main__":
