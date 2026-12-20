@@ -86,6 +86,45 @@ def measure(mode, runtime, speaker, mic, far):
         assert min(found) >= 3 * REPEATS and numbered > 0 and peak > 100
 
 
+def second_mac_voice(base, original):
+    """Use an already-available second English system voice if the runner has one."""
+    listed = subprocess.check_output(["say", "-v", "?"], text=True)
+    candidates = ("Daniel", "Samantha", "Karen", "Alex", "Moira", "Tessa", "Reed")
+    phrase = ("We can deliver the first order on Friday. Please confirm the price and "
+              "the shipping address. We will update the customer.")
+    for voice in candidates:
+        if not re.search(r"^" + voice + r"\s+en[_-]", listed, re.MULTILINE):
+            continue
+        aiff, wav = base / f"{voice}.aiff", base / f"{voice}.wav"
+        subprocess.run(["say", "-v", voice, "-r", "159", "-o", aiff, phrase], check=True, timeout=30)
+        subprocess.run(["afconvert", aiff, wav, "-f", "WAVE", "-d", "LEI16@16000", "-c", "1"],
+                       check=True, timeout=30)
+        if wav.read_bytes() != original.read_bytes():
+            print("Alternate generated voice", voice, flush=True)
+            return wav
+    print("No different English voice available on this host", flush=True)
+    return None
+
+
+def check_additional_rates(python, runtime, speaker, audio, base, env, windows):
+    """Time the 44.1 kHz resampler and the direct 16 kHz path in clean processes."""
+    common = [python, "-I", "-B", TOOLS / "qualify-live-call.py",
+              "--config", runtime, "--callhome", speaker, "--microphone", audio[0],
+              "--system", audio[1], "--pace", "--repeats", "6", "--require-live"]
+    for rate in (44100, 16000):
+        args = [*common, "--source-rate", str(rate)]
+        if windows:
+            args.extend(["--marks", audio[0].parent])
+        subprocess.run(args, cwd=base, env=env, check=True, timeout=180)
+    if not windows:
+        second = second_mac_voice(base, audio[1])
+        if second is not None:
+            # Report all six estimates, including repeated or missing numbers.
+            # Recognition remains available even if two voices sound alike.
+            subprocess.run([*common, "--second-system", second, "--source-rate", "48000"],
+                           cwd=base, env=env, check=True, timeout=180)
+
+
 def main():
     setup = runpy.run_path(str(TOOLS / "recorder-check/run.py"))
     base = Path(os.environ["RUNNER_TEMP"]).resolve() / "oats-recording-test"
@@ -111,6 +150,7 @@ def main():
 
     check("english")
     quick = read(runtime)["python_executable"]
+    check_additional_rates(quick, runtime, speaker, audio, base, env, windows)
     ffmpeg = assets / "ffmpeg.exe" if windows else assets.parent / "MacOS/ffmpeg"
     quality_env = os.environ.copy()
     if not windows:
