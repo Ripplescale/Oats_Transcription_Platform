@@ -2,6 +2,34 @@
 
 The goal is for Oats to transcribe both sides of a call as it happens, keep the whole app below 3,000,000,000 bytes of RAM and preserve the words that Trelis recognizes. These are test results. They do not certify that goal on every laptop.
 
+## Apple silicon preview · 1304a87
+
+The [Mac build and packaged speech checks](https://github.com/Ripplescale/Oats_Transcription_Platform/actions/runs/50661641887/job/156325557152) passed. This is an ad hoc signed test build for Apple silicon on macOS 15 or later. It has a separate application ID and stores its recordings under `~/Library/Application Support/Oats Trelis Preview`. It only provisions Trelis. Mac security or workplace policy may block the preview because it lacks Developer ID signing and notarization.
+
+[Download Oats for Apple silicon](https://github.com/Ripplescale/Oats_Transcription_Platform/actions/runs/50661641887/artifacts/17381052342) while signed into GitHub. This artifact expires on 3 January 2027. Extract the ZIP, then run `shasum -a 256 -c SHA256SUMS` in the extracted directory to verify the disk image.
+
+1. Open `Oats-Trelis-arm64.dmg`. Copy **oats** into a separate folder so it won't replace an existing app with the same name. Launch the copy. Leave Mac security protections enabled.
+2. Select **Set up Trelis**. The one-time download includes about 6.18 GB of model files plus libraries. Once setup says Trelis is ready, choose **Open workspace**.
+3. Choose English, Hindi or Hinglish before recording. Get consent, allow microphone and system audio access, then try a short two-way call. Check the saved transcript and playback.
+
+Verified disk image size is 115,833,224 bytes. Its SHA-256 is `6543aeeba6c76a763e810965181a46fd884716a0689352da60bab3b59568f3d3`.
+
+The test mounted the disk image, copied and opened the application, installed its bundled speech worker with a clean data directory, then fed verified public recordings through the installed worker's recording journal. It ran the app and speech worker as separate processes. The UI was open, but a user did not operate the controls or place a live call.
+
+| Two ten-second tracks | Processing time after loading | Matched the original Trelis output |
+| --- | ---: | --- |
+| English A, first decode | 4.84 s | Both tracks |
+| English A, repeat | 3.73 s | Both tracks |
+| English B | 3.81 s | Both tracks |
+| Hindi, first pass | 7.66 s | Both tracks |
+| Hindi, repeat | 7.74 s | Both tracks |
+
+Loading took 13.38 seconds separately. On a cold start, if loading and recording start together, the first ten-second pair in this test would finish about 18 seconds after starting. The live profile's two five-second opening windows still need testing in a real meeting.
+
+The worker used 1.91–1.92 GB between windows and peaked at 2,664,682,048 bytes. Adding the main app's separate 29,805,248-byte peak gives a conservative upper bound of **2.695 GB for those two processes**. This leaves about 305 MB of the 3 GB budget for everything else. System WebKit helpers, live capture, Bluetooth and a full Office workload were outside the test. The measured processes alone cannot certify total app usage.
+
+All initial and final output hashes matched the original full-precision Trelis text for these six distinct samples. Two pairs were repeated. A match means there was no change to the words Trelis produced on those clips. It does not prove there will be no accuracy loss in other meetings.
+
 ## Why a 32 GB laptop can still lag
 
 If PowerPoint, Excel, your browser and the operating system are using 30 GB, all the other apps share the remaining 2 GB. If Oats needs 4 GB, the system has to free memory. Moving data out of RAM and bringing it back can make both the call and Office feel slow. Even an app under 3 GB can cause pressure on a laptop with only 2 GB left.
