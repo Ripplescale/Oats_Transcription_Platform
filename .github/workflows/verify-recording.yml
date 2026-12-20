@@ -72,3 +72,7 @@ jobs:
           pnpm --dir frontend install --frozen-lockfile
           node scripts/qualify-live-panel.cjs --generated
           node scripts/qualify-live-panel.cjs --generated --timed
+      - name: Check simultaneous spreadsheet calculations and slide rendering on generated data
+        if: github.event_name == 'push'
+        timeout-minutes: 6
+        run: python -I -B scripts/recorder-check/multitasking.py

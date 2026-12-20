@@ -18,10 +18,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        experiment: [sustained, standard, recovery]
+        experiment: [sustained, standard]
+        sample_rate: [48000, 44100]
     timeout-minutes: 25
     env:
       PLATFORM: windows
+      OATS_TEST_SOURCE_RATE: ${{ matrix.sample_rate }}
       EXPERIMENT: ${{ matrix.experiment }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -34,5 +36,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python -I -B scripts/recorder-check/download.py
-      - name: Compare sustained calls and short recovery policies with matched competition and report each timing target
+      - name: Time both sides of a ten-minute call under matched CPU competition
         run: python -I -B scripts/measure-call-pressure.py

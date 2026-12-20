@@ -150,6 +150,20 @@ def main():
 
     check("english")
     quick = read(runtime)["python_executable"]
+    # Use the worker from the downloaded package, including its NumPy/SciPy
+    # versions, to compare live resampling with the reference implementation.
+    lab = Path(read(runtime)["worker_script"]).resolve(strict=True).parent
+    tests = TOOLS.parent / "stt_lab/tests"
+    verify = ("import pathlib,sys,unittest; sys.path[:0]=sys.argv[1:3]; "
+              "from sttbench import live_stream; "
+              "assert pathlib.Path(live_stream.__file__).resolve().parents[1]==pathlib.Path(sys.argv[1]); "
+              "unittest.main(module=None, argv=['filter-check', '-v', *sys.argv[3:]])")
+    cases = ("44100_live_matches_polyphase_at_boundaries_and_on_quiet_audio",
+             "live_44100_joins_adjacent_chunks_without_scipy",
+             "48khz_streaming_filter_preserves_timing_and_rejects_aliasing")
+    subprocess.run([quick, "-I", "-B", "-c", verify, lab, tests,
+                    *("test_live_stream.StreamingTest.test_" + case for case in cases)],
+                   check=True, env={**env, "TMPDIR": str(base.resolve())}, cwd=base, timeout=120)
     check_additional_rates(quick, runtime, speaker, audio, base, env, windows)
     ffmpeg = assets / "ffmpeg.exe" if windows else assets.parent / "MacOS/ffmpeg"
     quality_env = os.environ.copy()

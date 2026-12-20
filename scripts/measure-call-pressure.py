@@ -31,6 +31,13 @@ SCENARIOS = {
 }
 
 
+def source_rate():
+    rate = int(os.environ.get("OATS_TEST_SOURCE_RATE", "48000"))
+    if rate not in (44100, 48000):
+        raise ValueError("Expected a 44.1 or 48 kHz call")
+    return rate
+
+
 def duration():
     return 600 if os.environ["EXPERIMENT"] in ("sustained", "standard") else 90
 
@@ -50,6 +57,7 @@ def run_all():
         def item(label):
             return json.loads(next(line[len(label):] for line in output.splitlines() if line.startswith(label)))
         report, metrics = item("Live result "), item("Measured work ")
+        assert report["source_rate"] == source_rate()
         assert report["engine"] == "zipformer" and report["coverage"] == [seconds, seconds]
         assert report["numbered_segments"] and report["speaker_estimates"] == "available"
         assert report["measured_word_count"] and report["possible_words"] == seconds - 10
@@ -57,7 +65,7 @@ def run_all():
         met = (report["measured_word_count"] == seconds - 10 and report["word_start_to_worker_p95"] <= 4
                and report["lag_after_10s_p95"] <= 3 and report["finish_s"] <= 4
                and report["numbered_segments"] == report["remote_segments"])
-        print("Budget result", json.dumps(dict(mode=name, cap_mib=limit, met_target=met,
+        print("Budget result", json.dumps(dict(mode=name, source_rate=source_rate(), cap_mib=limit, met_target=met,
               words=report["measured_word_count"], p95=report["word_start_to_worker_p95"],
               typical=report["word_start_to_worker_p50"], engine_peak_mib=report["peak_mib"],
               peak_commit_mib=report["peak_commit_mib"], numbered=report["numbered_segments"],
@@ -188,7 +196,7 @@ def trial():
     script = TOOLS / "qualify-live-call.py"
     sys.argv = [str(script), "--config", config, "--callhome", speaker,
                 "--microphone", mic, "--system", far, "--marks", str(Path(mic).parent),
-                "--pace", "--trace", "--repeats", str(seconds // 10)]
+                "--source-rate", str(source_rate()), "--pace", "--trace", "--repeats", str(seconds // 10)]
     try:
         runpy.run_path(str(script), run_name="__main__")
     finally:

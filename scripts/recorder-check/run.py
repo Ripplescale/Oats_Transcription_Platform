@@ -261,7 +261,7 @@ def main():
     record(timed, assets, config, bench, marked_audio(timed, bench), seconds, True)
 
 
-def record(base, assets, config, bench, inputs, seconds, timed):
+def record(base, assets, config, bench, inputs, seconds, timed, sample_processes=None):
     sample_count = seconds * RATE + RATE * 3 // 8
     for name, data in zip(("mic", "far"), inputs):
         (base / (name + ".raw")).write_bytes(data)
@@ -298,6 +298,8 @@ def record(base, assets, config, bench, inputs, seconds, timed):
                 assert process.poll() is None, "The speech process ended early"
                 print("Recorder memory", json.dumps(dict(platform=os.environ["PLATFORM"], minute=minute,
                       speech_mib=resident(process), recorder_mib=resident(recorder))), flush=True)
+                if sample_processes is not None:
+                    sample_processes(process, recorder)
             code = recorder.wait(timeout=max(30, start + seconds + 150 - time.monotonic()))
             print(recorder.stdout.read().strip(), flush=True)
             if code or process.wait(timeout=15):
