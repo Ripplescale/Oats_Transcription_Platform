@@ -1,0 +1,50 @@
+name: Compare generated spreadsheet and slide throughput during live English calls
+on:
+  push:
+    branches: [codex/oats-mac-low-memory]
+    paths:
+      - '.github/workflows/document-work.yml'
+      - 'scripts/measure-document-work.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  compare:
+    name: compare (${{ matrix.platform }}, ${{ matrix.order }})
+    if: github.ref == 'refs/heads/codex/oats-mac-low-memory'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2022
+            platform: windows
+            order: idle
+          - runner: macos-15
+            platform: arm64
+            order: speaking
+          - runner: macos-15-intel
+            platform: x86_64
+            order: speaking
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      FIRST_TRIAL: ${{ matrix.order }}
+      NEXT_TELEMETRY_DISABLED: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Verify the preview for this platform
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -I -B scripts/recorder-check/download.py
+      - name: Measure two idle and two live minutes per host
+        run: python -I -B scripts/measure-document-work.py
