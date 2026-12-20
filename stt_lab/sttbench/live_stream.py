@@ -37,6 +37,49 @@ def decimate_48k(pcm):
     return np.convolve(pcm, _filter_48k(), mode="full")[30:30 + len(pcm):3]
 
 
+@lru_cache(maxsize=1)
+def _filter_44100():
+    """160 phases of the same Kaiser low-pass filter used by resample_poly."""
+    import numpy as np
+    # 16000/44100 reduces to 160/441. A centered prototype extends ten
+    # output samples either way. Normalize before converting to float32.
+    radius = 10 * 441
+    kernel = np.sinc(np.arange(-radius, radius + 1) / 441) * np.kaiser(2 * radius + 1, 5.)
+    kernel = (kernel / kernel.sum()).astype(np.float32) * 160
+    # For output i, the source center is i*441/160. The fractional
+    # position repeats every 160 samples. At most 56 samples contribute.
+    phase = (np.arange(160) * 441) % 160
+    indices = radius + phase[:, None] - np.arange(-27, 29) * 160
+    valid = (indices >= 0) & (indices < len(kernel))
+    coefficients = np.zeros(indices.shape, np.float32)
+    coefficients[valid] = kernel[indices[valid]]
+    return coefficients
+
+
+def resample_44100(pcm):
+    """Convert mono 44.1 kHz live packets without loading SciPy during a call."""
+    import numpy as np
+    count = (len(pcm) * 160 + 440) // 441
+    result = np.empty(count, np.float32)
+    if count == 0:
+        return result
+    coefficients = _filter_44100()
+    frames = np.lib.stride_tricks.sliding_window_view(np.pad(pcm, (27, 28)), 56)
+    # Block size is a multiple of the phase count. Bound the scratch buffer
+    # even on a long packet and accumulate taps in input order.
+    for start in range(0, count, 1600):
+        stop = min(start + 1600, count)
+        block = frames[np.arange(start, stop) * 441 // 160]
+        full = len(block) // 160 * 160
+        if full:
+            block[:full].reshape(-1, 160, 56)[:] *= coefficients
+        if full < len(block):
+            block[full:] *= coefficients[:len(block) - full]
+        np.cumsum(block, axis=1, out=block)
+        result[start:stop] = block[:, -1]
+    return result
+
+
 def _windows_call_thread():
     """Return a priority setter for this thread only, when at least two CPUs are allowed."""
     if sys.platform != "win32":
@@ -275,7 +318,7 @@ class Track:
         audio = {"audio_sha256": file_digest(target), "source_chunks": list(self.source.values()),
                  "uncovered_seconds": self.uncovered / RATE, "overlap_seconds": self.overlaps / RATE,
                  "active_energy_seconds": self.active * .02, "digital_silence": not self.nonzero,
-                 "resampler": "48 kHz Kaiser FIR or scipy.signal.resample_poly"}
+                 "resampler": "44.1/48 kHz Kaiser FIR or scipy.signal.resample_poly"}
         if self.max_gain > 1:
             audio["recognition_gain"] = {"maximum": self.max_gain, "source_audio_preserved": True,
                                          "method": "silero_speech_only"}

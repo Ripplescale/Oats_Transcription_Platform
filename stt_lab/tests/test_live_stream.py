@@ -145,6 +145,45 @@ class StreamingTest(unittest.TestCase):
         tone = np.sin(np.arange(48000) * 2 * np.pi * 14000 / 48000)
         self.assertLess(np.max(np.abs(live_stream.decimate_48k(tone)[20:-20])), .003)
 
+    def test_44100_live_matches_polyphase_at_boundaries_and_on_quiet_audio(self):
+        from scipy.signal import resample_poly
+        rng = np.random.default_rng(73)
+        for count in list(range(60)) + [159, 160, 439, 440, 441, 442, 4409, 4410, 4411,
+                                         22050, 44099, 44100, 44101, 88200]:
+            pcm = rng.integers(-32768, 32768, count, dtype=np.int16).astype(np.float32) / 32768
+            actual = live_stream.resample_44100(pcm)
+            expected = resample_poly(pcm, 160, 441)
+            self.assertEqual(len(actual), (count * RATE + 44099) // 44100)
+            self.assertEqual(actual.dtype, np.float32)
+            np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-6)
+            # Allow at most one quantization step for platform rounding.
+            self.assertTrue(np.all(np.abs(np.rint(actual * 32768) - np.rint(expected * 32768)) <= 1))
+        for volume in (0, .0001, .6):
+            source = (volume * np.sin(np.arange(44100) * 2 * np.pi * 960 / 44100)).astype(np.float32)
+            np.testing.assert_allclose(live_stream.resample_44100(source), resample_poly(source, 160, 441),
+                                       rtol=0, atol=1e-6)
+        ultrasonic = np.sin(np.arange(44100) * 2 * np.pi * 14000 / 44100).astype(np.float32)
+        self.assertLess(np.max(np.abs(live_stream.resample_44100(ultrasonic)[20:-20])), .003)
+
+    def test_live_44100_joins_adjacent_chunks_without_scipy(self):
+        from scipy.signal import resample_poly
+        pcm = np.random.default_rng(9).integers(-32768, 32768, 44100, dtype=np.int16)
+        rows = []
+        for seq, (start, end) in enumerate(((0, 13717), (13717, 44100))):
+            path = self.session / f"part-{seq}.wav"
+            with wave.open(str(path), "wb") as dest:
+                dest.setparams((1, 2, 44100, 0, "NONE", ""))
+                dest.writeframes(pcm[start:end].astype("<i2").tobytes())
+            rows.append(dict(file=path.name, start_seconds=start / 44100, end_seconds=end / 44100,
+                             sample_rate=44100, sample_count=end-start, sha256=file_digest(path), sequence=seq))
+        expected = resample_poly(pcm.astype(np.float32) / 32768, 160, 441)
+        with patch.dict("sys.modules", {"scipy.signal": None}):
+            result, covered, bindings, overlaps = worker.window_pcm(self.session, rows, 0., 1., live=True)
+        np.testing.assert_allclose(result, expected, rtol=0, atol=1e-6)
+        self.assertTrue(covered.all())
+        self.assertEqual(overlaps, 0)
+        self.assertEqual([r["sequence"] for r in bindings], [0, 1])
+
     def test_language_prompts_and_fixed_versions(self):
         for language, prompt in [("english", "en-US"), ("hindi", "hi-IN"), ("hinglish", "auto"), ("de", "de-DE")]:
             args = {**self.args, "language_mode": language}

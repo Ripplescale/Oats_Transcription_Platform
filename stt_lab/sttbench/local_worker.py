@@ -207,6 +207,9 @@ def window_pcm(session: Path, rows: list[dict], start: float, end: float, *, liv
         if live and rate == 48000:
             from sttbench.live_stream import decimate_48k
             converted = decimate_48k(audio)
+        elif live and rate == 44100:
+            from sttbench.live_stream import resample_44100
+            converted = resample_44100(audio)
         elif rate != 16000:
             from scipy.signal import resample_poly
             converted = resample_poly(audio, 16000 // divisor, rate // divisor)

@@ -64,12 +64,16 @@ jobs:
           from pathlib import Path
           import os, subprocess, sys
           lock = Path("scripts/windows-live/windows-py312.txt").read_text().splitlines()
-          numpy = next(item for item in lock if item.startswith("numpy=="))
-          requirements = Path(os.environ["RUNNER_TEMP"]) / "oats-numpy.txt"
-          requirements.write_text(numpy+"\n")
+          filters = [item for item in lock if item.startswith(("numpy==", "scipy=="))]
+          assert len(filters) == 2
+          requirements = Path(os.environ["RUNNER_TEMP"]) / "oats-audio-tests.txt"
+          requirements.write_text("\n".join(filters)+"\n")
           subprocess.run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
                           "--only-binary=:all:", "--no-deps", "--require-hashes", "-r", requirements], check=True)
-          tests = ["busy_snapshot_never_stops_the_decoder", "stop_still_requires_a_durable_history",
+          tests = ["44100_live_matches_polyphase_at_boundaries_and_on_quiet_audio",
+                   "live_44100_joins_adjacent_chunks_without_scipy",
+                   "48khz_streaming_filter_preserves_timing_and_rejects_aliasing",
+                   "busy_snapshot_never_stops_the_decoder", "stop_still_requires_a_durable_history",
                    "windows_keeps_old_snapshot_until_reader_closes",
                    "catch_up_restores_only_the_busy_decode_thread",
                    "catch_up_is_optional_when_windows_disallows_it",
