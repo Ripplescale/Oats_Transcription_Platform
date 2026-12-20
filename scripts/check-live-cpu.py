@@ -2,6 +2,7 @@
 
 Use a single logical processor for the synthetic background work. The rest
 of the host stays available to the recorder, OS and the other test threads.
+Repeat with a small resident set and eight minutes of sustained competition.
 """
 from __future__ import annotations
 
@@ -19,7 +20,6 @@ import zlib
 
 HERE = Path(__file__).resolve()
 TOOLS = HERE.parent
-LAB = HERE.parents[1] / "stt_lab"
 
 
 def prepare():
@@ -33,9 +33,10 @@ def prepare():
           ct.c_void_p(ct.windll.kernel32.GetCurrentProcess())), flush=True)
     # Compare the normal Windows process class even if the CI agent runs
     # with a different priority. Reverse order to account for cache warming.
-    for mode in ("normal", "catch-up", "catch-up", "normal"):
+    for mode in ("normal", "catch-up", "catch-up", "normal", "constrained"):
         subprocess.run([python, "-I", "-B", HERE, mode, config, speaker, *audio], cwd=base,
-                       check=True, timeout=180, creationflags=subprocess.NORMAL_PRIORITY_CLASS)
+                       check=True, timeout=750 if mode == "constrained" else 180,
+                       creationflags=subprocess.NORMAL_PRIORITY_CLASS)
 
 
 def share_processor():
@@ -48,7 +49,8 @@ def share_processor():
     assert kernel.SetThreadAffinityMask(ct.c_void_p(kernel.GetCurrentThread()), ct.c_size_t(bit))
 
 
-def compress_generated_audio(path):
+def compress_generated_audio(path, seconds):
+    assert seconds in (60, 480)
     # Repeat compression of generated PCM in memory only. Bound both elapsed
     # time and processor count. Nothing is installed or left running.
     chunk = path.read_bytes()
@@ -60,7 +62,7 @@ def compress_generated_audio(path):
         share_processor()
         ready.wait()
         count = 0
-        while time.monotonic() - start < 60:
+        while time.monotonic() - start < seconds:
             zlib.compress(chunk, 3)
             count += 1
         totals.append(count)
@@ -76,10 +78,25 @@ def compress_generated_audio(path):
 
 def test():
     mode, config, speaker, mic, far = sys.argv[1:]
-    assert mode in ("normal", "catch-up")
-    sys.path.insert(0, str(LAB))
+    assert mode in ("normal", "catch-up", "constrained")
+    limited = mode == "constrained"
+    enabled = mode != "normal"
+    duration = 600 if limited else 90
+    pressure = 480 if limited else 60
+    # Use the installed code from the verified ZIP, including its priority policy.
+    runtime = Path(config).resolve(strict=True)
+    lab = Path(json.loads(runtime.read_text(encoding="utf-8-sig"))["worker_script"]).resolve(strict=True).parent
+    assert lab.is_relative_to(runtime.parent)
+    sys.path.insert(0, str(lab))
     from sttbench import live_stream
+    assert Path(live_stream.__file__).resolve() == lab / "sttbench/live_stream.py"
     kernel = ct.windll.kernel32
+    if limited:
+        # Limit this worker's resident pages without changing the CPU affinity of
+        # the rest of the process, allocating filler memory or modifying the host.
+        process = ct.c_void_p(kernel.GetCurrentProcess())
+        assert kernel.SetProcessWorkingSetSizeEx(process, ct.c_size_t(2**20), ct.c_size_t(192 * 2**20), 4)
+        print("Live trial", json.dumps(dict(working_set_limit_mib=192, competition_s=pressure)), flush=True)
     thread = ct.c_void_p(kernel.GetCurrentThread())
     def settings():
         process = ct.c_void_p(kernel.GetCurrentProcess())
@@ -95,9 +112,11 @@ def test():
         assert kernel.GetThreadPriority(thread) == 1, settings()
     assert kernel.GetThreadPriority(thread) == 0, settings()
     script = TOOLS / "qualify-live-call.py"
-    sys.argv = [str(script), "--lab", str(LAB), "--config", config, "--callhome", speaker,
+    sys.argv = [str(script), "--config", config, "--callhome", speaker,
                 "--microphone", mic, "--system", far, "--marks", str(Path(mic).parent),
-                "--pace", "--repeats", "9"]
+                "--pace", "--repeats", str(duration // 10)]
+    if limited:
+        sys.argv.extend(["--trace", "--require-live"])
     hint = live_stream.catch_up
     counters = dict(mode=mode, packets=0, late=0, helped=0)
     comparison = None
@@ -108,16 +127,16 @@ def test():
         assert kernel.GetThreadPriority(thread) == 0, ("before", settings(), counters)
         if counters["packets"] == 9:
             # The model and both streams have started. Constrain just the
-            # recognition thread and compare the same 60s of competition.
+            # recognition thread for the timed background workload.
             share_processor()
             print("Pinned thread settings", settings(), flush=True)
-            comparison = subprocess.Popen([sys.executable, "-I", "-B", HERE, "compress", mic],
+            comparison = subprocess.Popen([sys.executable, "-I", "-B", HERE, "compress", mic, str(pressure)],
                                           creationflags=subprocess.NORMAL_PRIORITY_CLASS)
         counters["packets"] += 1
         counters["late"] += int(late)
-        with hint(late and mode == "catch-up"):
+        with hint(late and enabled):
             level = kernel.GetThreadPriority(thread)
-            assert level == int(late and mode == "catch-up"), ("during", level, late, settings(), counters)
+            assert level == int(late and enabled), ("during", level, late, settings(), counters)
             counters["helped"] += level
             yield
         assert kernel.GetThreadPriority(thread) == 0, ("after", settings(), counters)
@@ -128,9 +147,10 @@ def test():
         runpy.run_path(str(script), run_name="__main__")
     finally:
         if comparison is not None:
-            assert comparison.wait(timeout=70) == 0
+            assert comparison.wait(timeout=pressure + 10) == 0
     assert comparison is not None
-    assert counters["packets"] == 90 and kernel.GetThreadPriority(thread) == 0
+    assert counters["packets"] == duration and kernel.GetThreadPriority(thread) == 0
+    assert counters["helped"] == (counters["late"] if enabled else 0)
     print("Scheduling test", json.dumps(counters), flush=True)
 
 
@@ -140,6 +160,6 @@ if __name__ == "__main__":
     if len(sys.argv) == 1:
         prepare()
     elif sys.argv[1] == "compress":
-        compress_generated_audio(Path(sys.argv[2]))
+        compress_generated_audio(Path(sys.argv[2]), int(sys.argv[3]))
     else:
         test()
