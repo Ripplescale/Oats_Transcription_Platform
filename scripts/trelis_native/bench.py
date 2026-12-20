@@ -122,6 +122,38 @@ def reference(path):
     return infer
 
 
+def worker_runner(root, path, clips, mode):
+    """Use the real Oats configuration, verification, cache, and WAV decoder offline."""
+    from sttbench.local_worker import job_model
+    from sttbench.runtime.api import warmup, transcribe
+
+    options = dict(backend="mlx", device="gpu", mlx_schedule=mode, num_beams=1,
+                   artifact_path=str(path))
+    config = {"registry_path": str(HERE.parents[1]/"stt_lab"/"models.json"),
+              "models": {"trelis": options}}
+    specs = {language: job_model(config, {"profile": "trelis-auto", "language_mode": language})
+             for language in ("english", "hindi", "hinglish")}
+    spec, runtime = specs["hinglish"]
+    result = warmup(spec, runtime, should_continue=lambda: True)
+    if result["status"] != "ok":
+        raise RuntimeError(result["error"])
+    files = {(clip["pcm_sha256"], clip["language"]): root/f"{i}.wav"
+             for i, clip in enumerate(clips)}
+
+    def infer(raw, language):
+        spec, runtime = specs[language]
+        result = transcribe(spec, files[digest(raw), language], runtime, should_continue=lambda: True)
+        if result["status"] != "ok":
+            raise RuntimeError(result["error"])
+        if not result["provenance"]["model_reused"] or result["decoding_diagnostics"]["token_cap_reached"]:
+            raise RuntimeError("Cold reload or truncated transcript in Oats worker")
+        return result["text"]
+
+    # The shipping worker schedules two tracks one after the other.
+    infer.batch = lambda windows, language: [infer(data, language) for data in windows]
+    return infer
+
+
 def bench(root, mode):
     from tokenizers.decoders import ByteLevel
     from sttbench.local_worker import disable_network
@@ -142,7 +174,10 @@ def bench(root, mode):
         infer = ct2_runner(root, path, tokens)
     else:
         import trelis_mlx_probe as mlx
-        infer = mlx.load(path, mode)
+        if mode.startswith("worker_"):
+            infer = worker_runner(root, path, clips, mode.removeprefix("worker_"))
+        else:
+            infer = mlx.load(path, mode)
     meta = dict(mode=mode, revision=REVISION, host=platform.system(), arch=platform.machine(),
                 load_s=round(time.perf_counter()-start, 3), loaded=memory())
     print("LOAD", json.dumps(meta), flush=True)
@@ -172,7 +207,7 @@ def bench(root, mode):
         print("WARMUP" if not rows else "SAMPLE", json.dumps(row), flush=True)
         rows.append(row)
     meta.update(warmup=rows[0], samples=rows[1:])
-    # Time genuinely simultaneous inputs and check them against separate runs.
+    # Time both tracks within a call window and compare them with individual decodes.
     if mode != "ref":
         pairs = []
         for i, j in [(0, 1), (2, 4), (7, 8)]:
@@ -183,9 +218,12 @@ def bench(root, mode):
             output = infer.batch(windows, clips[i]["language"])
             if len(output) != 2:
                 raise RuntimeError("Lost a track")
-            if any(len(seq) >= 440 and seq[-1] != 50257 for seq in output):
-                raise RuntimeError("Incomplete paired output")
-            texts = [decoder.decode([vocab[t] for t in seq if t < 50257]).strip() for seq in output]
+            if mode.startswith("worker_"):
+                texts = output
+            else:
+                if any(len(seq) >= 440 and seq[-1] != 50257 for seq in output):
+                    raise RuntimeError("Incomplete paired output")
+                texts = [decoder.decode([vocab[t] for t in seq if t < 50257]).strip() for seq in output]
             duration = time.perf_counter()-start
             pair = dict(indices=[i, j], seconds=round(duration, 3),
                         edits=[public["edits"](clips[k]["reference"], text)[0]
@@ -193,7 +231,11 @@ def bench(root, mode):
                         text_hashes=[digest(text.encode()) for text in texts], **memory())
             if mode != "ct2":
                 pair["allocator"] = mlx.memory()
-            pair["token_counts"] = [len(seq) for seq in output]
+            if mode.startswith("worker_"):
+                pair["strategy"] = "sequential_oats"
+            else:
+                pair["strategy"] = "batch"
+                pair["token_counts"] = [len(seq) for seq in output]
             pairs.append(pair)
             print("PAIR", json.dumps(pair), flush=True)
         meta["pairs"] = pairs

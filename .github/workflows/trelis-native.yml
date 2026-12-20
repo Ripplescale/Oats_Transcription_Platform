@@ -90,9 +90,9 @@ jobs:
           HF_HUB_OFFLINE: '1'
         run: |
           status=0
-          modes="q8 decoder_q8 fp16 pipeline compact"
+          modes="q8 decoder_q8 fp16 pipeline compact worker_compact"
           if [[ "${{ contains(github.event.head_commit.message, '[apple probe]') }}" == true ]]; then
-            modes="pipeline compact q8"
+            modes="worker_compact worker_pipeline worker_q8"
           fi
           for mode in $modes; do
             python -I -B scripts/trelis_native/bench.py "$mode" || status=1
