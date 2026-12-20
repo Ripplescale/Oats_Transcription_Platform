@@ -87,13 +87,18 @@ def ct2_runner(root, path, tokens):
     if model.compute_type != "int8_float32" or model.n_mels != 128:
         raise ValueError("CPU changed the requested precision or feature count")
     print("CT2", ct.__version__, model.compute_type, flush=True)
-    def infer(raw, language):
+    def batch(windows, language):
         prompt = get_prompt(tokens, language)
-        mel = direct._features(features, raw)
-        out = model.generate(ct.StorageView.from_array(mel), [prompt], beam_size=1, sampling_topk=1,
-                             max_length=len(prompt)+440, suppress_blank=True,
-                             suppress_tokens=config["suppress_tokens"])[0]
-        return list(out.sequences_ids[0])
+        mel = np.concatenate([direct._features(features, raw) for raw in windows])
+        out = model.generate(ct.StorageView.from_array(mel), [prompt] * len(windows),
+                             beam_size=1, sampling_topk=1, max_length=len(prompt)+440,
+                             suppress_blank=True, suppress_tokens=config["suppress_tokens"])
+        return [list(item.sequences_ids[0]) for item in out]
+
+    def infer(raw, language):
+        return batch([raw], language)[0]
+
+    infer.batch = batch
     return infer
 
 
@@ -165,6 +170,28 @@ def bench(root, mode):
         print("WARMUP" if not rows else "SAMPLE", json.dumps(row), flush=True)
         rows.append(row)
     meta.update(warmup=rows[0], samples=rows[1:])
+    # Time genuinely simultaneous inputs and check them against separate runs.
+    if mode != "ref":
+        pairs = []
+        for i, j in [(0, 1), (2, 4), (7, 8)]:
+            windows = [pcm(root/f"{k}.wav", clips[k]["pcm_sha256"]) for k in (i, j)]
+            assert clips[i]["language"] == clips[j]["language"]
+            assert clips[i]["seconds"] == clips[j]["seconds"] == 10
+            start = time.perf_counter()
+            output = infer.batch(windows, clips[i]["language"])
+            if len(output) != 2:
+                raise RuntimeError("Lost a track")
+            texts = [decoder.decode([vocab[t] for t in seq if t < 50257]).strip() for seq in output]
+            duration = time.perf_counter()-start
+            pair = dict(indices=[i, j], seconds=round(duration, 3),
+                        edits=[public["edits"](clips[k]["reference"], text)[0]
+                               for k, text in zip((i,j), texts)],
+                        text_hashes=[digest(text.encode()) for text in texts], **memory())
+            if mode != "ct2":
+                pair["allocator"] = mlx.memory()
+            pairs.append(pair)
+            print("PAIR", json.dumps(pair), flush=True)
+        meta["pairs"] = pairs
     total = round(sum(r["seconds"] for r in rows[1:]), 3)
     print("TOTAL", mode, "seconds", total, "edits", sum(r["errors"] for r in rows[1:]),
           "words", sum(r["words"] for r in rows[1:]), "peak", memory(), flush=True)

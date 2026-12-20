@@ -2,7 +2,10 @@
 import csv
 import io
 import tarfile
+import platform
+import struct
 import subprocess
+from urllib.parse import urlencode
 import hashlib
 import json
 import os
@@ -41,34 +44,57 @@ def fixtures(root):
     import imageio_ffmpeg
     # Keep the original checksums, licensing, decoder and text normalization.
     public = runpy.run_path(str(HERE.parent / "qualify-live-english.py"))
-    load = public["load_fixtures"]
+    def digest(data):
+        return hashlib.sha256(data).hexdigest()
     ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
-    en = load(ffmpeg)
-    url = public["ROOT"].replace("en_us", "hi_in")
+    en, hi = {}, {}
     read_url = public["read_url"]
-    refs = {row[1]: row for row in csv.reader(read_url(url+"test.tsv").decode("utf-8").splitlines(),
-            delimiter="\t", quoting=csv.QUOTE_NONE) if len(row) >= 4}
-    prefix = read_url(url+"audio/test.tar.gz", 4_000_000, partial=True)
-    needed = {entry[1]: entry for entry in HINDI}
-    hi = {}
-    with tarfile.open(mode="r|gz", fileobj=io.BytesIO(prefix)) as archive:
-        for item in archive:
-            name = Path(item.name).name
-            if name not in needed or not item.isfile() or item.size > 1_000_000:
-                continue
-            key, _, audio_digest, ref_digest = needed.pop(name)
-            data = archive.extractfile(item).read()
-            text = refs[name][3]
-            if (str(key) != refs[name][0] or hashlib.sha256(data).hexdigest() != audio_digest
-                    or hashlib.sha256(text.encode()).hexdigest() != ref_digest):
-                raise ValueError("Public Hindi reference changed")
-            pcm = subprocess.run([ffmpeg, "-nostdin", "-loglevel", "error", "-protocol_whitelist",
-                                  "pipe", "-i", "pipe:0", "-ar", "16000", "-ac", "1", "-f",
-                                  "s16le", "pipe:1"], input=data, capture_output=True,
-                                 check=True, timeout=20).stdout
-            hi["hi_in/"+str(key)] = (text, np.frombuffer(pcm, dtype="<i2").astype(np.float32)/32768)
-            if not needed:
-                break
+
+    def checked(record, data, text):
+        if digest(data) != record[2] or digest(text.encode()) != record[3]:
+            raise ValueError("Public reference changed")
+        if data.startswith(b"RIFF"):
+            # These pinned files are mono float32 16 kHz. FFmpeg rounds
+            # half samples differently on ARM. Specify one rounding policy.
+            if (data[50:54] != b"data" or struct.unpack_from("<HHI", data, 20) != (3, 1, 16000)
+                    or struct.unpack_from("<I", data, 54)[0] != len(data)-58):
+                raise ValueError("Unexpected FLEURS WAV layout")
+            samples = np.frombuffer(data, dtype="<f4", offset=58)
+            return text, np.clip(samples, -1, 32767/32768)
+        # The four Common Voice MP3s use a fixed-point decoder on every host.
+        pcm = subprocess.run([ffmpeg, "-nostdin", "-loglevel", "error", "-cpuflags", "0",
+                              "-protocol_whitelist", "pipe", "-flags", "+bitexact", "-c:a", "mp3",
+                              "-i", "pipe:0", "-ac", "1", "-af", "aresample=16000:tsf=s16p",
+                              "-f", "s16le", "pipe:1"], input=data, capture_output=True,
+                             check=True, timeout=20).stdout
+        return text, np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768
+
+    for lang, entries, result in [("en_us", public["FLEURS"], en), ("hi_in", HINDI, hi)]:
+        url = public["ROOT"].replace("en_us", lang)
+        refs = {row[1]: row for row in csv.reader(read_url(url+"test.tsv").decode().splitlines(),
+                delimiter="\t", quoting=csv.QUOTE_NONE) if len(row) >= 4}
+        prefix = read_url(url+"audio/test.tar.gz", 4_000_000, partial=True)
+        needed = {entry[1]: entry for entry in entries}
+        with tarfile.open(mode="r|gz", fileobj=io.BytesIO(prefix)) as archive:
+            for item in archive:
+                name = Path(item.name).name
+                if name not in needed or not item.isfile() or item.size > 1_000_000:
+                    continue
+                entry = needed.pop(name)
+                key = str(entry[0])
+                if key != refs[name][0]:
+                    raise ValueError("FLEURS index changed")
+                result[lang+"/"+key] = checked(entry, archive.extractfile(item).read(), refs[name][3])
+                if not needed:
+                    break
+    query = urlencode({"dataset": public["INDIAN"], "config": "default", "split": "train"})
+    rows = json.loads(read_url(public["VIEWER"]+query, 4_000_000))["rows"]
+    by_id = {row["row_idx"]: row["row"] for row in rows}
+    for entry in public["COMMON_VOICE"]:
+        row = by_id[entry[1]]
+        audio = row["audio"]
+        source = next((x for x in audio if "wav" in x["type"]), audio[0])["src"]
+        en["cv_india/"+str(entry[0])] = checked(entry, read_url(source), row["sentence"])
     if len(en) != 7 or len(hi) != 2:
         raise ValueError("Incomplete public test set")
     # The first two ten-second clips are used
@@ -99,14 +125,20 @@ def fixtures(root):
 
 
 def convert(root):
+    import torch
+    torch.set_num_threads(1)
+    torch.set_num_interop_threads(1)
     import ctranslate2
     from transformers import AutoTokenizer
     path = root / "models" / "trelis" / REVISION
     tok = AutoTokenizer.from_pretrained(str(path), local_files_only=True, trust_remote_code=False)
     if tok.encode("<|mixedcode|>", add_special_tokens=False) != [51866]:
         raise ValueError("Custom prompt mismatch")
-    conv = ctranslate2.converters.TransformersConverter(str(path), load_as_float16=True,
-                                                       trust_remote_code=False)
+    # The Intel Mac PyTorch build faults while converting the initial shard
+    # directly to half precision. Retain the source precision on that host.
+    intel_mac = sys.platform == "darwin" and platform.machine() == "x86_64"
+    conv = ctranslate2.converters.TransformersConverter(
+        str(path), load_as_float16=not intel_mac, trust_remote_code=False)
     conv.convert(str(root / "ct2"), quantization="int8_float32")
     print("Converted the same Trelis checkpoint, no second recognizer")
 

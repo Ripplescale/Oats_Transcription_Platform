@@ -76,12 +76,14 @@ jobs:
       - name: Convert for CPU in a separate environment
         if: matrix.test == 'ct2'
         env:
+          OMP_NUM_THREADS: '1'
+          MKL_NUM_THREADS: '1'
           HF_HUB_OFFLINE: '1'
         shell: bash
         run: |
           py=conversion/bin/python
           if [[ "$RUNNER_OS" == Windows ]]; then py=conversion/Scripts/python.exe; fi
-          "$py" -I -B scripts/trelis_native/prepare.py convert
+          "$py" -I -B -X faulthandler scripts/trelis_native/prepare.py convert
       - name: Run reference or native CPU
         if: matrix.test != 'mlx'
         env:

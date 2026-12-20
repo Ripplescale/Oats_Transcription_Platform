@@ -62,7 +62,7 @@ def _weights(mx, root, mode):
                 value = mx.contiguous(value.transpose(0, 2, 1))
             if value.ndim == 2 and ".layers." in name and (
                     mode == "q8" or (mode == "decoder_q8" and name.startswith("decoder."))):
-                value = mx.quantize(value, group_size=64, bits=8)
+                value = tuple(mx.quantize(value, group_size=64, bits=8))
             mx.eval(value)
             weights[name] = value
     return weights
@@ -117,7 +117,7 @@ def load(model_path: Path, mode: str):
 
     def attention(x, name, source, cache=None, cross=False):
         def heads(tensor):
-            return tensor.reshape(1, -1, 20, 64).transpose(0, 2, 1, 3)
+            return tensor.reshape(tensor.shape[0], -1, 20, 64).transpose(0, 2, 1, 3)
 
         q = heads(linear(x, name + ".q_proj"))
         if cross and name in cache:
@@ -134,7 +134,7 @@ def load(model_path: Path, mode: str):
         causal = cache is not None and not cross and q.shape[2] > 1
         y = mx.fast.scaled_dot_product_attention(q, k, v, scale=0.125,
                                                 mask="causal" if causal else None)
-        return linear(y.transpose(0, 2, 1, 3).reshape(1, -1, 1280), name + ".out_proj")
+        return linear(y.transpose(0, 2, 1, 3).reshape(x.shape[0], -1, 1280), name + ".out_proj")
 
     def stack(x, side, audio=None, cache=None):
         for i in range(config[side + "_layers"]):
@@ -148,36 +148,47 @@ def load(model_path: Path, mode: str):
             x = x + linear(nn.gelu(linear(state, layer + "fc1")), layer + "fc2")
         return norm(x, side + ".layer_norm")
 
-    def decode(raw_pcm_16k_bytes: bytes, language: str, max_tokens: int = 440) -> list[int]:
+    def batch(windows, language, max_tokens=440):
+        """Two tracks may share the weight reads, never their attention state."""
+        if not 1 <= len(windows) <= 2:
+            raise ValueError("Expected a single window or a two-track pair")
         prompt = prompts[language]
         if not 1 <= max_tokens <= config["max_target_positions"] - len(prompt):
             raise ValueError("Invalid generation limit")
-        mel = _features(frontend, raw_pcm_16k_bytes).transpose(0, 2, 1)
+        mel = np.concatenate([_features(frontend, raw) for raw in windows]).transpose(0, 2, 1)
         x = mx.array(np.ascontiguousarray(mel), dtype=mx.float16)
         for stride in (1, 2):
             base = f"encoder.conv{stride}"
             x = mx.conv1d(x, weights[base + ".weight"], stride=stride, padding=1)
             x = nn.gelu(x + weights[base + ".bias"])
         audio = stack(x + weights["encoder.embed_positions.weight"], "encoder")
-        # Each window gets a new per-layer self and cross attention cache.
-        generated, cache = [], {}
-        next_ids, offset = prompt, 0
-        for _ in range(max_tokens):
-            position = weights["decoder.embed_positions.weight"][offset:offset + len(next_ids)]
-            hidden = embedding[mx.array([next_ids], dtype=mx.int32)] + position
-            state = stack(hidden, "decoder", audio, cache)
-            scores = (state[0, -1:] @ embedding.T)[0].astype(mx.float32)
-            scores = scores + (mask if generated else first_mask)
-            token = mx.argmax(scores)
-            selected = scores[token]
-            mx.eval(token, selected)
-            if not np.isfinite(selected.item()):
-                raise RuntimeError("Non-finite Trelis token score")
-            generated.append(int(token.item()))
-            if generated[-1] == generation["eos_token_id"]:
+        cache = {}
+        generated = [[] for _ in windows]
+        eos = generation["eos_token_id"]
+        ids = mx.array([prompt] * len(windows), dtype=mx.int32)
+        offset = 0
+        for step in range(max_tokens):
+            width = ids.shape[1]
+            position = weights["decoder.embed_positions.weight"][offset:offset + width]
+            state = stack(embedding[ids] + position, "decoder", audio, cache)
+            scores = (state[:, -1, :] @ embedding.T).astype(mx.float32)
+            scores = scores + (mask if step else first_mask)
+            ids = mx.argmax(scores, axis=1, keepdims=True)
+            finite = mx.isfinite(mx.max(scores, axis=1))
+            mx.eval(ids, finite)
+            for seq, row, valid in zip(generated, ids.tolist(), finite.tolist()):
+                if seq and seq[-1] == eos:
+                    continue
+                if not valid:
+                    raise RuntimeError("Non-finite Trelis token score")
+                seq.append(row[0])
+            if all(seq[-1] == eos for seq in generated):
                 break
-            offset += len(next_ids)
-            next_ids = generated[-1:]
+            offset += width
         return generated
 
+    def decode(raw_pcm_16k_bytes: bytes, language: str, max_tokens: int = 440) -> list[int]:
+        return batch([raw_pcm_16k_bytes], language, max_tokens)[0]
+
+    decode.batch = batch
     return decode
