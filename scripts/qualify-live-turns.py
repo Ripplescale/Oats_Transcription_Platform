@@ -116,9 +116,30 @@ def replay(runtime, speaker, folder, clips, quality, rate):
     first, matching, lag, submission = {}, {}, [], []
     turns_by_tag = {t["label"]:t for t in turns}
     assert len(turns_by_tag) == 7
-    def owners(row):
+    # A saved row can start in the previous clip's trailing silence.
+    # Use time and input energy only. Never use the expected words to pick
+    # an owner, and leave genuinely mixed rows out of per-clip scoring.
+    def overlaps_row(row):
         return [t for t in turns if row["source_track"] == t["track"] and
                 row["start_seconds"] < t["stop"] and row["end_seconds"] > t["begin"]]
+
+    def owners(row):
+        possible = overlaps_row(row)
+        if len(possible) < 2:
+            return possible
+
+        def energy(turn):
+            signal = clips[turn["label"]][1]
+            begin = max(0, round((row["start_seconds"] - turn["begin"]) * 16000))
+            end = min(len(signal), round((row["end_seconds"] - turn["begin"]) * 16000))
+            portion = signal[begin:end]
+            return float((portion * portion).sum(dtype="float64"))
+        power = [energy(t) for t in possible]
+        peak = max(power)
+        if peak > 0 and peak >= .95 * sum(power):
+            return [possible[power.index(peak)]]
+        return possible
+
     def check(rows, now):
         for row in rows:
             words = normalized(row["text"])
@@ -187,7 +208,8 @@ def replay(runtime, speaker, folder, clips, quality, rate):
     check(result["segments"],elapsed)
     text = {tag:[] for tag in turns_by_tag}
     costs = {}
-    remote, numbered, extras = 0,0,0
+    remote, numbered, extras = 0, 0, 0
+    boundaries = []
     for track in TRACKS:
         cursor = 0
         all_words = []
@@ -203,6 +225,10 @@ def replay(runtime, speaker, folder, clips, quality, rate):
                 numbered += int(bool(row.get("live_speakers",{}).get("slots")))
             all_words.append(row["text"])
             owners_list = owners(row)
+            if len(overlaps_row(row)) > 1 or len(owners_list) != 1:
+                boundaries.append(dict(track=track, begin=row["start_seconds"], stop=row["end_seconds"],
+                                       candidates=len(overlaps_row(row)), count=len(normalized(row["text"])),
+                                       owner=owners_list[0]["label"] if len(owners_list)==1 else None))
             if len(owners_list) != 1:
                 extras += 1
             else:
@@ -221,7 +247,7 @@ def replay(runtime, speaker, folder, clips, quality, rate):
                                  final_edits=errors,words=count))
     report=dict(platform=os.environ["PLATFORM"], source_rate=rate, duration=TOTAL, channel_seconds=[TOTAL,TOTAL],
                 two_track_overlap_s=overlaps,remote_phrases=remote,numbered=numbered,
-                unassigned_text_rows=extras,aligned_counts=costs,clips=clips_report,
+                unassigned_text_rows=extras, boundaries=boundaries, aligned_counts=costs, clips=clips_report,
                 submission_delay_max_s=round(max(submission),3),
                 finish_s=round(elapsed - TOTAL,3),first_text_count=len(first),matches=len(matching),
                 first_text_median_s=round(statistics.median(first.values()),3) if first else None,
@@ -230,8 +256,7 @@ def replay(runtime, speaker, folder, clips, quality, rate):
                 first_matching_worst_s=max(matching.values()) if matching else None,
                 last_packet_lag_max_s=round(max(lag[-10:]),3) if lag else None)
     print("Timed public speech",json.dumps(report),flush=True)
-    if not remote or not numbered or len(first) != 7 or elapsed > TOTAL + 4 or not lag:
-        raise RuntimeError("Review the timed public speech check")
+    return bool(remote and numbered and len(first) == 7 and elapsed <= TOTAL + 4 and lag)
 
 
 def main(runtime, speaker, ffmpeg):
@@ -244,8 +269,9 @@ def main(runtime, speaker, ffmpeg):
     local_worker.disable_network()
     with tempfile.TemporaryDirectory(prefix="oats-public-clips-") as directory:
         root = Path(directory).resolve()
-        for rate in (48000, 44100):
-            replay(runtime, speaker, root, clips, quality, rate)
+        passed = [replay(runtime, speaker, root, clips, quality, rate) for rate in (48000, 44100)]
+        if not all(passed):
+            raise RuntimeError("Review the timed public speech check")
 
 
 if __name__ == "__main__":

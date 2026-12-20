@@ -1,0 +1,53 @@
+name: Repeat Intel Mac starts during spreadsheet and slide work
+on:
+  push:
+    branches: [codex/oats-mac-low-memory]
+    paths:
+      - '.github/workflows/repeat-intel-calls.yml'
+      - 'scripts/repeat-intel-calls.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  intel:
+    if: github.ref == 'refs/heads/codex/oats-mac-low-memory'
+    runs-on: macos-15-intel
+    timeout-minutes: 28
+    env:
+      PLATFORM: x86_64
+      NEXT_TELEMETRY_DISABLED: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Check the downloaded test package and revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -I -B scripts/recorder-check/download.py
+      - name: Build the recorder using the production code from the capture tests
+        shell: python
+        run: |
+          import os, pathlib, shutil, subprocess
+          root = pathlib.Path("frontend/src-tauri/capture-core-tests")
+          examples = root / "examples"
+          examples.mkdir(exist_ok=True)
+          shutil.copyfile("scripts/recorder-check/generated_capture.rs", examples / "generated_capture.rs")
+          target = pathlib.Path(os.environ["RUNNER_TEMP"]).resolve() / "oats-recorder-build"
+          subprocess.run(["cargo", "build", "--release", "--locked", "--manifest-path", root / "Cargo.toml",
+                          "--target-dir", target, "--example", "generated_capture"], check=True)
+      - name: Install the transcript test dependencies
+        run: |
+          npm install --global pnpm@9.15.9 --ignore-scripts --no-audit --no-fund
+          pnpm --dir frontend install --frozen-lockfile
+      - name: Check three starts with both generated document tasks
+        run: python -I -B scripts/repeat-intel-calls.py
