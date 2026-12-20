@@ -7,7 +7,6 @@ archived metadata, never speech, timed words or input to the recognizer.
 """
 from __future__ import annotations
 
-from collections import deque
 import contextlib
 import ctypes as ct
 import hashlib
@@ -23,7 +22,7 @@ import threading
 HERE = Path(__file__).resolve()
 TOOLS = HERE.parent
 SECONDS = 90
-MODES = ["shipped", "after", "reuse", "reuse-follow"]
+MODES = ["shipped", "follow", "decoding", "step"]
 SHARED = os.environ.get("OATS_SPEAKER_CORE") == "shared"
 
 
@@ -74,8 +73,6 @@ def launcher():
         assert speech["speaker_estimates"] == "available" and timing["steps"] == SECONDS
         assert timing["mode"] == mode and timing["hints"] >= timing["late"]
         assert timing["shared"] == SHARED and timing["resets"] >= SECONDS-1
-        if mode.startswith("reuse"):
-            assert timing["reused"] > 0
         assert speech["measured_word_count"] == words["timed"] == SECONDS-10
         keys = ("word_start_to_worker_p50", "word_start_to_worker_p95", "remote_segments",
                 "lag_after_10s_p95", "lag_final_10s_p95", "finish_s", "first_partial_s", "first_live_label_s")
@@ -151,35 +148,14 @@ def worker():
     previous_late = False
     history = prior_rows()
     until = 0.
-    handoff = None
-    queue = deque(maxlen=3)
-    lock = threading.Lock()
     main_id = threading.get_ident()
+    current = 0.
     audio = app.window_pcm
-    send = MeetingSpeakers.offer
-
-    def on_tracks(instance, rows, end, final):
-        nonlocal handoff
-        if mode=="shipped" or (final and end <= stats["steps"]):
-            send(instance, rows, end, final)
-        elif final or end > stats["steps"]:
-            handoff = (instance, rows, end, final)
 
     def sound(session, rows, start, end, **kwargs):
         before = time.perf_counter()
-        is_speaker = threading.get_ident() != main_id
-        reuse = mode.startswith("reuse")
-        if is_speaker and reuse:
-            with lock:
-                for first,last,block in queue:
-                    if start==first and end==last:
-                        stats["reused"] += 1
-                        return block
         value = audio(session, rows, start, end, **kwargs)
-        stats["speaker_wav_s" if is_speaker else "main_wav_s"] += time.perf_counter()-before
-        if reuse and not is_speaker and handoff is not None and rows is handoff[1]:
-            with lock:
-                queue.append((start,end,value))
+        stats["speaker_wav_s" if threading.get_ident() != main_id else "main_wav_s"] += time.perf_counter()-before
         return value
 
     def restore():
@@ -187,8 +163,9 @@ def worker():
         stats["resets"] += 1
 
     def snapshot(session,cache):
+        nonlocal current
         restore()
-        start = time.perf_counter()
+        current = start = time.perf_counter()
         value = read(session,cache)
         stats["journal_s"] += time.perf_counter()-start
         return value
@@ -200,7 +177,7 @@ def worker():
 
     @contextlib.contextmanager
     def schedule(late):
-        nonlocal busy, previous_late, until, handoff
+        nonlocal busy, previous_late, until
         previous_late = late
         if stats["steps"]==9:
             share()
@@ -210,7 +187,10 @@ def worker():
         stats["late"] += int(late)
         if late:
             until = time.perf_counter() + 4.
-        active = late or (mode=="reuse-follow" and time.perf_counter()<until)
+        now = time.perf_counter()
+        if mode == "step" and now - current >= .6:
+            until = now + 4.
+        active = late or (mode != "shipped" and now < until)
         with original(active):
             level = kernel.GetThreadPriority(thread)
             assert level == int(active)
@@ -222,12 +202,9 @@ def worker():
             if level:
                 stats["protected_s"] += elapsed
         restore()
-        if handoff is not None:
-            instance,rows,end,final = handoff
-            handoff = None
-            # The test tracks advance in exact one-second steps. Keep
-            # the speaker pass aligned with the processed audio.
-            send(instance,rows,min(end,stats["steps"]),final and end<=stats["steps"])
+        if ((mode == "decoding" and elapsed >= .6)
+                or (mode == "step" and time.perf_counter() - current >= .6)):
+            until = time.perf_counter() + 4.
 
     def publish(path,payload):
         is_status = path.name=="status.json"
@@ -247,7 +224,6 @@ def worker():
         return result
 
     app.window_pcm = sound
-    MeetingSpeakers.offer = on_tracks
     app.journal_snapshot = snapshot
     app.write_json = publish
     live_stream.catch_up = schedule
