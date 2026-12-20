@@ -1,6 +1,9 @@
 #[path = "../../src/audio/durable_capture.rs"]
 pub mod durable_capture;
 #[cfg(all(test, windows))]
+#[path = "../../src/trelis_signin.rs"]
+mod trelis_signin;
+#[cfg(all(test, windows))]
 #[path = "../../src/audio/call_window.rs"]
 mod call_window;
 // Compile the production state machine too, substituting only the opaque
@@ -57,6 +60,23 @@ mod local_worker_policy;
 #[cfg(test)]
 #[path = "../../src/local_worker_process.rs"]
 mod local_worker_process;
+#[cfg(all(test, windows))]
+mod prewarm_helpers {
+    use super::local_worker_policy::{self as worker_policy, WorkerKind};
+    use serde_json::Value;
+    use std::{fs, path::Path, process::{Command, Stdio}};
+    include!(concat!(env!("OUT_DIR"), "/prewarm_helpers.rs"));
+    pub(super) fn read_config(path: &Path) -> Result<Value, String> { read(path) }
+    pub(super) fn command(kind: WorkerKind, config: &Value, path: &Path, model: Option<&str>) -> Result<Command, String> {
+        worker_command(kind, config, path, model)
+    }
+}
+#[cfg(all(test, windows))]
+use {local_worker_policy::{self as worker_policy, WorkerKind}, local_worker_process::WorkerProcess,
+    prewarm_helpers::{read_config as read, command as worker_command}};
+#[cfg(all(test, windows))]
+#[path = "../../src/meeting_model_prewarm.rs"]
+mod meeting_model_prewarm;
 #[cfg(all(test, windows))]
 #[path = "../../src/dictation/windows.rs"]
 mod dictation_windows;

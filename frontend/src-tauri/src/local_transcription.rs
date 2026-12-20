@@ -321,22 +321,56 @@ fn worker_activity(children: &mut WorkerChildren) -> Result<WorkerActivity, std:
 }
 
 #[cfg(windows)]
+pub(crate) fn supports_meeting_preload() -> bool {
+    config_path().and_then(|path| read(&path))
+        .is_ok_and(|config| meeting_model_prewarm::supports(&config))
+}
+
+#[cfg(windows)]
 pub(crate) fn start_meeting_model_prewarm() {
-    tauri::async_runtime::spawn_blocking(|| {
-        let result = (|| -> Result<(), String> {
-            let Some(startup) = meeting_model_prewarm::Startup::prepare(&config_path()?)? else { return Ok(()); };
-            let _update_start = crate::updates::start_lease()?;
-            let Ok(mut children) = CHILDREN.try_lock() else { return Ok(()); };
-            if crate::audio::recording_commands::recovery_restart_requested() || crate::dictation::is_busy()
-                || combined_worker_activity(&mut children).map_err(|error| error.to_string())?.any_live() {
-                return Ok(());
-            }
-            prepare_model_working_directory(&startup.config, "trelis")?;
-            crate::dictation::release_idle_model();
-            startup.spawn()
-        })();
-        if let Err(error) = result { log::debug!("Meeting model preload: {error}"); }
+    // Preserve the original one-shot preload for ordinary foreground launches.
+    tauri::async_runtime::spawn_blocking(prepare_meeting_model);
+    tauri::async_runtime::spawn(async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            if meeting_model_prewarm::closing() { break; }
+            let _ = tauri::async_runtime::spawn_blocking(|| {
+                if crate::trelis_signin::enabled()
+                    && !crate::audio::recording_commands::capture_in_progress()
+                    && !crate::dictation::is_busy()
+                    && !meeting_model_pending()
+                    && update_work_active() == Ok(false)
+                {
+                    prepare_meeting_model();
+                }
+            }).await;
+        }
     });
+}
+
+#[cfg(windows)]
+pub(crate) fn meeting_model_pending() -> bool {
+    meeting_model_prewarm::pending()
+}
+
+#[cfg(windows)]
+pub(crate) fn prepare_meeting_model() {
+    static PREPARING: Mutex<()> = Mutex::new(());
+    let Ok(_preparing) = PREPARING.try_lock() else { return; };
+    if meeting_model_prewarm::closing() || meeting_model_pending() { return; }
+    let result = (|| -> Result<(), String> {
+        let Some(startup) = meeting_model_prewarm::Startup::prepare(&config_path()?)? else { return Ok(()); };
+        let _update_start = crate::updates::start_lease()?;
+        let Ok(mut children) = CHILDREN.try_lock() else { return Ok(()); };
+        if crate::audio::recording_commands::recovery_restart_requested() || crate::dictation::is_busy()
+            || combined_worker_activity(&mut children).map_err(|error| error.to_string())?.any_live() {
+            return Ok(());
+        }
+        prepare_model_working_directory(&startup.config, "trelis")?;
+        crate::dictation::release_idle_model();
+        startup.spawn()
+    })();
+    if let Err(error) = result { log::debug!("Meeting model preload: {error}"); }
 }
 
 #[cfg(windows)]

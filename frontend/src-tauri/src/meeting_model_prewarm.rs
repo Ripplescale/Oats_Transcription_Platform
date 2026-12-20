@@ -18,7 +18,7 @@ struct PrewarmedWorker {
     handoff_path: PathBuf,
 }
 
-fn supports(config: &Value) -> bool {
+pub(super) fn supports(config: &Value) -> bool {
     let trelis = &config["models"]["trelis"];
     let Some(device) = trelis["device"].as_str() else { return false; };
     let device = device.to_ascii_uppercase();
@@ -62,6 +62,10 @@ impl Startup {
         *idle = Some(PrewarmedWorker { child, config: self.config, handoff_path });
         Ok(())
     }
+}
+
+pub(super) fn closing() -> bool {
+    CLOSING.load(Ordering::Acquire)
 }
 
 pub(super) fn pending() -> bool {

@@ -1,5 +1,18 @@
 !define OATS_MIGRATION_INCLUDE "${__FILEDIR__}\oats-install-migration.nsh"
 
+; An in-app update retains the user's opt-in. Only remove the startup
+; command owned by this installation when Oats is actually uninstalled.
+!macro NSIS_HOOK_POSTUNINSTALL
+  ${If} $UpdateMode <> 1
+    Push $0
+    ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Oats Trelis"
+    ${If} $0 == '"$INSTDIR\${MAINBINARYNAME}.exe" --warm-trelis'
+      DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Oats Trelis"
+    ${EndIf}
+    Pop $0
+  ${EndIf}
+!macroend
+
 ; Preserve only the existing data-location pointer, never notes, runtime files or
 ; models. PREINSTALL is too late for manual upgrades: the reinstall page may run
 ; the old uninstaller first. Our template calls this in .onInit and again before

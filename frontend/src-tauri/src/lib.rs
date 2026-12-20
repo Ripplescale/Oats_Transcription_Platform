@@ -62,6 +62,8 @@ pub mod tray;
 mod meeting_detection;
 mod dictation;
 mod updates;
+#[cfg(windows)]
+mod trelis_signin;
 mod runtime_workdirs;
 pub mod utils;
 pub mod whisper_engine;
@@ -463,8 +465,60 @@ pub fn get_language_preference_internal() -> Option<String> {
     LANGUAGE_PREFERENCE.lock().ok().map(|lang| lang.clone())
 }
 
+fn trelis_startup_preference(window: &tauri::WebviewWindow, change: Option<bool>) -> Result<serde_json::Value, String> {
+    if window.label() != "main" {
+        return Err("Use the main Oats window to manage startup.".into());
+    }
+    #[cfg(windows)]
+    {
+        let supported = local_transcription::supports_meeting_preload();
+        if change == Some(true) && !supported {
+            return Err("Set up Trelis with an OpenVINO GPU before enabling this option.".into());
+        }
+        let enabled = trelis_signin::preference::preference(change).map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({"enabled": enabled, "supported": supported}))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = change;
+        Ok(serde_json::json!({"enabled": false, "supported": false}))
+    }
+}
+
+#[tauri::command]
+fn get_trelis_startup(window: tauri::WebviewWindow) -> Result<serde_json::Value, String> {
+    trelis_startup_preference(&window, None)
+}
+
+#[tauri::command]
+fn set_trelis_startup(window: tauri::WebviewWindow, enabled: bool) -> Result<serde_json::Value, String> {
+    trelis_startup_preference(&window, Some(enabled))
+}
+
 pub fn run() {
     log::set_max_level(log::LevelFilter::Info);
+
+    // Do not initialize Tauri, the tray, recording, hotkeys or the updater
+    // during sign-in. The owning process continues here on the user's launch.
+    #[cfg(windows)]
+    let _foreground = {
+        let background = std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(trelis_signin::ARG));
+        let result = local_workspace::data_root().and_then(|root| {
+            trelis_signin::enter(&root, background,
+                || std::thread::spawn(local_transcription::prepare_meeting_model),
+                local_transcription::meeting_model_pending,
+            ).map_err(|e| e.to_string())
+        });
+        match result {
+            Ok(Some(guard)) => Some(guard),
+            Ok(None) => return,
+            Err(error) => {
+                log::warn!("Trelis startup unavailable: {error}");
+                if background { return; }
+                None
+            }
+        }
+    };
 
     let mut builder = tauri::Builder::default();
 
@@ -601,6 +655,8 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            get_trelis_startup,
+            set_trelis_startup,
             updates::updates_status,
             updates::updates_check,
             updates::updates_download,
