@@ -95,15 +95,15 @@ function jobPreferences(job: LocalJob, languageMode: LocalLanguageMode): Workflo
 }
 // The native checkpoint and workspace keep the complete recognition audit trail.
 // Live rendering uses the text and review flags, never the decoder diagnostics.
-function displayJob(job: LocalJob, macBuild: boolean): LocalJob {
+function displayJob(job: LocalJob): LocalJob {
   const { superseded_segments: _history, live_partials, ...checkpoint } = job;
   const visible: LocalJob = checkpoint;
   if (job.state === 'running' && live_partials) {
     if (job.profile === 'nemotron-20') visible.live_partials = live_partials;
-    // Trelis previews cover only the first window. The first committed
-    // checkpoint replaces the entire draft, even if the worker echoed it.
-    else if (macBuild && job.profile === 'trelis-auto' && job.workflow_role === 'live-final'
-      && !job.stream_id && !job.error && !job.segments?.length) {
+    // A silent microphone checkpoint can precede the first system words.
+    // The first committed text replaces the entire opening draft.
+    else if (job.profile === 'trelis-auto' && job.workflow_role === 'live-final'
+      && !job.stream_id && !job.error && !job.segments?.some(segment => segment.text.trim())) {
       const draft = live_partials.filter(word => word.provisional && word.text?.trim());
       if (draft.length) visible.live_partials = draft;
     }
@@ -147,7 +147,7 @@ export class LocalWorkflow {
     // A stop or interruption may arrive before the worker clears its draft.
     for (const run of this.state.runs) {
       if (run.job?.profile === 'trelis-auto' && run.job.live_partials
-        && (!this.macBuild || run.job.state !== 'running' || this.pendingFirstText !== run)) {
+        && (run.job.state !== 'running' || this.pendingFirstText !== run)) {
         run.job = { ...run.job, live_partials: undefined };
       }
     }
@@ -566,7 +566,7 @@ export class LocalWorkflow {
       if (localActiveProfile(job.profile) || job.profile === 'apex-20') {
         run.preferences = { ...run.preferences, profile: job.profile };
       }
-      run.job = { ...displayJob(job, this.macBuild), session_dir: run.capture.session_dir, ...(run.role ? { workflow_role: run.role } : {}) };
+      run.job = { ...displayJob(job), session_dir: run.capture.session_dir, ...(run.role ? { workflow_role: run.role } : {}) };
       run.error = undefined;
     } catch (error) {
       run.error = `Transcription did not start. Audio remains saved. ${String(error)}`;
@@ -749,11 +749,11 @@ export class LocalWorkflow {
       const next = await this.dependencies.invoke<LocalJob>('get_local_transcription_status', { jobId });
       if (this.ticking || this.deleting || this.pendingFirstText !== run || run.job !== job || next.job_id !== jobId) return;
       const active = next.state === 'running' || next.state === 'waiting_for_audio';
-      const checkpoint = displayJob(next, this.macBuild);
+      const checkpoint = displayJob(next);
       if (active && checkpoint.segments?.some(segment => segment.text.trim())) {
         run.job = { ...job, live_partials: undefined, ...checkpoint };
       } else {
-        if (!this.macBuild || job.profile !== 'trelis-auto') return;
+        if (job.profile !== 'trelis-auto') return;
         const draft = next.profile === job.profile ? checkpoint.live_partials : undefined;
         if (JSON.stringify(draft) === JSON.stringify(job.live_partials)) return;
         // No stream ID or revision for this preview. Keep polling for the
@@ -823,7 +823,7 @@ export class LocalWorkflow {
               const previous = run.job;
               const sameStream = next.state === 'running' && !!next.stream_id && next.stream_id === previous.stream_id
                 && next.segments_revision === previous.segments_revision;
-              run.job = { ...previous, live_partials: undefined, ...displayJob(next, this.macBuild) };
+              run.job = { ...previous, live_partials: undefined, ...displayJob(next) };
               if (sameStream && !next.live_partials) {
                 run.job.live_partials = previous.live_partials;
                 if ((previous.processed_audio_seconds ?? 0) > (next.processed_audio_seconds ?? 0)) {
@@ -835,7 +835,7 @@ export class LocalWorkflow {
             }
             if (isTerminalJob(run.job.state)) run.stopError = undefined;
             const count = run.job.segments?.length ?? 0;
-            const waitingForCommit = this.macBuild && run.job.profile === 'trelis-auto'
+            const waitingForCommit = run.job.profile === 'trelis-auto'
               && !count && !isTerminalJob(run.job.state);
             // A recovered range can replace text without changing the segment count.
             if (!waitingForCommit && run.meetingId && run.job.segments && (count !== (run.importedCount ?? -1) || run.job.state !== run.importedState || run.job.segments_revision !== run.importedRevision)) {

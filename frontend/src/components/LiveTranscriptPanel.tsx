@@ -95,7 +95,7 @@ export function LiveTranscriptPanel() {
   const failureMessage = `Transcription needs attention. ${isRecording ? 'Your recording continues independently.' : 'Your saved audio is kept.'} Open Recording options to retry.`;
   const committed = run?.job?.segments;
   const partials = run?.job?.state === 'running'
-    && (run.job.profile !== 'trelis-auto' || (isRecording && !committed?.length)) ? run.job.live_partials : undefined;
+    && (run.job.profile !== 'trelis-auto' || (isRecording && !committed?.some(s => s.text.trim()))) ? run.job.live_partials : undefined;
   const { segments, omitted } = useMemo(() => {
     const visible: LocalSegment[] = [];
     const omitted: LocalSegment[] = [];

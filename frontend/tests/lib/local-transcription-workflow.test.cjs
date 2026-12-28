@@ -177,15 +177,24 @@ test('Mac Trelis drops drafts on retraction, stop, interruption, cancellation or
   }
 });
 
-test('Windows Trelis ignores non-streaming drafts', async () => {
-  const f = fixture();
-  await f.workflow.captureStarted(capture);
-  const run = f.live();
-  f.status(run, { live_partials: [trelisDraft] });
-  await f.workflow.refreshFirstText(run.job.job_id);
-  assert.equal(run.job.live_partials, undefined);
-  await f.workflow.tick();
-  assert.equal(run.job.live_partials, undefined);
+test('Mac and Windows show the first system draft even if the microphone committed silence', async () => {
+  for (const create of [fixture, macFixture]) {
+    const f = create({ preferences: { detectLanguage: true } });
+    await f.workflow.captureStarted(capture);
+    const run = f.live();
+    const silence = { ...segment('quiet', ''), source_track: 'microphone', end_seconds: 5 };
+    f.status(run, { segments: [silence], live_partials: [trelisDraft] });
+    await f.workflow.refreshFirstText(run.job.job_id);
+    assert.equal(run.job.live_partials[0].text, trelisDraft.text);
+    assert.equal(f.count('import_local_transcription'), 0);
+    await f.workflow.tick();
+    assert.equal(run.job.live_partials[0].text, trelisDraft.text);
+    assert.equal(run.job.segments[0].text, '');
+    await f.workflow.captureStopped(capture);
+    assert.equal(run.job.live_partials, undefined);
+    await f.workflow.tick();
+    assert.equal(run.job.live_partials, undefined);
+  }
 });
 
 test('lightweight live polls reject stale previews and fetch saved history only on a revision', async () => {

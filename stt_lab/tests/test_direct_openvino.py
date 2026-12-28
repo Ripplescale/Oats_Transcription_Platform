@@ -126,6 +126,29 @@ class DirectOpenVINOContracts(unittest.TestCase):
         self.assertFalse(result["decoding_diagnostics"]["token_cap_reached"])
         self.load.assert_called_once()
 
+    def test_opening_words_observe_only_complete_words_and_preserve_generated_ids(self):
+        # No second model call, no early commitment of a UTF-8 fragment.
+        self.model.tokenizer.decode.side_effect = ["incomplete\ufffd word", "नमस्ते दुनिया"]
+        seen = []
+        result = api.transcribe(self.spec, self.wav, {**self.config, "_opening_words": seen.append})
+        self.assertEqual(seen, [])
+        self.assertEqual(result["text"], "नमस्ते दुनिया")
+        self.model.tokenizer.decode.side_effect = ["नमस्ते दु", "नमस्ते दुनिया"]
+        previewed = api.transcribe(self.spec, self.wav, {**self.config, "_opening_words": seen.append})
+        self.assertEqual(seen, [["नमस्ते"]])
+        self.assertEqual(previewed["text"], result["text"])
+        self.assertEqual(previewed["decoding_diagnostics"], result["decoding_diagnostics"])
+        self.assertEqual(self.decoder.infer.call_count, 4)
+
+    def test_failed_opening_display_cannot_interrupt_recognition_or_change_backends(self):
+        display = Mock(side_effect=OSError("status file busy"))
+        result = api.transcribe(self.spec, self.wav, {**self.config, "_opening_words": display})
+        display.assert_called_once_with(["matching"])
+        self.assertEqual(result["status"], "ok", result)
+        self.assertEqual(result["text"], "matching words")
+        self.assertEqual(result["provenance"]["implementation"], "direct_openvino")
+        self.assertEqual(self.decoder.infer.call_count, 2)
+
     def test_english_prefix_with_token_cap(self):
         spec = {**self.spec, "decoding": {"language": "en", "mixed_code": False}}
         result = api.transcribe(spec, self.wav, {**self.config, "max_new_tokens": 1})

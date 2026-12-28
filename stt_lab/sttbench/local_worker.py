@@ -62,7 +62,9 @@ def write_json(path: Path, value):
     # Only intermediate snapshots may be retried by the streaming loop. All
     # terminal states must be published or report an error to the parent.
     live = path.name == 'status.json' and value.get('stream_id')
-    update = path.name == 'live-progress.json' or (
+    opening_draft = (path.name == 'status.json' and value.get('profile') == 'trelis-auto'
+                     and value.get('state') == 'running' and value.get('live_partials'))
+    update = path.name == 'live-progress.json' or opening_draft or (
         live and value.get('phase') in ('streaming', 'waiting_for_audio')
         and value.get('state') in ('running', 'waiting_for_audio'))
     terminal = live and value.get('state') in ('complete', 'stopped', 'failed')
@@ -451,7 +453,8 @@ def _opening_preview(runtime, job, status, tracks, end, keep_running):
         if not drafts:
             return
         try:
-            write_json(job / 'status.json', dict(status, state='running', phase='transcribing', live_partials=drafts))
+            if not write_json(job / 'status.json', dict(status, state='running', phase='transcribing', live_partials=drafts)):
+                return
             visible_tracks.update(draft['source_track'] for draft in drafts)
             last = now
         except OSError:
@@ -1119,7 +1122,9 @@ def run_locked(config_path: Path, request_path: Path):
 
     status.pop('error', None)
     last_idle_publication = None
-    opening_deadline = time.monotonic() + 10 if runtime.get('backend') == 'mlx' else 0
+    show_opening = (request.get('workflow_role') == 'live-final' and request['profile'] == 'trelis-auto'
+                    and (runtime.get('backend') == 'mlx' or runtime.get('meeting_direct_openvino') is True))
+    opening_deadline = time.monotonic() + 10 if show_opening else 0
     speakers = None
     from sttbench.call_names import CallNames
     call_names = CallNames(session)
@@ -1195,8 +1200,7 @@ def run_locked(config_path: Path, request_path: Path):
                     routing.prepare(rows, available, infer_window, keep_running)
             window_runtime = {**runtime, 'speech_gate': config.get('speech_gate')} if model == 'trelis' else runtime
             prepared = {}
-            opening = (runtime.get('backend') == 'mlx' and request.get('workflow_role') == 'live-final'
-                       and not finalized and request['profile'] == 'trelis-auto')
+            opening = show_opening and not finalized
             if model == 'trelis' and runtime.get('backend') == 'mlx' and runtime.get('mlx_pair') is True:
                 prepared = _ready_mlx_pair(spec, window_runtime, status, session, rows, available, job,
                                            request['profile'], seconds, finalized, keep_running, routing, opening=opening)
@@ -1231,7 +1235,7 @@ def run_locked(config_path: Path, request_path: Path):
                         status['segments'].extend(pieces)
                     else:
                         infer = infer_window
-                        if opening and cursor == 0:
+                        if opening and cursor == 0 and not any(s.get('text', '').strip() for s in status['segments']):
                             def infer(spec, path, options):
                                 if path == target:
                                     options = _opening_preview(options, job, status, [track], end, keep_running)

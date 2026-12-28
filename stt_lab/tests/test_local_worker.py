@@ -1504,6 +1504,49 @@ class LocalWorkerTests(unittest.TestCase):
                 self.assertNotIn('call_speakers', segments['microphone'])
                 self.assertEqual(status['speaker_identification'], 'call_app_indicators')
 
+    def test_live_direct_observer_is_only_for_the_opening_and_never_advances_the_checkpoint(self):
+        rows = [self.chunk(0, np.full(10 * 16000, 1000), track='system')]
+        config, request = self.transcription_job(rows, profile='trelis-auto')
+        write_json(request, {**read_json(request), 'workflow_role': 'live-final'})
+        settings = read_json(config)
+        settings['models']['trelis'] = {'backend': 'openvino', 'device': 'GPU', 'meeting_direct_openvino': True}
+        write_json(config, settings)
+        seen = []
+
+        def infer(spec, path, options, *, should_continue):
+            self.assertTrue(should_continue())
+            preview = options.get('_opening_words')
+            seen.append(bool(preview))
+            if preview:
+                preview(['first words'])
+                draft = read_json(request.parent/'status.json')
+                self.assertEqual(draft['live_partials'][0]['source_track'], 'system')
+                self.assertEqual(draft['segments'], [])
+                self.assertEqual(draft['cursors'], {})
+            return {'status': 'ok', 'text': self.recovery_text}
+
+        def finish(delay):
+            self.journal([*rows, {'kind':'capture_stopped','at_seconds':10}, {'kind':'capture_finalized'}])
+
+        with patch.object(worker, 'warmup', return_value={'status': 'ok'}):
+            result = self.run_synthetic(config, request, infer, finish)
+        self.assertEqual(result['state'], 'complete', result.get('error'))
+        self.assertEqual(seen, [True, False])
+        self.assertNotIn('live_partials', result)
+        self.assertEqual([s['text'] for s in result['segments']], [self.recovery_text] * 2)
+
+    def test_busy_windows_preview_is_skipped_without_weakening_durable_writes(self):
+        locked = PermissionError('busy')
+        locked.winerror = 32
+        with patch.object(worker, '_WINDOWS_SNAPSHOTS', True), patch.object(worker, '_write_json', side_effect=locked) as write:
+            draft = dict(profile='trelis-auto', state='running', live_partials=[{'text':'draft'}])
+            self.assertFalse(worker.write_json(self.root/'status.json', draft))
+            self.assertEqual(write.call_args.kwargs['replace_attempts'], 1)
+            for value in (dict(draft, state='complete'), dict(profile='trelis-auto', state='running', segments=[])):
+                with self.assertRaises(PermissionError):
+                    worker.write_json(self.root/'status.json', value)
+                self.assertGreater(write.call_args.kwargs['replace_attempts'], 1)
+
     def test_direct_cancellation_leaves_first_window_available_to_resume(self):
         row = self.chunk(0, np.ones(5 * 16000) * 1000)
         self.journal([row, {'kind': 'capture_stopped', 'at_seconds': 5}, {'kind': 'capture_finalized'}])

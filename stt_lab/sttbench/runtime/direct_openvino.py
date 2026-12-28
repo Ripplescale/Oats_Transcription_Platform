@@ -179,7 +179,7 @@ def _feed(model, component, values):
             for name, value in values.items()}
 
 
-def generate(model, raw, prefix, maximum, checkpoint):
+def generate(model, raw, prefix, maximum, checkpoint, *, on_words=None):
     """Generate one text-only window with the authenticated stateful decoder."""
     np = model.np
     checkpoint()
@@ -196,6 +196,7 @@ def generate(model, raw, prefix, maximum, checkpoint):
         raise ValueError("The direct Trelis decoder requires state variables.")
     decoder.reset_state()
     generated = []
+    previous = ""
     next_input = prefix
     eos = model.generation["eos_token_id"]
     suppress = model.generation["suppress_tokens"]
@@ -216,5 +217,18 @@ def generate(model, raw, prefix, maximum, checkpoint):
         generated.append(token)
         if token == eos:
             break
+        if on_words is not None:
+            # Observe only the IDs already chosen by this decode. Hold the
+            # incomplete word (which may still be a byte fragment) until later.
+            try:
+                text = model.tokenizer.decode(generated, skip_special_tokens=True).strip()
+                words = text.rpartition(" ")[0].strip()
+                if words != previous and "\ufffd" not in words and any(c.isalnum() for c in words):
+                    on_words([words])
+                    previous = words
+            except Exception:
+                # A display failure must never select the stock fallback or
+                # change the final decode. Cancellation is checked separately.
+                on_words = None
         next_input = [token]
     return generated, model.tokenizer.decode(generated, skip_special_tokens=True).strip()

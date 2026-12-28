@@ -87,6 +87,8 @@ test('Trelis first-window words use the live bubbles and disappear on commit or 
   const render = recording => renderToStaticMarkup(React.createElement(panelUsing(state, display, recording)));
   assert.match(render(true), />Live<.*Draft words/);
   assert.doesNotMatch(render(false), /Draft words/);
+  job.segments = [{ ...draft, id: 'quiet', source_track: 'microphone', provisional: false, text: '' }];
+  assert.match(render(true), />Live<.*Draft words/);
   job.segments = [{ ...draft, provisional: false, text: 'Final words' }];
   assert.match(render(true), /Final words/);
   assert.doesNotMatch(render(true), /Draft words|>Live</);

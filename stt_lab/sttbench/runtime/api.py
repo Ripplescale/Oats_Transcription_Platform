@@ -501,13 +501,14 @@ def _whisper_cpp(spec, audio, raw, config, result):
         result["warnings"].append("CLI process timing includes model loading; selected GPU use is not independently verified.")
 
 
-def _direct_recognition(candidate, model, raw, requested, decoding, checkpoint):
+def _direct_recognition(candidate, model, raw, requested, decoding, checkpoint, preview=None):
     started = time.perf_counter()
     labels, prefix = direct_openvino.decoder_prompt(model, decoding)
     maximum = min(requested, model.max_target_positions - len(prefix))
     if maximum <= 0:
         raise RuntimeFailure("decoder_mismatch", "Decoder prefix exhausts the model's maximum token length.")
-    generated, candidate["text"] = direct_openvino.generate(model, raw, prefix, maximum, checkpoint)
+    options = {"on_words": preview} if callable(preview) else {}
+    generated, candidate["text"] = direct_openvino.generate(model, raw, prefix, maximum, checkpoint, **options)
     eos = model.generation["eos_token_id"]
     observer = _GenerationObserver(maximum, eos)
     for length, token in enumerate(generated, len(prefix) + 1):
@@ -578,7 +579,7 @@ def _try_direct_openvino(spec, audio_path, config, result, warmup_only, checkpoi
                 openvino_disk_cache_hits=model.disk_cache_hits,
             )
             if raw is not None:
-                _direct_recognition(candidate, model, raw, requested, decoding, checkpoint)
+                _direct_recognition(candidate, model, raw, requested, decoding, checkpoint, config.get("_opening_words"))
             else:
                 direct_openvino.decoder_prompt(model, decoding)
             checkpoint()
