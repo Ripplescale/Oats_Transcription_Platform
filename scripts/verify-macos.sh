@@ -21,6 +21,17 @@ lipo "$app/Contents/MacOS/$exe" -verify_arch "$arch"
 head -n 1 "$stage/ffmpeg.txt"
 mkdir "$stage/data"
 export STTAPP_DATA_DIR="$stage/data"
+if [[ "$arch" == arm64 && "${GITHUB_ACTIONS:-}" == true ]]; then
+  # Exercise the actual launch path and ServiceManagement framework on the
+  # disposable runner. A fresh install must never register itself or capture.
+  python3 -I -B - "$app/Contents/MacOS/$exe" <<'PY'
+import os, pathlib, subprocess, sys
+root = pathlib.Path(os.environ["STTAPP_DATA_DIR"])
+subprocess.run([sys.argv[1], "--warm-trelis"], check=True, timeout=15)
+assert not list(root.iterdir()), "The disabled startup agent wrote to the app workspace"
+print("The packaged Mac login helper exited without starting Oats when disabled.")
+PY
+fi
 "$app/Contents/MacOS/$exe" >"$stage/launch.log" 2>&1 &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true' EXIT

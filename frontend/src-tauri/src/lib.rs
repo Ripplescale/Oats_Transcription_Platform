@@ -497,7 +497,6 @@ fn trelis_startup_preference(window: &tauri::WebviewWindow, change: Option<bool>
         use trelis_mac_service::Status;
         let root = local_workspace::data_root()?;
         let supported = local_transcription::mac_trelis::supported(&root);
-        let activity = local_transcription::mac_trelis::activity(&root);
         if change == Some(true) && !supported {
             return Err("Install the full Apple silicon speech setup before enabling Trelis at sign-in.".into());
         }
@@ -507,12 +506,19 @@ fn trelis_startup_preference(window: &tauri::WebviewWindow, change: Option<bool>
                 || audio::recording_commands::capture_in_progress() {
                 return Err("Finish the current recording or speech task before changing Trelis startup.".into());
             }
-            trelis_mac_service::set_enabled(enabled)?
+            let result = trelis_mac_service::set_enabled(enabled)?;
+            if enabled && matches!(result, Status::Enabled | Status::RequiresApproval) {
+                local_transcription::mac_trelis::release_in_app();
+            }
+            result
         } else {
             trelis_mac_service::status()?
         };
+        let activity = local_transcription::mac_trelis::activity(&root);
+        let in_app = local_transcription::mac_trelis::in_app_activity();
         Ok(serde_json::json!({
             "platform": "macos", "supported": supported, "enabled": status == Status::Enabled,
+            "inApp": in_app,
             "needsApproval": status == Status::RequiresApproval, "missingApp": status == Status::NotFound,
             "ready": status == Status::Enabled && activity == Some("ready"), "busy": activity == Some("busy"),
             "paused": activity == Some("idle"), "waitingForHelper": activity.is_none()
@@ -630,6 +636,8 @@ pub fn run() {
             updates::init(_app.handle());
             #[cfg(windows)]
             local_transcription::start_meeting_model_prewarm();
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            local_transcription::prepare_first_mac_meeting();
             if let Err(e) = tray::create_tray(_app.handle()) {
                 log::error!("Failed to create system tray: {}", e);
             }
@@ -997,6 +1005,8 @@ pub fn run() {
                     local_transcription::shutdown_language_detection();
                     #[cfg(windows)]
                     local_transcription::shutdown_meeting_model_prewarm();
+                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                    local_transcription::mac_trelis::release_in_app();
                     dictation::shutdown(_app_handle);
                     log::info!("Application exiting, cleaning up resources...");
                     tauri::async_runtime::block_on(async {

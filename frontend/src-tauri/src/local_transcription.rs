@@ -398,15 +398,51 @@ fn worker_command(kind: WorkerKind, config: &Value, config_file: &Path, model: O
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn mac_preload_memory(memory: &mut sysinfo::System) -> bool {
+    memory.refresh_memory();
+    std::env::var_os("OATS_LOW_MEMORY").as_deref() != Some(std::ffi::OsStr::new("1"))
+        && memory.available_memory() >= 1024 * 1024 * 1024
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn prepare_first_mac_meeting() {
+    use crate::trelis_mac_service::{self, Status};
+    // Opening the app can prepare one meeting even without a login item.
+    // The agent alone owns preparation across meetings and after the app exits.
+    let _ = std::thread::Builder::new().name("trelis-first-meeting".into()).spawn(|| {
+        let Ok(root) = data_root() else { return; };
+        if !mac_trelis::supported(&root) { return; }
+        let mut memory = sysinfo::System::new();
+        if !mac_preload_memory(&mut memory) { return; }
+        {
+            let Ok(_startup) = mac_trelis::startup_change() else { return; };
+            if matches!(trelis_mac_service::status(), Ok(Status::Enabled | Status::RequiresApproval))
+                || crate::dictation::is_busy() || update_work_active() != Ok(false) {
+                return;
+            }
+            if let Err(error) = mac_trelis::prepare_in_app(&root,
+                |cfg, path| worker_command(WorkerKind::Transcription, cfg, path, Some("trelis"))) {
+                log::debug!("First meeting preparation: {error}");
+                return;
+            }
+        }
+        while mac_trelis::in_app_activity().is_some() {
+            std::thread::sleep(Duration::from_secs(5));
+            if !mac_preload_memory(&mut memory) {
+                mac_trelis::release_in_app();
+                break;
+            }
+        }
+    });
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn run_mac_preloader(root: &Path) {
     let mut memory = sysinfo::System::new();
     let _ = mac_trelis::serve(root,
         |cfg, path| worker_command(WorkerKind::Transcription, cfg, path, Some("trelis")),
         || {
-            memory.refresh_memory();
-            let available = memory.available_memory();
-            std::env::var_os("OATS_LOW_MEMORY").as_deref() != Some(std::ffi::OsStr::new("1"))
-                && available >= 1024 * 1024 * 1024
+            mac_preload_memory(&mut memory)
                 && crate::trelis_mac_service::status() == Ok(crate::trelis_mac_service::Status::Enabled)
         },
         || true,
@@ -417,7 +453,7 @@ fn launch_process(kind: WorkerKind, id: &str, config_file: &Path, dir: &Path) ->
     if kind == WorkerKind::Transcription { segment_retry::interrupt(None)?; }
     let _update_start = crate::updates::start_lease()?;
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    let _startup = mac_trelis::startup_change()?;
+    let _startup = mac_trelis::job_start()?;
     let mut children = CHILDREN.lock().map_err(|e| e.to_string())?;
     if crate::audio::recording_commands::recovery_restart_requested() { return Err("oats is restarting to recover the recording. Wait for it to reopen before starting speech processing.".into()); }
     if RETENTION_BUSY.load(std::sync::atomic::Ordering::SeqCst) { return Err("Finishing recording storage cleanup. Try again in a moment.".into()); }

@@ -18,6 +18,9 @@ use std::{
 };
 
 static STARTUP: Mutex<()> = Mutex::new(());
+// Like the Windows foreground launch, keep at most one worker for the
+// first meeting. This one belongs to the open app, never to Login Items.
+static APP_IDLE: Mutex<Option<Warm>> = Mutex::new(None);
 const TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_LOAD: Duration = Duration::from_secs(240);
 const RETRY: Duration = Duration::from_secs(60);
@@ -26,6 +29,11 @@ pub(crate) fn startup_change() -> Result<MutexGuard<'static, ()>, String> {
     STARTUP
         .try_lock()
         .map_err(|_| "Speech startup is busy. Try again in a moment.".into())
+}
+
+pub(super) fn job_start() -> Result<MutexGuard<'static, ()>, String> {
+    // An immediate recording can wait for the short spawn, never for MLX.
+    STARTUP.lock().map_err(|e| e.to_string())
 }
 
 fn read(path: &Path) -> Option<Value> {
@@ -115,6 +123,30 @@ pub(crate) fn activity(root: &Path) -> Option<&'static str> {
     }
 }
 
+pub(super) fn prepare_in_app(root: &Path, build: BuildCommand) -> Result<(), String> {
+    let mut idle = APP_IDLE.lock().map_err(|e| e.to_string())?;
+    if idle.is_none() && activity(root).is_none() && supported(root) {
+        *idle = Some(Warm::spawn(root, build)?);
+    }
+    Ok(())
+}
+
+pub(crate) fn in_app_activity() -> Option<&'static str> {
+    let mut idle = APP_IDLE.lock().ok()?;
+    let worker = idle.as_mut()?;
+    if !worker.healthy() {
+        idle.take();
+        return None;
+    }
+    Some(if worker.ready { "ready" } else { "loading" })
+}
+
+pub(crate) fn release_in_app() {
+    if let Ok(mut idle) = APP_IDLE.lock() {
+        idle.take();
+    }
+}
+
 // A separate, locally spawned job may use a different backend or an older
 // snapshot. Keep MLX out of memory until its owner drops the socket.
 pub(crate) struct Pause {
@@ -122,17 +154,39 @@ pub(crate) struct Pause {
 }
 
 pub(crate) fn pause(root: &Path) -> Option<Pause> {
+    release_in_app();
     let mut stream = connect(root, b'P')?;
     (byte(&mut stream)? == b'P').then_some(Pause { _stream: stream })
 }
 
-pub(super) struct Lease {
+pub(super) enum Lease {
+    InApp(Box<Warm>),
+    Agent(AgentLease),
+}
+
+pub(super) struct AgentLease {
     stream: UnixStream,
     exited: Option<ExitStatus>,
 }
 
 impl Lease {
     pub(super) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        match self {
+            Self::InApp(worker) => worker.child.try_wait(),
+            Self::Agent(agent) => agent.try_wait(),
+        }
+    }
+
+    pub(super) fn kill(&mut self) -> io::Result<()> {
+        match self {
+            Self::InApp(worker) => worker.child.kill(),
+            Self::Agent(agent) => agent.stream.shutdown(std::net::Shutdown::Write),
+        }
+    }
+}
+
+impl AgentLease {
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         if self.exited.is_none() {
             let mut response = [0];
             let code = match self.stream.read(&mut response) {
@@ -153,10 +207,6 @@ impl Lease {
         }
         Ok(self.exited)
     }
-
-    pub(super) fn kill(&mut self) -> io::Result<()> {
-        self.stream.shutdown(std::net::Shutdown::Write)
-    }
 }
 
 fn valid_id(id: &str) -> bool {
@@ -167,6 +217,12 @@ pub(super) fn lease(root: &Path, id: &str) -> Option<Lease> {
     if !valid_id(id) {
         return None;
     }
+    let local = APP_IDLE.lock().ok()?.take();
+    if let Some(mut worker) = local {
+        let handoff = worker.offer(root, id)?;
+        worker.commit(handoff).ok()?;
+        return Some(Lease::InApp(Box::new(worker)));
+    }
     let mut stream = connect(root, b'J')?;
     stream.write_all(id.as_bytes()).ok()?;
     if byte(&mut stream)? != b'Y' {
@@ -175,14 +231,14 @@ pub(super) fn lease(root: &Path, id: &str) -> Option<Lease> {
     stream.set_nonblocking(true).ok()?;
     // A successful commit byte transfers responsibility. Never launch a second
     // process for this job if the agent then dies or a status read times out.
-    stream.write_all(b'C').ok()?;
-    Some(Lease {
+    stream.write_all(b"C").ok()?;
+    Some(Lease::Agent(AgentLease {
         stream,
         exited: None,
-    })
+    }))
 }
 
-struct Warm {
+pub(super) struct Warm {
     child: Child,
     config: Value,
     installed: Value,
@@ -533,6 +589,8 @@ sys.exit(7)
         let root = root.path();
         until(|| activity(root) == Some("ready"));
         assert!(serve(root, stub, || true, || false).is_err());
+        prepare_in_app(root, stub).unwrap();
+        assert_eq!(in_app_activity(), None, "do not duplicate the agent");
         assert!(lease(root, &id).is_none());
         fs::copy(&source, &snapshot).unwrap();
         // A stalled or declined offer must not start a job.
@@ -562,6 +620,21 @@ sys.exit(7)
         running.store(false, Ordering::Release);
         server.join().unwrap().unwrap();
         assert!(activity(root).is_none());
+
+        // An ordinary foreground launch may prepare one meeting without
+        // registering a login item or leaving an idle child after a pause.
+        prepare_in_app(root, stub).unwrap();
+        until(|| in_app_activity() == Some("ready"));
+        assert!(pause(root).is_none());
+        assert!(in_app_activity().is_none());
+        prepare_in_app(root, stub).unwrap();
+        until(|| in_app_activity() == Some("ready"));
+        let mut active = lease(root, &id).unwrap();
+        assert!(in_app_activity().is_none());
+        assert!(lease(root, &id).is_none());
+        until(|| active.try_wait().unwrap().is_some());
+        assert_eq!(active.try_wait().unwrap().unwrap().code(), Some(7));
+        assert!(in_app_activity().is_none());
     }
 
     // The lightweight socket test above uses a stand-in process. This second
@@ -570,23 +643,50 @@ sys.exit(7)
     #[test]
     #[ignore = "requires the verified Mac CI install and public fixture"]
     fn prepared_release_worker_accepts_installed_runtime() {
-        use super::super::{worker_command, WorkerKind};
         assert_eq!(std::env::var("GITHUB_ACTIONS").unwrap(), "true");
+        for agent in [true, false] {
+            verify_installed_handoff(agent);
+        }
+    }
+
+    fn verify_installed_handoff(agent: bool) {
+        use super::super::{worker_command, WorkerKind};
         let fixture = PathBuf::from(std::env::var_os("OATS_VERIFIED_FIXTURE").unwrap());
         let root = tempfile::tempdir().unwrap();
         let current = root.path().join("runtime.json");
         fs::copy(fixture.join("runtime.json"), &current).unwrap();
-        let mut worker = Warm::spawn(root.path(), |config, path| {
-            worker_command(WorkerKind::Transcription, config, path, Some("trelis"))
-        })
-        .unwrap();
-        while !worker.ready {
+        let build: BuildCommand =
+            |config, path| worker_command(WorkerKind::Transcription, config, path, Some("trelis"));
+        let running = Arc::new(AtomicBool::new(true));
+        let flag = running.clone();
+        let home = root.path().to_owned();
+        let started = Instant::now();
+        // Exercise the production agent socket and the ordinary app-only path.
+        // Only the OS login permission is simulated on the hosted machine.
+        let server = if agent {
+            Some(std::thread::spawn(move || {
+                serve(&home, build, || true, || flag.load(Ordering::Acquire))
+            }))
+        } else {
+            prepare_in_app(&home, build).unwrap();
+            None
+        };
+        loop {
+            let state = if agent {
+                activity(root.path())
+            } else {
+                in_app_activity()
+            };
+            if state == Some("ready") {
+                break;
+            }
             assert!(
-                worker.healthy(),
+                started.elapsed() < MAX_LOAD,
                 "The release worker could not prepare the installed model"
             );
             std::thread::sleep(Duration::from_millis(100));
         }
+        let prepared = started.elapsed();
         let id = uuid::Uuid::new_v4().to_string();
         let job = root.path().join("jobs").join(&id);
         fs::create_dir_all(&job).unwrap();
@@ -595,13 +695,12 @@ sys.exit(7)
         let request = json!({"job_id": id, "profile":"trelis-auto", "language_mode":"hinglish",
             "workflow_role":"live-final", "session_dir":fixture.join("sample")});
         fs::write(job.join("request.json"), request.to_string()).unwrap();
-        let handoff = worker
-            .offer(root.path(), &id)
-            .expect("Expected the installed MLX configuration");
-        worker.commit(handoff).unwrap();
+        let assigned = Instant::now();
+        let mut worker = lease(root.path(), &id).expect("Expected the installed MLX configuration");
+        let handoff = assigned.elapsed();
         let deadline = Instant::now() + Duration::from_secs(90);
         loop {
-            if let Some(exit) = worker.child.try_wait().unwrap() {
+            if let Some(exit) = worker.try_wait().unwrap() {
                 assert!(
                     exit.success(),
                     "Installed release worker failed: {:?}",
@@ -615,6 +714,11 @@ sys.exit(7)
             );
             std::thread::sleep(Duration::from_millis(100));
         }
+        running.store(false, Ordering::Release);
+        if let Some(server) = server {
+            server.join().unwrap().unwrap();
+        }
+        println!("Trelis agent={agent} preparation={prepared:?} handoff={handoff:?}");
         let status = read(&job.join("status.json")).unwrap();
         assert_eq!(status["state"], "complete");
         assert_eq!(status["model_startup"]["provenance"]["model_reused"], true);

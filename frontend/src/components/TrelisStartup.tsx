@@ -8,7 +8,7 @@ const macBuild = process.env.NEXT_PUBLIC_OATS_MAC === '1';
 type TrelisStartupState = { enabled: boolean; supported: boolean } & (
   | { platform?: 'windows' }
   | { platform: 'macos'; needsApproval: boolean; ready: boolean; busy: boolean; missingApp: boolean;
-      paused?: boolean; waitingForHelper?: boolean }
+      paused?: boolean; waitingForHelper?: boolean; inApp?: 'loading' | 'ready' | null }
 );
 
 export function TrelisStartup() {
@@ -20,6 +20,7 @@ export function TrelisStartup() {
   const changing = useRef(false);
   const mac = state?.platform === 'macos' ? state : null;
   const requested = !!(state?.enabled || mac?.needsApproval);
+  const showProgress = requested || !!mac?.inApp;
   const available = !!state?.supported && !mac?.missingApp;
 
   const refresh = useCallback(async () => {
@@ -46,7 +47,7 @@ export function TrelisStartup() {
   }, [refresh]);
 
   useEffect(() => {
-    if (!macBuild || !requested) return;
+    if (!macBuild || !showProgress) return;
     let active = true;
     let timer: number;
     const poll = async () => {
@@ -55,7 +56,7 @@ export function TrelisStartup() {
     };
     timer = window.setTimeout(poll, 5000);
     return () => { active = false; window.clearTimeout(timer); };
-  }, [refresh, requested]);
+  }, [refresh, showProgress]);
 
   async function change(enabled: boolean) {
     if (changing.current || !state || (enabled && !available)) return;
@@ -98,10 +99,13 @@ export function TrelisStartup() {
         ? 'Install Oats in Applications and reopen it from there to enable background startup.'
         : !mac?.supported
           ? 'Background startup requires Apple silicon and the full multilingual Trelis speech setup.'
-          : 'Trelis starts when you sign in to your Mac and stays ready after you quit Oats. It uses memory without opening a window or recording audio.'
+          : 'Opening Oats prepares Trelis for the first meeting. Turn this on to start when you sign in to your Mac and stay ready after you quit Oats. It uses memory without opening a window or recording audio.'
       : state.supported
         ? 'Trelis starts at Windows sign-in and reloads after meetings and when you quit Oats. While waiting, it uses GPU memory without opening an Oats window or recording audio. Turn this off to stop background starts.'
         : 'Keeping Trelis ready in the background requires a compatible GPU setup.'}
+    </p>}
+    {mac?.inApp && !requested && <p role="status" className="mt-2 text-xs">
+      {mac.inApp === 'ready' ? 'Trelis is ready for the first meeting while Oats is open.' : 'Preparing Trelis for the first meeting…'}
     </p>}
     {mac && requested && !mac.missingApp && <div className="mt-2 text-xs leading-5">
       {mac.needsApproval ? <>

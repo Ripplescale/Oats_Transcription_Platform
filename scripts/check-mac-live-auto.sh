@@ -43,4 +43,4 @@ rows = runpy.run_path("scripts/trelis_native/verify_live_auto.py")["packets"](se
 stop = [dict(kind="capture_stopped", at_seconds=5), dict(kind="capture_finalized")]
 (session / "timeline.jsonl").write_text("".join(rows[:5]) + "".join(json.dumps(r) + "\n" for r in stop))
 PY
-cargo test --locked --manifest-path frontend/src-tauri/capture-core-tests/Cargo.toml --lib prepared_release_worker_accepts_installed_runtime -- --ignored
+cargo test --locked --manifest-path frontend/src-tauri/capture-core-tests/Cargo.toml --lib prepared_release_worker_accepts_installed_runtime -- --ignored --nocapture

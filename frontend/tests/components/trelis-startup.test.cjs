@@ -91,6 +91,22 @@ const toggleOf = view => view.root.findAllByType('button').find(node => node.pro
 const detailOf = view => view.root.findByProps({ id: 'trelis-startup-detail' }).children.join('');
 const statusOf = view => view.root.findByProps({ role: 'status' }).children.join('');
 
+test('a foreground first meeting never advertises login startup or a persistent model', async t => {
+  const host = macWindow();
+  let status = { ...macStatus, inApp: 'loading' };
+  const view = await render(t, async () => status, 'Macintosh', host);
+  assert.equal(toggleOf(view).checked, false);
+  assert.match(statusOf(view), /Preparing Trelis for the first meeting/);
+  status = { ...macStatus, inApp: 'ready' };
+  await act(host.poll);
+  assert.match(statusOf(view), /ready.*while Oats is open/);
+  assert.equal(toggleOf(view).checked, false);
+  status = macStatus;
+  await act(host.poll);
+  assert.equal(host.timers.size, 0);
+  assert.equal(view.root.findAllByProps({ role: 'status' }).length, 0);
+});
+
 test('Mac startup is opt-in, opens Login Items on request, and refreshes pending and active status', async t => {
   const host = macWindow(), calls = [];
   let status = macStatus;
