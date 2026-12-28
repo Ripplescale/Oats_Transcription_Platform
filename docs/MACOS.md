@@ -2,13 +2,15 @@
 
 Use an Apple silicon Mac (M1 or newer) with macOS 15 or later. Check **Apple menu → About This Mac → Chip**. The disk image below is for Apple silicon only.
 
-## Install Oats
+## Install the 0.9.4 test build
 
-1. Download [Oats-arm64.dmg](https://github.com/Ripplescale/Oats_Transcription_Platform/releases/download/mac-preview-0.9.4/Oats-arm64.dmg). If you have an earlier preview, finish any recordings and quit Oats first.
+1. Sign in to GitHub, download [Oats-Mac-arm64.zip](https://github.com/Ripplescale/Oats_Transcription_Platform/actions/runs/52378771112/artifacts/18085849315) and unzip it. This build includes background startup. The Actions download expires on January 11, 2027. If you have an earlier preview, finish any recordings and quit Oats first.
 2. Open the disk image, drag **oats** to **Applications**, then eject the disk image. Start Oats from Applications.
 3. In **Settings → Transcription**, choose **Download full speech setup**. Leave about 10 GB free, or 14 GB with the extra languages for Tamil. Keep Oats open until setup finishes. It includes its own Python environment.
 
-This [preview](https://github.com/Ripplescale/Oats_Transcription_Platform/releases/tag/mac-preview-0.9.4) is ad hoc signed and lacks Apple Developer ID signing and notarization. macOS or workplace policy may block the app or its login helper. Keep system protections enabled. For an optional integrity check, download **SHA256SUMS** from the same release and run `shasum -a 256 -c SHA256SUMS` in the folder containing both files.
+The [earlier public preview](https://github.com/Ripplescale/Oats_Transcription_Platform/releases/tag/mac-preview-2b3356a) is available without signing in. It has live language switching and shows version 0.9.1. Background startup and early words require the 0.9.4 test build.
+
+Both previews are ad hoc signed and lack Apple Developer ID signing and notarization. macOS or workplace policy may block the app or its login helper. Keep system protections enabled. For an optional integrity check, run `shasum -a 256 -c SHA256SUMS` in the extracted folder containing both files.
 
 ## Switch between Hinglish and Tamil during a call
 
