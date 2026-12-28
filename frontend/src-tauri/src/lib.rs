@@ -514,7 +514,8 @@ fn trelis_startup_preference(window: &tauri::WebviewWindow, change: Option<bool>
         Ok(serde_json::json!({
             "platform": "macos", "supported": supported, "enabled": status == Status::Enabled,
             "needsApproval": status == Status::RequiresApproval, "missingApp": status == Status::NotFound,
-            "ready": status == Status::Enabled && activity == Some("ready"), "busy": activity == Some("busy")
+            "ready": status == Status::Enabled && activity == Some("ready"), "busy": activity == Some("busy"),
+            "paused": activity == Some("idle"), "waitingForHelper": activity.is_none()
         }))
     }
     #[cfg(not(any(windows, all(target_os = "macos", target_arch = "aarch64"))))]

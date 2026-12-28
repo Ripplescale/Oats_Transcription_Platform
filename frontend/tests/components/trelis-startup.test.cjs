@@ -115,7 +115,13 @@ test('Mac startup is opt-in, opens Login Items on request, and refreshes pending
   await act(() => host.listeners.get('focus')());
   assert.match(statusOf(view), /Preparing/);
   assert.equal(view.root.findAllByType('button').length, 1);
-  status = { ...status, ready: true };
+  status = { ...macStatus, enabled: true, waitingForHelper: true };
+  await act(() => host.poll());
+  assert.match(statusOf(view), /Waiting.*still start a meeting/);
+  status = { ...macStatus, enabled: true, paused: true };
+  await act(() => host.poll());
+  assert.match(statusOf(view), /paused.*still start a meeting/);
+  status = { ...macStatus, enabled: true, ready: true };
   await act(() => host.poll());
   assert.match(statusOf(view), /ready for your next meeting/);
   status = { ...status, busy: true };

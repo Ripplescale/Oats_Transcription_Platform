@@ -2,12 +2,12 @@
 
 Oats keeps a local copy of the speech model in RAM while it turns speech into words. Smaller temporary buffers make room for other apps, particularly during long calls. They do little to change the size of that model.
 
-**A 32 GB PC can still run low.** If Excel, PowerPoint and the calling app leave 5 GiB available when Oats opens, Oats skips background loading. When the call starts, Oats loads the model for live transcription. Loading then can delay the first words. Once the model is working, it needs the same space as it would on an otherwise empty desktop. That leaves roughly 1 GiB for everything else that needs more memory. If Windows has to keep moving data between RAM and disk, switching slides and editing cells can feel slow. CPU and graphics contention can also cause lag.
+**A 32 GB PC can still run low.** If Excel, PowerPoint and the calling app leave 5 GiB available, a model using 4 GiB leaves roughly 1 GiB for other work. Paging, CPU load and graphics contention can slow down editing documents during a call.
 
 ## What changed
 
-- On Windows, Oats prepares the meeting model and dictation interface in advance only with more than 16 GiB installed and at least 8 GiB available. Setting `OATS_LOW_MEMORY=1` forces on-demand loading. These thresholds control advance loading only.
-- Oats checks idle workers every 30 seconds. It releases them below 4 GiB available, or after 10 idle minutes even on a roomy PC. On small PCs, dictation releases its worker as soon as the session ends. Once a meeting owns the preloaded model, this cleanup cannot interrupt it.
+- On supported Windows GPUs, Oats prepares the meeting model when the app starts. **Keep Trelis ready in the background** also prepares it at sign-in, between meetings and after you quit.
+- On Apple silicon, turn on the same setting to keep the full MLX model in memory. The Mac helper yields to dictation, speech setup and incompatible jobs. It can release the idle model under memory pressure. These checks never evict an active meeting.
 - Oats processes smaller groups of audio frames, shares timing records across worker passes and streams checkpoints to disk. The same model, audio windows, decoder prompts, recording and recovery rules stay in place.
 - Live rendering keeps review text and speaker labels. Completed, imported historical meetings can leave the workflow's memory. Opening an older note uses the locally saved workspace. Recovery, retries and incomplete imports keep their original job pointers.
 

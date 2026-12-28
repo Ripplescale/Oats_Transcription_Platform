@@ -28,3 +28,19 @@ PY
 "$runtime" -I -B scripts/trelis_native/prepare.py live-auto
 sysctl -n machdep.cpu.brand_string
 "$runtime" -I -B scripts/trelis_native/verify_live_auto.py "$root"
+# Independently exercise the source snapshot that the desktop writes into
+# each job. The fixture is five seconds of the same public speech, finalized.
+export OATS_VERIFIED_FIXTURE="$(mktemp -d)"
+"$runtime" -I -B - "$root/runtime.json" <<'PY'
+import json, os, runpy, shutil, sys
+from pathlib import Path
+fixture = Path(os.environ["OATS_VERIFIED_FIXTURE"])
+shutil.copyfile(sys.argv[1], fixture / "runtime.json")
+session = fixture / "sample"
+session.mkdir()
+(session / "session.json").write_text(json.dumps({"session_id": "sample"}))
+rows = runpy.run_path("scripts/trelis_native/verify_live_auto.py")["packets"](session)
+stop = [dict(kind="capture_stopped", at_seconds=5), dict(kind="capture_finalized")]
+(session / "timeline.jsonl").write_text("".join(rows[:5]) + "".join(json.dumps(r) + "\n" for r in stop))
+PY
+cargo test --locked --manifest-path frontend/src-tauri/capture-core-tests/Cargo.toml --lib prepared_release_worker_accepts_installed_runtime -- --ignored

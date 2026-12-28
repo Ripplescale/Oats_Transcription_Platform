@@ -110,6 +110,7 @@ pub(crate) fn activity(root: &Path) -> Option<&'static str> {
         b'R' => Some("ready"),
         b'B' => Some("busy"),
         b'L' => Some("loading"),
+        b'I' => Some("idle"),
         _ => None,
     }
 }
@@ -239,6 +240,9 @@ impl Warm {
             return false;
         }
         if !self.ready {
+            if self.dir.path().join("handoff.failed.json").is_file() {
+                return false;
+            }
             self.ready = read(&self.dir.path().join("handoff.ready.json"))
                 .is_some_and(|m| m["backend"] == "mlx" && m["pid"] == self.child.id());
         }
@@ -303,8 +307,10 @@ impl Pool {
                     b'B'
                 } else if self.worker.as_ref().is_some_and(|w| w.ready) {
                     b'R'
-                } else {
+                } else if self.worker.is_some() {
                     b'L'
+                } else {
+                    b'I'
                 };
                 stream.write_all(&[state])?;
             }
@@ -395,7 +401,11 @@ pub(super) fn serve(
             if Instant::now() >= next_check {
                 next_check = Instant::now() + Duration::from_secs(5);
                 if !allowed() {
-                    pool.worker.take();
+                    // Releasing the idle weights can itself make memory look
+                    // plentiful again. Avoid a tight load/evict loop.
+                    if pool.worker.take().is_some() {
+                        retry = Instant::now() + RETRY;
+                    }
                 } else {
                     if pool.worker.as_ref().is_some_and(|w| {
                         read(&root.join("runtime.json")).as_ref() != Some(&w.installed)
@@ -552,5 +562,70 @@ sys.exit(7)
         running.store(false, Ordering::Release);
         server.join().unwrap().unwrap();
         assert!(activity(root).is_none());
+    }
+
+    // The lightweight socket test above uses a stand-in process. This second
+    // check exercises the desktop's embedded source, snapshot and real Metal
+    // interpreter after the packaged installer finishes on the disposable Mac.
+    #[test]
+    #[ignore = "requires the verified Mac CI install and public fixture"]
+    fn prepared_release_worker_accepts_installed_runtime() {
+        use super::super::{worker_command, WorkerKind};
+        assert_eq!(std::env::var("GITHUB_ACTIONS").unwrap(), "true");
+        let fixture = PathBuf::from(std::env::var_os("OATS_VERIFIED_FIXTURE").unwrap());
+        let root = tempfile::tempdir().unwrap();
+        let current = root.path().join("runtime.json");
+        fs::copy(fixture.join("runtime.json"), &current).unwrap();
+        let mut worker = Warm::spawn(root.path(), |config, path| {
+            worker_command(WorkerKind::Transcription, config, path, Some("trelis"))
+        })
+        .unwrap();
+        while !worker.ready {
+            assert!(
+                worker.healthy(),
+                "The release worker could not prepare the installed model"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let job = root.path().join("jobs").join(&id);
+        fs::create_dir_all(&job).unwrap();
+        let candidate = crate::bundled_asr_runtime::candidate_config(&job, &current).unwrap();
+        fs::copy(candidate, job.join("runtime-snapshot.json")).unwrap();
+        let request = json!({"job_id": id, "profile":"trelis-auto", "language_mode":"hinglish",
+            "workflow_role":"live-final", "session_dir":fixture.join("sample")});
+        fs::write(job.join("request.json"), request.to_string()).unwrap();
+        let handoff = worker
+            .offer(root.path(), &id)
+            .expect("Expected the installed MLX configuration");
+        worker.commit(handoff).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            if let Some(exit) = worker.child.try_wait().unwrap() {
+                assert!(
+                    exit.success(),
+                    "Installed release worker failed: {:?}",
+                    read(&job.join("status.json")).map(|s| s["error"].clone())
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Installed worker did not complete"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let status = read(&job.join("status.json")).unwrap();
+        assert_eq!(status["state"], "complete");
+        assert_eq!(status["model_startup"]["provenance"]["model_reused"], true);
+        for track in ["system", "microphone"] {
+            assert_eq!(status["cursors"][track].as_f64(), Some(5.0));
+            assert!(status["segments"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|seg| seg["source_track"] == track
+                    && seg["text"].as_str().is_some_and(|s| !s.trim().is_empty())));
+        }
     }
 }

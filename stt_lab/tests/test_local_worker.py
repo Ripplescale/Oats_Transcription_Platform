@@ -1602,6 +1602,24 @@ class LocalWorkerTests(unittest.TestCase):
             self.assertEqual(worker.prewarm_then_run(config, handoff), 0)
             execute.assert_not_called()
 
+    def test_apple_signin_marks_only_a_successful_prime_as_ready(self):
+        registry = self.root / 'models.json'
+        write_json(registry, {'models': [{'id': 'trelis', 'decoding': {}}]})
+        config = self.root / 'startup.json'
+        write_json(config, {'registry_path': str(registry), 'models': {'trelis': {'backend': 'mlx'}}})
+        for result in ('ok', 'failed'):
+            handoff = self.root / f'{result}.json'
+            with patch.object(worker, 'disable_network'), \
+                 patch.object(worker, 'parent_alive', side_effect=[True, False]), \
+                 patch.object(worker, 'warmup', return_value={'status': result}) as prime, \
+                 patch.object(worker, 'run_job') as execute:
+                self.assertEqual(worker.prewarm_then_run(config, handoff), 0)
+                self.assertTrue(prime.call_args.args[1]['prime_mlx'])
+                execute.assert_not_called()
+            self.assertEqual(handoff.with_suffix('.ready.json').exists(), result == 'ok')
+            self.assertEqual(handoff.with_suffix('.failed.json').exists(), result == 'failed')
+            self.assertFalse((self.root / 'status.json').exists())
+
     def test_gpu_warmup_emits_no_transcript_and_failure_keeps_audio(self):
         row = self.chunk(0, np.zeros(16000))
         self.journal([row, {'kind':'capture_stopped','at_seconds':1}, {'kind':'capture_finalized'}])

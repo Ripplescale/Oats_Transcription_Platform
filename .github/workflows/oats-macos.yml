@@ -25,7 +25,7 @@ permissions:
   contents: read
 concurrency:
   group: oats-mac-verified-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.ref == 'refs/heads/codex/mac-main-integration' }}
 
 jobs:
   windows-compatibility:
@@ -63,8 +63,33 @@ jobs:
           python -m pip install --only-binary=:all: --no-deps --require-hashes --target $clang -r scripts/windows-release-build-requirements.txt
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $env:LIBCLANG_PATH = Join-Path $clang 'clang/native'
+          # Use the same pinned ONNX runtime stage as the Windows installer.
+          # Otherwise ort-sys tries to copy a different DirectML distribution.
+          $native = Join-Path $env:GITHUB_WORKSPACE 'frontend/src-tauri'
+          $version = (Get-Content frontend/package.json -Raw | ConvertFrom-Json).version
+          node scripts/windows-update-feed.cjs prepare-stage $env:GITHUB_WORKSPACE $version
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:ORT_LIB_LOCATION = Join-Path $native 'binaries/onnxruntime'
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'oats-target'
+          $env:CMAKE_BUILD_PARALLEL_LEVEL = '2'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = (& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath).Trim()
+          if (!$vs) { throw 'Missing Visual Studio C++ tools' }
+          $redist = Get-ChildItem -LiteralPath "$vs/VC/Redist/MSVC" -Directory |
+            Where-Object { $_.Name -match '^\d+\.\d+\.\d+$' } |
+            Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+          $crt = New-Item -ItemType Directory -Path "$native/binaries/msvc-runtime" -Force
+          $files = Get-ChildItem -LiteralPath "$($redist.FullName)/x64/Microsoft.VC143.CRT" -Filter '*.dll' -File
+          if (!$files) { throw 'Missing Microsoft redistributable' }
+          foreach ($file in $files) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $file.FullName
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') { throw 'Microsoft runtime verification failed.' }
+            Copy-Item -LiteralPath $file.FullName -Destination $crt.FullName
+          }
+          Import-Module "$vs/Common7/Tools/Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64' | Out-Null
           Set-Location frontend/src-tauri
-          cargo check --locked --lib
+          cargo check --locked --lib --target x86_64-pc-windows-msvc
   capture-tests:
     if: github.ref == 'refs/heads/codex/oats-mac-low-memory'
     runs-on: macos-15
@@ -144,7 +169,7 @@ jobs:
         run: bash scripts/prepare-macos.sh --check
       - name: Test recording workflow
         working-directory: frontend
-        run: node --test tests/lib/local-transcription-workflow.test.cjs tests/lib/transcript-workspace.test.cjs
+        run: node --test tests/lib/local-transcription-workflow.test.cjs tests/lib/transcript-workspace.test.cjs tests/components/trelis-startup.test.cjs tests/components/mac-speech-setup.test.cjs
       # A single arm64 runner can verify capture, setup and live speech directly
       # from the DMG without queuing two more Macs or downloading models twice.
       - name: Check native capture and live language decisions on the preview Mac

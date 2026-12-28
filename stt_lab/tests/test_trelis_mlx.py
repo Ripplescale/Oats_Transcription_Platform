@@ -76,6 +76,10 @@ class TestMetalWorker(unittest.TestCase):
             stopped = _opening_preview({}, Path("job"), status, ["system"], 5, lambda: False)
             stopped["_opening_words"](["stale words"])
             writer.assert_called_once()
+            callback["_opening_words"](["नमस्ते", "hello"])
+            self.assertEqual(writer.call_count, 2)
+            self.assertEqual([r["source_track"] for r in writer.call_args.args[1]["live_partials"]],
+                             ["microphone", "system"])
 
     def test_partial_word_observer_filters_byte_fragments_and_preserves_both_tracks(self):
         from unittest.mock import Mock

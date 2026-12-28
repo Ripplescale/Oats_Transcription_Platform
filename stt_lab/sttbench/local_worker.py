@@ -437,11 +437,13 @@ def _live_end(profile, seconds, start, available, finalized, routing, runtime):
 def _opening_preview(runtime, job, status, tracks, end, keep_running):
     """Publish replaceable words, never a segment, source cursor or revision."""
     last = None
+    visible_tracks = set()
 
     def publish(words):
         nonlocal last
         now = time.monotonic()
-        if (last is not None and now - last < .18) or not keep_running():
+        first_on_track = any(text and track not in visible_tracks for track, text in zip(tracks, words))
+        if (not first_on_track and last is not None and now - last < .18) or not keep_running():
             return
         drafts = [{'id': f"{status['job_id']}-{track}-0", 'text': text, 'provisional': True,
                    'model_id': 'trelis', 'source_track': track, 'start_seconds': 0, 'end_seconds': end}
@@ -450,6 +452,7 @@ def _opening_preview(runtime, job, status, tracks, end, keep_running):
             return
         try:
             write_json(job / 'status.json', dict(status, state='running', phase='transcribing', live_partials=drafts))
+            visible_tracks.update(draft['source_track'] for draft in drafts)
             last = now
         except OSError:
             # Failure to display a provisional update must not abort a real decode.
@@ -792,6 +795,8 @@ def prewarm_then_run(config_path: Path, handoff_path: Path):
                   if runtime.get('meeting_direct_openvino') is True or runtime.get('backend') == 'mlx' else warmup(spec, runtime))
         if loaded['status'] != 'ok':
             print(f"Meeting model preload: {loaded.get('error')}", file=sys.stderr, flush=True)
+            if runtime.get('backend') == 'mlx':
+                write_json(handoff_path.with_suffix('.failed.json'), {'pid': os.getpid()})
         elif runtime.get('backend') == 'mlx':
             write_json(handoff_path.with_suffix('.ready.json'), {'pid': os.getpid(), 'backend': 'mlx'})
     except (OSError, ValueError, KeyError, StopIteration) as exc:
@@ -1114,6 +1119,7 @@ def run_locked(config_path: Path, request_path: Path):
 
     status.pop('error', None)
     last_idle_publication = None
+    opening_deadline = time.monotonic() + 10 if runtime.get('backend') == 'mlx' else 0
     speakers = None
     from sttbench.call_names import CallNames
     call_names = CallNames(session)
@@ -1283,7 +1289,11 @@ def run_locked(config_path: Path, request_path: Path):
                 if idle_key != last_idle_publication:
                     write_json(status_path, status)
                     last_idle_publication = idle_key
-                time.sleep(.5)
+                # Check for the fifth one-second packet promptly. A pause
+                # during that second must not keep a fast poll running.
+                opening_due = (opening and not status['segments'] and 4 <= status['available_audio_seconds'] < 5
+                               and time.monotonic() < opening_deadline)
+                time.sleep(.08 if opening_due else .5)
     except _RecoveryInterrupted:
         status['state'] = 'stopped'
     except Exception as exc:

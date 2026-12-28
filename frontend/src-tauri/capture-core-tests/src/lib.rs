@@ -70,7 +70,7 @@ mod local_worker_process;
 #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
 #[path = "../../src/trelis_mac_worker.rs"]
 mod mac_trelis;
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, all(target_os = "macos", target_arch = "aarch64"))))]
 mod prewarm_helpers {
     use super::local_worker_policy::{self as worker_policy, WorkerKind};
     use serde_json::Value;
@@ -84,6 +84,8 @@ mod prewarm_helpers {
 #[cfg(all(test, windows))]
 use {local_worker_policy::{self as worker_policy, WorkerKind}, local_worker_process::WorkerProcess,
     prewarm_helpers::{read_config as read, command as worker_command}};
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+use {local_worker_policy::WorkerKind, prewarm_helpers::command as worker_command};
 #[cfg(all(test, windows))]
 #[path = "../../src/meeting_model_prewarm.rs"]
 mod meeting_model_prewarm;

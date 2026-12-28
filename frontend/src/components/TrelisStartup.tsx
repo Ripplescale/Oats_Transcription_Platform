@@ -7,7 +7,8 @@ import { Switch } from '@/components/ui/switch';
 const macBuild = process.env.NEXT_PUBLIC_OATS_MAC === '1';
 type TrelisStartupState = { enabled: boolean; supported: boolean } & (
   | { platform?: 'windows' }
-  | { platform: 'macos'; needsApproval: boolean; ready: boolean; busy: boolean; missingApp: boolean }
+  | { platform: 'macos'; needsApproval: boolean; ready: boolean; busy: boolean; missingApp: boolean;
+      paused?: boolean; waitingForHelper?: boolean }
 );
 
 export function TrelisStartup() {
@@ -107,8 +108,11 @@ export function TrelisStartup() {
         <p role="status">Allow Oats to run in the background in System Settings → Login Items.</p>
         <button type="button" className="font-medium text-[var(--xx-accent)] underline" disabled={saving}
           onClick={openLoginItems}>Open Login Items</button>
-      </> : available && <p role="status">{mac.busy ? 'Trelis is in use.' : mac.ready
-        ? 'Trelis is ready for your next meeting.' : 'Preparing Trelis…'}</p>}
+      </> : available && <p role="status">{mac.busy ? 'Trelis is in use.'
+        : mac.ready ? 'Trelis is ready for your next meeting.'
+        : mac.paused ? 'Background preparation is paused. You can still start a meeting.'
+        : mac.waitingForHelper ? 'Waiting for the Mac background helper. You can still start a meeting.'
+        : 'Preparing Trelis…'}</p>}
     </div>}
     {(error || readingError) && <p role="alert" className="mt-2 text-xs text-red-700">{error || readingError}</p>}
   </section>;
