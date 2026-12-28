@@ -8,7 +8,7 @@ Record a call and take notes, or speak into the app where you are already writin
 
 **[Download for Windows](https://github.com/Ripplescale/Oats_Transcription_Platform/releases/latest/download/Oats-Setup.exe)** · [Windows setup](docs/COMPLETE_SETUP.md)
 
-**[Apple silicon preview with live Auto](https://github.com/Ripplescale/Oats_Transcription_Platform/releases/download/mac-preview-2b3356a/Oats-arm64.dmg)** · [Faster 0.9.4 test build and setup](docs/MACOS.md)
+**[Download for Mac 0.9.4 (Apple silicon preview)](https://github.com/Ripplescale/Oats_Transcription_Platform/releases/download/v0.9.4/Oats-arm64.dmg)** · [Mac setup](docs/MACOS.md)
 
 [Releases](https://github.com/Ripplescale/Oats_Transcription_Platform/releases) · [How it works](docs/HOW_IT_WORKS.md)
 
@@ -18,7 +18,7 @@ Record a call and take notes, or speak into the app where you are already writin
 
 **Explore:** [Transcription](#meeting-transcription) · [Dictation](#dictation-into-another-app) · [Notes and organisation](#notes-and-organisation) · [Install and update](#install-and-update)
 
-The feature guide below describes Windows. Both [Mac previews](docs/MACOS.md) support live Hinglish and Tamil switching on Apple silicon with macOS 15 or newer. The 0.9.4 test build adds background startup and earlier first words. Mac dictation currently uses copy and paste.
+The feature guide below describes Windows. The [Mac preview](docs/MACOS.md) supports live Hinglish and Tamil switching on Apple silicon with macOS 15 or newer. It can keep Trelis ready between meetings for faster first words. Mac dictation uses copy and paste.
 
 ## Two ways to use oats
 
