@@ -434,8 +434,32 @@ def _live_end(profile, seconds, start, available, finalized, routing, runtime):
     return next(routing.parts(start, end, routing.events))[1]
 
 
+def _opening_preview(runtime, job, status, tracks, end, keep_running):
+    """Publish replaceable words, never a segment, source cursor or revision."""
+    last = None
+
+    def publish(words):
+        nonlocal last
+        now = time.monotonic()
+        if (last is not None and now - last < .18) or not keep_running():
+            return
+        drafts = [{'id': f"{status['job_id']}-{track}-0", 'text': text, 'provisional': True,
+                   'model_id': 'trelis', 'source_track': track, 'start_seconds': 0, 'end_seconds': end}
+                  for track, text in zip(tracks, words) if text]
+        if not drafts:
+            return
+        try:
+            write_json(job / 'status.json', dict(status, state='running', phase='transcribing', live_partials=drafts))
+            last = now
+        except OSError:
+            # Failure to display a provisional update must not abort a real decode.
+            pass
+
+    return dict(runtime, _opening_words=publish)
+
+
 def _ready_mlx_pair(spec, runtime, status, session, rows, available, job, profile, seconds,
-                    finalized, keep_running, routing=None):
+                    finalized, keep_running, routing=None, *, opening=False):
     """Batch only aligned, committed windows that would both run this pass."""
     from sttbench.runtime.api import transcribe_mlx_pair
     if any(_pending_recovery(status, t) is not None for t in TRACKS):
@@ -457,6 +481,8 @@ def _ready_mlx_pair(spec, runtime, status, session, rows, available, job, profil
     if any(result is not None for result, _ in prepared.values()):
         # One side is silent. Send only the other through ordinary recognition.
         return prepared
+    if opening and start == 0:
+        runtime = _opening_preview(runtime, job, status, TRACKS, ends[0], keep_running)
     results = transcribe_mlx_pair(spec, paths, runtime, should_continue=keep_running)
     if any(result.get('status') == 'cancelled' for result in results):
         raise _RecoveryInterrupted()
@@ -1064,6 +1090,9 @@ def run_locked(config_path: Path, request_path: Path):
         'live_qualified': False, 'speaker_identification': 'unavailable', 'timestamp_kind': 'audio_window'}
     if status.get('identity_sha256') != identity_hash:
         raise ValueError('Cannot resume changed model, input or worker identity')
+    # A crash can leave the last provisional view on disk. It has no authority
+    # over the immutable recording, committed text or resume point.
+    status.pop('live_partials', None)
     status.setdefault('segments_revision', 0)
     status.setdefault('superseded_segments', [])
     disable_network()
@@ -1156,9 +1185,11 @@ def run_locked(config_path: Path, request_path: Path):
                     routing.prepare(rows, available, infer_window, keep_running)
             window_runtime = {**runtime, 'speech_gate': config.get('speech_gate')} if model == 'trelis' else runtime
             prepared = {}
+            opening = (runtime.get('backend') == 'mlx' and request.get('workflow_role') == 'live-final'
+                       and not finalized and request['profile'] == 'trelis-auto')
             if model == 'trelis' and runtime.get('backend') == 'mlx' and runtime.get('mlx_pair') is True:
                 prepared = _ready_mlx_pair(spec, window_runtime, status, session, rows, available, job,
-                                           request['profile'], seconds, finalized, keep_running, routing)
+                                           request['profile'], seconds, finalized, keep_running, routing, opening=opening)
             # Each track still has its own checkpoint, recovery and journal cursor.
             for track in TRACKS:
                 if _pending_recovery(status, track) is not None:
@@ -1189,8 +1220,14 @@ def run_locked(config_path: Path, request_path: Path):
                             status['live_auto_error'] = 'A language model failed. Trelis covered this window.'
                         status['segments'].extend(pieces)
                     else:
+                        infer = infer_window
+                        if opening and cursor == 0:
+                            def infer(spec, path, options):
+                                if path == target:
+                                    options = _opening_preview(options, job, status, [track], end, keep_running)
+                                return infer_window(spec, path, options)
                         evaluated = evaluate_window(spec, window_runtime, session, rows[track], cursor,
-                                                     end, target, infer=infer_window, gate=assess_window,
+                                                     end, target, infer=infer, gate=assess_window,
                                                      defer_recovery=model == 'trelis',
                                                      **({'prepared': prepared[track]} if track in prepared else {}))
                         segment = _segment_record(segment_id, track, request['profile'], model, cursor, end, evaluated)

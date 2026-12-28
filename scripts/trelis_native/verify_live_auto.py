@@ -239,6 +239,8 @@ def replay(root, work, observer_exe, preloaded):
     detector_script = worker.parent / "sttbench/recording_language.py"
     pipes = dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     live_times = {track: {} for track in TRACKS}
+    committed_times = {track: {} for track in TRACKS}
+    previews = {}
     backlog = []
     started = time.monotonic()
     python = options["python_executable"]
@@ -262,7 +264,13 @@ def replay(root, work, observer_exe, preloaded):
                                 report = read_status(status, session)
                                 elapsed = time.monotonic() - start
                                 for track, phase in visible(report.get("segments", []), sec - 1):
+                                    committed_times[track].setdefault(phase, round(elapsed, 6))
                                     live_times[track].setdefault(phase, round(elapsed, 6))
+                                for row in report.get("live_partials", []):
+                                    if row.get("provisional") and row["model_id"] == "trelis":
+                                        for track, phase in visible([row], sec - 1):
+                                            live_times[track].setdefault(phase, round(elapsed, 6))
+                                            previews.setdefault(track, row["text"])
                             # Poll more frequently only until both opening phrases arrive.
                             delay = .1 if all("initial" in t for t in live_times.values()) else .02
                             time.sleep(min(delay, max(0, sec - (time.monotonic() - start))))
@@ -295,7 +303,8 @@ def replay(root, work, observer_exe, preloaded):
     opening = {row["source_track"]: dict(audio_s=row["end_seconds"], timing=row["recognition_original"]["timing"])
                for row in report["segments"] if row["start_seconds"] == 0}
     print("AUTO_RESULT", json.dumps(dict(mode=mode, preload_s=round(preload, 3), model_reused=reused,
-          opening=opening, **timing_summary(live_times),
+          opening=opening, **timing_summary(live_times), committed=timing_summary(committed_times),
+          first_preview=previews,
           backend=model["backend"], startup=startup, detector_ready_s=round(detector_ready, 3),
           duration_s=DURATION, elapsed_s=round(elapsed, 3), drain_s=round(elapsed - DURATION, 3),
           first_text_s=live_times, backlog_before_each_5s_commit_s=backlog, state=report["state"],
@@ -305,7 +314,13 @@ def replay(root, work, observer_exe, preloaded):
         raise RuntimeError(report.get("error") or "Worker failed")
     if model["backend"] != "mlx" or reused is not preloaded:
         raise RuntimeError(f"Unexpected MLX cache state for {mode}: {reused}")
-    validate(report, live_times)
+    if report.get("live_partials"):
+        raise RuntimeError("Provisional words survived the final checkpoint")
+    for track, preview in previews.items():
+        first = next(row for row in report["segments"] if row["source_track"] == track and row["start_seconds"] == 0)
+        if not first["recognition_original"]["text"].startswith(preview):
+            raise RuntimeError(f"Opening words did not match the same decoder's result for {track}")
+    validate(report, committed_times)
 
 
 def run(root, work):

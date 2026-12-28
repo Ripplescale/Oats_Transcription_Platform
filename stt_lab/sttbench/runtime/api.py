@@ -651,14 +651,16 @@ def _mlx_trelis(spec, raw, config, result, checkpoint):
             observer.observe(n, token)
         return {"text": text, "decoding_diagnostics": observer.diagnostics(text)}
 
+    preview = config.get("_opening_words")
+    options = {"on_words": preview} if callable(preview) else {}
     if isinstance(raw, tuple):
-        decoded = engine.pair(raw, lang, maximum, checkpoint)
+        decoded = engine.pair(raw, lang, maximum, checkpoint, **options)
         if len(decoded) != 2:
             raise RuntimeFailure("incomplete_pair", "Expected exactly two independent Trelis outputs.")
         result["tracks"] = [recognized(*output) for output in decoded]
         result["provenance"]["shared_pair_timing"] = True
     else:
-        result.update(recognized(*engine.generate(raw, lang, maximum, checkpoint)))
+        result.update(recognized(*engine.generate(raw, lang, maximum, checkpoint, **options)))
     result["timing"]["inference_seconds"] = time.perf_counter() - started
 
 

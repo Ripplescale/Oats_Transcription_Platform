@@ -23,6 +23,8 @@ class TestMetalWorker(unittest.TestCase):
             stub = patch.object(api, target, return_value=value)
             stub.start()
             self.addCleanup(stub.stop)
+        from sttbench.runtime.trelis_mlx import Engine
+        self.actual_engine = Engine
         engine = patch("sttbench.runtime.trelis_mlx.Engine")
         self.engine = engine.start()
         self.addCleanup(engine.stop)
@@ -45,6 +47,50 @@ class TestMetalWorker(unittest.TestCase):
         self.assertEqual(api.warmup(self.spec, self.config)["status"], "ok")
         self.assertEqual(self.engine.call_count, 2)
         self.assertEqual(len(api._CACHE), 1)
+
+    def test_login_preparation_only_limits_synthetic_silence(self):
+        self.assertEqual(api.warmup(self.spec, dict(self.config, prime_mlx=True))["status"], "ok")
+        synthetic = self.engine.return_value.pair.call_args.args
+        self.assertEqual(synthetic[0], (bytes(160000), bytes(160000)))
+        self.assertEqual(synthetic[2], 2)
+        result = api.transcribe(self.spec, Path("speech.wav"), self.config)
+        self.assertTrue(result["provenance"]["model_reused"])
+        self.assertEqual(self.engine.return_value.generate.call_args.args[2], 440)
+        self.assertEqual(self.engine.call_count, 1)
+
+    def test_provisional_display_does_not_advance_saved_audio_or_revisions(self):
+        from sttbench.local_worker import _opening_preview
+        from sttbench import local_worker
+        status = dict(job_id="opening", state="waiting_for_audio", segments=[], cursors={}, segments_revision=0)
+        with patch.object(local_worker, "write_json") as writer:
+            callback = _opening_preview({}, Path("job"), status, ["microphone", "system"], 5, lambda: True)
+            callback["_opening_words"](["नमस्ते", ""])
+            shown = writer.call_args.args[1]
+            self.assertEqual(shown["state"], "running")
+            self.assertEqual(shown["live_partials"][0]["text"], "नमस्ते")
+            self.assertEqual(len(shown["live_partials"]), 1)
+            self.assertTrue(shown["live_partials"][0]["provisional"])
+            self.assertEqual(shown["live_partials"][0]["source_track"], "microphone")
+            self.assertNotIn("live_partials", status)
+            self.assertEqual((status["segments"], status["cursors"], status["segments_revision"]), ([], {}, 0))
+            stopped = _opening_preview({}, Path("job"), status, ["system"], 5, lambda: False)
+            stopped["_opening_words"](["stale words"])
+            writer.assert_called_once()
+
+    def test_partial_word_observer_filters_byte_fragments_and_preserves_both_tracks(self):
+        from unittest.mock import Mock
+        # Exercise the observer implementation without requiring MLX on Windows.
+        decoder = Mock()
+        decoder._text.side_effect = lambda ids: (ids, {0: "", 1: "नम", 2: "नमस्ते आ", 3: "we speak", 4: "we speak Hindi",
+                                                       5: "invalid\ufffd word"}[ids[0]])
+        seen = []
+        observe = self.actual_engine._observer(decoder, seen.append)
+        observe([[1], [5]])
+        self.assertEqual(seen, [])
+        observe([[2], [3]])
+        observe([[2], [3]])
+        observe([[2, 50257], [4]])
+        self.assertEqual(seen, [["नमस्ते", "we"], ["नमस्ते आ", "we speak"]])
 
     def test_reject_unverified_files_and_wrong_model_without_fallback(self):
         for spec, cfg in [(dict(self.spec, source_revision="different"), self.config),

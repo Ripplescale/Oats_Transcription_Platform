@@ -149,7 +149,7 @@ def load(model_path: Path, mode: str, checkpoint=lambda: None):
             x = x + linear(nn.gelu(linear(state, layer + "fc1")), layer + "fc2")
         return norm(x, side + ".layer_norm")
 
-    def batch(windows, language, max_tokens=440, checkpoint=lambda: None):
+    def batch(windows, language, max_tokens=440, checkpoint=lambda: None, on_tokens=None):
         """Two tracks may share the weight reads, never their attention state."""
         if not 1 <= len(windows) <= 2:
             raise ValueError("Expected a single window or a two-track pair")
@@ -183,6 +183,8 @@ def load(model_path: Path, mode: str, checkpoint=lambda: None):
                 if not valid:
                     raise RuntimeError("Non-finite Trelis token score")
                 seq.append(row[0])
+            if on_tokens is not None:
+                on_tokens(generated)
 
         for step in range(max_tokens):
             checkpoint()
@@ -219,8 +221,8 @@ def load(model_path: Path, mode: str, checkpoint=lambda: None):
             consume(pending)
         return generated
 
-    def decode(raw_pcm_16k_bytes: bytes, language: str, max_tokens: int = 440, checkpoint=lambda: None) -> list[int]:
-        return batch([raw_pcm_16k_bytes], language, max_tokens, checkpoint)[0]
+    def decode(raw_pcm_16k_bytes: bytes, language: str, max_tokens: int = 440, checkpoint=lambda: None, on_tokens=None) -> list[int]:
+        return batch([raw_pcm_16k_bytes], language, max_tokens, checkpoint, on_tokens)[0]
 
     decode.batch = batch
     return decode
@@ -235,11 +237,34 @@ class Engine:
         self.decoder = ByteLevel()
         self.decode = load(path, mode, checkpoint)
 
-    def generate(self, raw, language, maximum, checkpoint):
-        return self._text(self.decode(raw, language, maximum, checkpoint))
+    def _observer(self, callback):
+        if callback is None:
+            return None
+        previous = None
 
-    def pair(self, windows, language, maximum, checkpoint):
-        return [self._text(ids) for ids in self.decode.batch(windows, language, maximum, checkpoint)]
+        def observe(sequences):
+            nonlocal previous
+            # MLX has already materialized these IDs for EOS detection. The
+            # observer never reads GPU state, changes logits or feeds text back.
+            words = []
+            for sequence in sequences:
+                text = self._text(sequence)[1]
+                # Withhold the unfinished word and incomplete UTF-8 bytes.
+                prefix = text if sequence and sequence[-1] == 50257 else text.rpartition(" ")[0]
+                prefix = prefix.strip()
+                words.append(prefix if "\ufffd" not in prefix and any(c.isalnum() for c in prefix) else "")
+            if any(words) and words != previous:
+                previous = words
+                callback(words)
+
+        return observe
+
+    def generate(self, raw, language, maximum, checkpoint, on_words=None):
+        return self._text(self.decode(raw, language, maximum, checkpoint, self._observer(on_words)))
+
+    def pair(self, windows, language, maximum, checkpoint, on_words=None):
+        sequences = self.decode.batch(windows, language, maximum, checkpoint, self._observer(on_words))
+        return [self._text(ids) for ids in sequences]
 
     def _text(self, ids):
         text = self.decoder.decode([self.tokens[i] for i in ids if i < 50257]).strip()
