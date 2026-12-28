@@ -40,6 +40,9 @@ use worker_process::WorkerProcess;
 #[cfg(windows)]
 #[path = "meeting_model_prewarm.rs"]
 mod meeting_model_prewarm;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "trelis_mac_worker.rs"]
+pub(crate) mod mac_trelis;
 type WorkerChildren = HashMap<(WorkerKind, String), WorkerProcess>;
 static CHILDREN: Lazy<Mutex<WorkerChildren>> = Lazy::new(|| Mutex::new(HashMap::new()));
 static DELETING_SESSIONS: Lazy<Mutex<HashSet<String>>> = Lazy::new(|| Mutex::new(HashSet::new()));
@@ -185,7 +188,7 @@ fn require_runtime_profile(config: &Value, profile: &str) -> Result<(), String> 
     let (model, seconds) = profile_parts(profile)?;
     if profile == "trelis-auto" {
         if !trelis_live_gpu(config) {
-            return Err("Automatic live Trelis requires a configured OpenVINO GPU runtime.".into());
+            return Err("Automatic live Trelis requires a compatible local runtime.".into());
         }
         if !registry_supports_profile(runtime_registry(config).as_ref(), profile) {
             return Err("Automatic live Trelis requires a runtime with both 5-second and 10-second windows. Update the local STT runtime; saved recordings are preserved.".into());
@@ -394,9 +397,27 @@ fn worker_command(kind: WorkerKind, config: &Value, config_file: &Path, model: O
     Ok(command)
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn run_mac_preloader(root: &Path) {
+    let mut memory = sysinfo::System::new();
+    let _ = mac_trelis::serve(root,
+        |cfg, path| worker_command(WorkerKind::Transcription, cfg, path, Some("trelis")),
+        || {
+            memory.refresh_memory();
+            let available = memory.available_memory();
+            std::env::var_os("OATS_LOW_MEMORY").as_deref() != Some(std::ffi::OsStr::new("1"))
+                && available >= 1024 * 1024 * 1024
+                && crate::trelis_mac_service::status() == Ok(crate::trelis_mac_service::Status::Enabled)
+        },
+        || true,
+    );
+}
+
 fn launch_process(kind: WorkerKind, id: &str, config_file: &Path, dir: &Path) -> Result<(),String> {
     if kind == WorkerKind::Transcription { segment_retry::interrupt(None)?; }
     let _update_start = crate::updates::start_lease()?;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let _startup = mac_trelis::startup_change()?;
     let mut children = CHILDREN.lock().map_err(|e| e.to_string())?;
     if crate::audio::recording_commands::recovery_restart_requested() { return Err("oats is restarting to recover the recording. Wait for it to reopen before starting speech processing.".into()); }
     if RETENTION_BUSY.load(std::sync::atomic::Ordering::SeqCst) { return Err("Finishing recording storage cleanup. Try again in a moment.".into()); }
@@ -441,15 +462,24 @@ fn launch_process(kind: WorkerKind, id: &str, config_file: &Path, dir: &Path) ->
     if interruption.exists() { fs::remove_file(&interruption).map_err(|e| e.to_string())?; }
     #[cfg(windows)]
     let prewarmed = meeting_model_prewarm::take_for_job(model, &config, config_file, &request_file);
-    #[cfg(not(windows))]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let prewarmed = if model == Some("trelis") {
+        mac_trelis::lease(&data_root()?, id).map(WorkerProcess::from_preloaded)
+    } else { None };
+    #[cfg(not(any(windows, all(target_os = "macos", target_arch = "aarch64"))))]
     let prewarmed = { let _ = model; None };
     let mut child = match prewarmed {
         Some(child) => child,
         None => {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            let pause = mac_trelis::pause(&data_root()?);
             let mut command = worker_command(kind, &config, config_file, model)?;
             command.arg("--request").arg(request_file)
                 .stdout(Stdio::from(log.try_clone().map_err(|e| e.to_string())?)).stderr(Stdio::from(log));
-            WorkerProcess::spawn(&mut command).map_err(|e| format!("Local worker could not start safely: {e}"))?
+            let mut worker = WorkerProcess::spawn(&mut command).map_err(|e| format!("Local worker could not start safely: {e}"))?;
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            worker.hold_preload(pause);
+            worker
         }
     };
     let generation = child.generation;
@@ -689,6 +719,9 @@ fn capture_ready_for_final(session: &Path) -> Result<bool, String> {
 }
 
 fn trelis_live_gpu(config: &Value) -> bool {
+    if cfg!(target_os = "macos") && matches!(config["models"]["trelis"]["backend"].as_str(), Some("transformers" | "mlx")) {
+        return profile_for("trelis-20").is_ok_and(|profile| profile.supports_live(config));
+    }
     config["models"]["trelis"]["backend"] == "openvino" && config["models"]["trelis"]["device"] == "GPU"
 }
 
@@ -940,6 +973,11 @@ fn project_request_metadata(status: &mut Value, request: &Value) {
 }
 
 fn project_worker_lifecycle(status: &mut Value, exited: bool) {
+    // Provisional words never survive their owning process, including a
+    // crash between an opening preview and the first committed window.
+    if exited || status["state"] != "running" {
+        if let Some(object) = status.as_object_mut() { object.remove("live_partials"); }
+    }
     // A durable terminal checkpoint precedes Python/model teardown. Keep the
     // queue occupied until that process releases its resources; otherwise the
     // next transcription or automatic speaker job can fail during this gap.
@@ -1204,24 +1242,34 @@ async fn import_status(pool:&sqlx::SqlitePool,job_id:&str,meeting_id:&str,primar
             return Err("Canonical transcript changed without a newer segments revision".into());
         }
     }
+    let existing:Vec<(String,String,String,Option<f64>,Option<f64>,Option<f64>)>=sqlx::query_as("SELECT id,transcript,timestamp,audio_start_time,audio_end_time,duration FROM transcripts WHERE meeting_id=? AND instr(id,?)=1")
+        .bind(&child_id).bind(format!("{job_id}-")).fetch_all(&mut *tx).await.map_err(|e|e.to_string())?;
+    let existing_by_id: HashMap<_, _> = existing.iter().map(|row| (row.0.as_str(), row)).collect();
     // IDs are globally unique in transcripts; never ignore a collision in
     // another meeting even when the incoming segment happens to share its text.
     for window in active.iter().chain(archive.iter()) {
+        // The transaction already established ownership of these IDs in
+        // the current meeting. Check every other ID against all meetings.
+        if existing_by_id.contains_key(window.id.as_str()) { continue; }
         let owner:Option<String>=sqlx::query_scalar("SELECT meeting_id FROM transcripts WHERE id=?")
             .bind(&window.id).fetch_optional(&mut *tx).await.map_err(|e|e.to_string())?;
         if owner.as_deref().map(|owner|owner!=child_id).unwrap_or(false) { return Err("Segment ID collides with another meeting".into()); }
     }
     let active_ids:HashSet<_>=active.iter().map(|w|w.id.as_str()).collect();
     let archive_ids:HashSet<_>=archive.iter().map(|w|w.id.as_str()).collect();
-    let existing:Vec<(String,String,String,Option<f64>,Option<f64>,Option<f64>)>=sqlx::query_as("SELECT id,transcript,timestamp,audio_start_time,audio_end_time,duration FROM transcripts WHERE meeting_id=? AND instr(id,?)=1")
-        .bind(&child_id).bind(format!("{job_id}-")).fetch_all(&mut *tx).await.map_err(|e|e.to_string())?;
+    // Only a text or time change may replace a saved transcript row. This
+    // matches the guarded update below, including a previous NULL time.
+    let unchanged: HashSet<_> = active.iter().filter_map(|window| {
+        let previous = existing_by_id.get(window.id.as_str())?;
+        (previous.1 == window.text && previous.3 == Some(window.start)
+            && previous.4 == Some(window.end)).then_some(window.id.as_str())
+    }).collect();
     for (id,text,timestamp,start,end,duration) in &existing {
         if !active_ids.contains(id.as_str()) && !archive_ids.contains(id.as_str()) {
             if revision.is_none() { return Ok(json!({"meeting_id":child_id,"source_meeting_id":source_meeting_id,"imported_count":0,"stale_snapshot":true})); }
             return Err("Removed transcript segment is missing its archived snapshot".into());
         }
-        let changed=active.iter().find(|w|&w.id==id).map(|w|&w.text!=text || Some(w.start)!=*start || Some(w.end)!=*end).unwrap_or(true);
-        if changed {
+        if !unchanged.contains(id.as_str()) {
             preserve_raw(&mut tx,job_id,&child_id,&json!({"id":id,"text":text,"timestamp":timestamp,
                 "start_seconds":start,"end_seconds":end,"duration":duration,
                 "source_track":id.strip_prefix(&format!("{job_id}-")).and_then(|suffix|suffix.split('-').next()),
@@ -1246,7 +1294,8 @@ async fn import_status(pool:&sqlx::SqlitePool,job_id:&str,meeting_id:&str,primar
     for window in &active {
         // New classifier-skip windows remain absent as before; an existing row
         // selected as empty still updates so stale text cannot survive.
-        if window.text.is_empty() && !existing.iter().any(|row|row.0==window.id) { continue; }
+        if unchanged.contains(window.id.as_str()) { continue; }
+        if window.text.is_empty() && !existing_by_id.contains_key(window.id.as_str()) { continue; }
         let done = sqlx::query("INSERT INTO transcripts(id,meeting_id,transcript,timestamp,audio_start_time,audio_end_time,duration) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET transcript=excluded.transcript,timestamp=excluded.timestamp,audio_start_time=excluded.audio_start_time,audio_end_time=excluded.audio_end_time,duration=excluded.duration WHERE transcripts.meeting_id=excluded.meeting_id AND (transcripts.transcript IS NOT excluded.transcript OR transcripts.audio_start_time IS NOT excluded.audio_start_time OR transcripts.audio_end_time IS NOT excluded.audio_end_time)")
             .bind(&window.id).bind(&child_id).bind(&window.text)
             .bind(format!("{:02}:{:02}",window.start as u64/60,window.start as u64%60)).bind(window.start).bind(window.end).bind(window.end-window.start)
@@ -1425,6 +1474,34 @@ mod tests {
         sqlx::query_as("SELECT id,transcript,audio_start_time,audio_end_time FROM transcripts WHERE meeting_id=? ORDER BY audio_start_time,id")
             .bind(meeting).fetch_all(pool).await.unwrap()
     }
+    #[tokio::test]
+    async fn live_append_avoids_old_rows_and_preserves_timing_and_empty_edits() {
+        let pool = import_pool().await;
+        let a = window("job", "microphone", "0", 0., 1., "unchanged");
+        let b = window("job", "system", "0", 0., 1., "correct me");
+        let c = window("job", "system", "1", 1., 2., "");
+        let first = checkpoint("job", 1, vec![a.clone(), b.clone(), c.clone()], vec![]);
+        let result = import_status(&pool, "job", "source", true, &first).await.unwrap();
+        assert_eq!(result["imported_count"], 2);
+        let d = window("job", "microphone", "1", 1., 2., "new");
+        let mut next = checkpoint("job", 2, vec![a, b, c, d], vec![]);
+        let result = import_status(&pool, "job", "source", true, &next).await.unwrap();
+        assert_eq!(result["imported_count"], 1);
+        assert_eq!(raw_rows(&pool, "source").await.len(), 3);
+        next["segments_revision"] = json!(3);
+        next["segments"][0]["end_seconds"] = json!(0.875);
+        next["segments"][1]["text"] = json!("");
+        let updated = import_status(&pool, "job", "source", true, &next).await.unwrap();
+        assert_eq!(updated["imported_count"], 2);
+        let rows = raw_rows(&pool, "source").await;
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].3, 0.875);
+        assert_eq!(rows[1].1, "");
+        assert!(correction_source_matches(&pool, "source", "job-system-0", "correct me").await.unwrap());
+        let stable = import_status(&pool, "job", "source", true, &next).await.unwrap();
+        assert_eq!(stable["imported_count"], 0);
+    }
+
     #[tokio::test]
     async fn same_count_selection_updates_raw_and_preserves_correction_source_and_revision() {
         let pool=import_pool().await;

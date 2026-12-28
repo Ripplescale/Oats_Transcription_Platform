@@ -9,6 +9,7 @@ import { useRecordingState } from '@/contexts/RecordingStateContext';
 import { useConfig } from '@/contexts/ConfigContext';
 import { LOCAL_TRANSCRIPT_ONLY } from '@/lib/local-workflow';
 import { MeetingDetectionSettings } from '@/components/MeetingDetectionSettings';
+import { macBuild } from '@/components/MacSpeechSetup';
 
 export interface RecordingPreferences {
   save_folder: string;
@@ -31,6 +32,7 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
     preferred_system_device: null
   });
   const [loading, setLoading] = useState(true);
+  const [captureFolder, setCaptureFolder] = useState('');
   const [saving, setSaving] = useState(false);
   const [showRecordingNotification, setShowRecordingNotification] = useState(true);
   const { isRecording } = useRecordingState();
@@ -39,21 +41,25 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
   // Load recording preferences on component mount
   useEffect(() => {
     const loadPreferences = async () => {
+      let prefs: RecordingPreferences | undefined;
       try {
-        const prefs = await invoke<RecordingPreferences>('get_recording_preferences');
+        prefs = await invoke<RecordingPreferences>('get_recording_preferences');
         setPreferences(prefs);
       } catch (error) {
         console.error('Failed to load recording preferences:', error);
-        // If loading fails, get default folder path
+      }
+      // The local recorder follows the active workspace, even when preferences
+      // still contain a save folder from an older installation.
+      if (LOCAL_TRANSCRIPT_ONLY || !prefs) {
         try {
           const defaultPath = await invoke<string>('get_default_recordings_folder_path');
-          setPreferences(prev => ({ ...prev, save_folder: defaultPath }));
+          setCaptureFolder(defaultPath);
+          if (!prefs) setPreferences(prev => ({ ...prev, save_folder: defaultPath }));
         } catch (defaultError) {
           console.error('Failed to get default folder path:', defaultError);
         }
-      } finally {
-        setLoading(false);
       }
+      setLoading(false);
     };
 
     loadPreferences();
@@ -142,7 +148,7 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
       const micDevice = prefs.preferred_mic_device || 'Default';
       const systemDevice = prefs.preferred_system_device || 'Default';
       toast.success("Device preferences saved", {
-        description: `Microphone: ${micDevice}, System Audio: ${systemDevice}`
+        description: macBuild ? `Microphone · ${micDevice}` : `Microphone: ${micDevice}, System Audio: ${systemDevice}`
       });
     } catch (error) {
       console.error('Failed to save recording preferences:', error);
@@ -174,7 +180,14 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
 
       {/* Auto Save Toggle */}
       <MeetingDetectionSettings />
-      {LOCAL_TRANSCRIPT_ONLY && <div className="rounded-lg border bg-white p-4 space-y-2"><h4 className="font-medium">Audio is always saved while recording</h4><p className="text-sm text-gray-600">Microphone and system audio are stored separately under %LOCALAPPDATA%\STTApp\recordings. A combined WAV is created when recording stops.</p><p className="text-xs text-gray-500">Transcription can pause or fail while the recorder continues saving audio.</p></div>}
+      {LOCAL_TRANSCRIPT_ONLY && (
+        <div className="rounded-lg border bg-white p-4 space-y-2">
+          <h4 className="font-medium">Audio is saved on this computer</h4>
+          <p className="text-sm text-gray-600">Oats saves microphone and system audio on separate tracks while you record. When you stop, it also creates a combined WAV file.</p>
+          {captureFolder && <p className="text-xs text-gray-500 break-all">{captureFolder}</p>}
+          <p className="text-xs text-gray-500">Recording continues even if transcription falls behind.</p>
+        </div>
+      )}
       {!LOCAL_TRANSCRIPT_ONLY && <div className="flex items-center justify-between p-4 border rounded-lg">
         <div className="flex-1">
           <div className="font-medium">Save Audio Recordings</div>
@@ -245,7 +258,9 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
         <div className="border-t pt-6">
           <h4 className="text-base font-medium text-gray-900 mb-4">Default Audio Devices</h4>
           <p className="text-sm text-gray-600 mb-4">
-            Set your preferred microphone and system audio devices for recording. These will be automatically selected when starting new recordings.
+            {macBuild
+              ? 'Choose your microphone before starting a new recording.'
+              : 'Set your preferred microphone and system audio devices for recording. These will be automatically selected when starting new recordings.'}
           </p>
 
           {isRecording && (
@@ -254,7 +269,9 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
               aria-live="polite"
               className="text-sm text-amber-700 bg-amber-50 border border-amber-200 rounded-md p-2 mb-4"
             >
-              Device selection is locked while a recording is in progress. Connecting a new device mid-recording will not switch to it. Stop the current meeting to change devices.
+              {macBuild
+                ? 'Stop the current recording to choose a different microphone.'
+                : 'Device selection is locked while a recording is in progress. Connecting a new device mid-recording will not switch to it. Stop the current meeting to change devices.'}
             </p>
           )}
 
@@ -262,7 +279,7 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
             <DeviceSelection
               selectedDevices={{
                 micDevice: preferences.preferred_mic_device,
-                systemDevice: preferences.preferred_system_device
+                systemDevice: macBuild ? null : preferences.preferred_system_device
               }}
               onDeviceChange={handleDeviceChange}
               disabled={saving || isRecording}

@@ -116,10 +116,10 @@ def download_file(opener, url: str, partial: Path, entry: dict, attempts: int = 
             time.sleep(min(attempt + 1, 5))
 
 
-def fetch(model_id: str, direct=False) -> dict:
+def fetch(model_id: str, direct=False, *, lab_root: Path | None = None) -> dict:
     spec = load_spec(model_id)
     revision = spec["source_revision"]
-    root = runtime_root() / "models" / spec["id"] / revision
+    root = (lab_root or runtime_root()) / "models" / spec["id"] / revision
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({})) if direct else urllib.request.build_opener()
     api_url = f"https://huggingface.co/api/models/{spec['repo_id']}/revision/{revision}?blobs=true"
     with opener.open(api_url, timeout=60) as response:

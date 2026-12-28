@@ -135,6 +135,8 @@ fn recognize(row: &SavedRow, id: &str) -> Result<Value, String> {
     fs::write(&request_file, serde_json::to_vec(&part).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     if guard.0.load(Ordering::Acquire) { return Err("The saved-audio preview was interrupted.".into()); }
     let mut command = worker_command(WorkerKind::Transcription, &config, &candidate, Some(selected.model))?;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let _pause = mac_trelis::pause(&data_root()?);
     command.arg("--preview-segment").arg(&request_file).stdout(Stdio::null()).stderr(Stdio::null());
     let mut child = WorkerProcess::spawn(&mut command).map_err(|_| "The local preview worker could not start.")?;
     // Model cold start alone can exceed a minute on integrated graphics.

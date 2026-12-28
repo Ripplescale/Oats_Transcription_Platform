@@ -2,17 +2,23 @@
 
 **Local multilingual meeting transcription and Hindi–English dictation.**
 
-Record a call and take notes, or speak into the app where you are already writing. oats runs speech recognition on your Windows PC and keeps your recordings, notes and transcripts locally.
+Record a call and take notes, or speak into the app where you are already writing. oats runs speech recognition locally and keeps your recordings, notes and transcripts on your computer.
 
 *I listen and I don't judge.*
 
-**[Download for Windows](https://github.com/Ripplescale/Oats_Transcription_Platform/releases/latest/download/Oats-Setup.exe)** · [Installation guide](docs/COMPLETE_SETUP.md) · [Releases](https://github.com/Ripplescale/Oats_Transcription_Platform/releases) · [How it works](docs/HOW_IT_WORKS.md)
+**[Download for Windows](https://github.com/Ripplescale/Oats_Transcription_Platform/releases/latest/download/Oats-Setup.exe)** · [Windows setup](docs/COMPLETE_SETUP.md)
+
+**[Download for Apple silicon](https://github.com/Ripplescale/Oats_Transcription_Platform/releases/download/mac-preview-2b3356a/Oats-arm64.dmg)** · [Mac preview and setup](docs/MACOS.md)
+
+[Releases](https://github.com/Ripplescale/Oats_Transcription_Platform/releases) · [How it works](docs/HOW_IT_WORKS.md)
 
 ![oats workspace with notes, recording playback and an expandable transcript](docs/assets/xx-workspace.png)
 
 *Screenshots use fictional conversations and notes.*
 
 **Explore:** [Transcription](#meeting-transcription) · [Dictation](#dictation-into-another-app) · [Notes and organisation](#notes-and-organisation) · [Install and update](#install-and-update)
+
+The feature guide below describes Windows. The [Mac preview](docs/MACOS.md) covers Apple silicon and Intel Macs on macOS 15 or newer, including the differences in live transcription and dictation.
 
 ## Two ways to use oats
 

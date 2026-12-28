@@ -1,4 +1,5 @@
-//! Select one language from committed recording audio before creating an ordinary ASR job.
+//! Detect a single language for an ordinary job, or monitor committed audio
+//! for confirmed changes throughout a live Auto recording.
 use super::{capture_ready_for_final, capture_session, config_path, data_root, path_key, read,
     worker_policy, WorkerKind, WorkerProcess, CHILDREN, DELETING_SESSIONS, RETENTION_BUSY};
 use once_cell::sync::Lazy;

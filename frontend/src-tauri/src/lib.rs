@@ -43,6 +43,8 @@ pub mod local_workspace;
 pub mod local_transcription;
 mod recording_decoder;
 mod recording_import;
+mod live_transcription;
+mod live_projection;
 mod bundled_asr_runtime;
 mod language_id_assets;
 mod storage_retention;
@@ -60,10 +62,22 @@ pub mod state;
 pub mod summary;
 pub mod tray;
 mod meeting_detection;
+mod memory_policy;
+mod mac_setup;
+
+pub(crate) fn memory_mode() -> memory_policy::Mode {
+    let mut system = sysinfo::System::new();
+    system.refresh_memory();
+    memory_policy::choose(system.total_memory(), system.available_memory(),
+        std::env::var_os("OATS_LOW_MEMORY").as_deref() == Some(std::ffi::OsStr::new("1")))
+}
+
 mod dictation;
 mod updates;
 #[cfg(windows)]
 mod trelis_signin;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod trelis_mac_service;
 mod runtime_workdirs;
 pub mod utils;
 pub mod whisper_engine;
@@ -478,7 +492,32 @@ fn trelis_startup_preference(window: &tauri::WebviewWindow, change: Option<bool>
         let enabled = trelis_signin::preference::preference(change).map_err(|e| e.to_string())?;
         Ok(serde_json::json!({"enabled": enabled, "supported": supported}))
     }
-    #[cfg(not(windows))]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        use trelis_mac_service::Status;
+        let root = local_workspace::data_root()?;
+        let supported = local_transcription::mac_trelis::supported(&root);
+        let activity = local_transcription::mac_trelis::activity(&root);
+        if change == Some(true) && !supported {
+            return Err("Install the full Apple silicon speech setup before enabling Trelis at sign-in.".into());
+        }
+        let status = if let Some(enabled) = change {
+            let _guard = local_transcription::mac_trelis::startup_change()?;
+            if local_transcription::update_work_active()? || dictation::is_busy()
+                || audio::recording_commands::capture_in_progress() {
+                return Err("Finish the current recording or speech task before changing Trelis startup.".into());
+            }
+            trelis_mac_service::set_enabled(enabled)?
+        } else {
+            trelis_mac_service::status()?
+        };
+        Ok(serde_json::json!({
+            "platform": "macos", "supported": supported, "enabled": status == Status::Enabled,
+            "needsApproval": status == Status::RequiresApproval, "missingApp": status == Status::NotFound,
+            "ready": status == Status::Enabled && activity == Some("ready"), "busy": activity == Some("busy")
+        }))
+    }
+    #[cfg(not(any(windows, all(target_os = "macos", target_arch = "aarch64"))))]
     {
         let _ = change;
         Ok(serde_json::json!({"enabled": false, "supported": false}))
@@ -495,8 +534,28 @@ fn set_trelis_startup(window: tauri::WebviewWindow, enabled: bool) -> Result<ser
     trelis_startup_preference(&window, Some(enabled))
 }
 
+#[tauri::command]
+fn open_trelis_login_items(window: tauri::WebviewWindow) -> Result<(), String> {
+    if window.label() != "main" { return Err("Use the main Oats window to manage startup.".into()); }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    return trelis_mac_service::open_login_items();
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    Err("Login Items requires an Apple silicon Mac.".into())
+}
+
 pub fn run() {
     log::set_max_level(log::LevelFilter::Info);
+
+    // A LaunchAgent has no UI and must never initialize capture or the notes database.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(trelis_mac_service::ARG)) {
+        if trelis_mac_service::status() == Ok(trelis_mac_service::Status::Enabled) {
+            if let Ok(root) = local_workspace::data_root() {
+                local_transcription::run_mac_preloader(&root);
+            }
+        }
+        return;
+    }
 
     // Do not initialize Tauri, the tray, recording, hotkeys or the updater
     // during sign-in. The owning process continues here on the user's launch.
@@ -657,10 +716,13 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_trelis_startup,
             set_trelis_startup,
+            open_trelis_login_items,
             updates::updates_status,
             updates::updates_check,
             updates::updates_download,
             updates::updates_install,
+            mac_setup::mac_setup_status,
+            mac_setup::install_mac_speech,
             dictation::dictation_status,
             dictation::dictation_toggle,
             dictation::dictation_cancel,
@@ -705,6 +767,8 @@ pub fn run() {
             audio::recording_commands::recording_audio_health,
             local_transcription::start_local_transcription,
             local_transcription::get_local_transcription_status,
+            live_transcription::get_local_live_progress,
+            live_transcription::get_local_live_status,
             local_transcription::stop_local_transcription,
             local_transcription::resume_local_transcription,
             local_transcription::list_local_transcription_jobs,

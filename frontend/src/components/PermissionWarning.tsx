@@ -3,6 +3,7 @@ import { AlertTriangle, Mic, Speaker, RefreshCw } from 'lucide-react';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { invoke } from '@tauri-apps/api/core';
 import { useIsLinux } from '@/hooks/usePlatform';
+import { macBuild } from '@/components/MacSpeechSetup';
 
 interface PermissionWarningProps {
   hasMicrophone: boolean;
@@ -24,15 +25,13 @@ export function PermissionWarning({
     return null;
   }
 
-  // Don't show if both permissions are granted
+  // A device list reports availability. It cannot confirm permission.
   if (hasMicrophone && hasSystemAudio) {
     return null;
   }
 
-  const isMacOS = navigator.userAgent.includes('Mac');
-
   const openMicrophoneSettings = async () => {
-    if (isMacOS) {
+    if (macBuild) {
       try {
         await invoke('open_system_settings', { preferencePane: 'Privacy_Microphone' });
       } catch (error) {
@@ -41,12 +40,12 @@ export function PermissionWarning({
     }
   };
 
-  const openScreenRecordingSettings = async () => {
-    if (isMacOS) {
+  const openSystemAudioSettings = async () => {
+    if (macBuild) {
       try {
         await invoke('open_system_settings', { preferencePane: 'Privacy_ScreenCapture' });
       } catch (error) {
-        console.error('Failed to open screen recording settings:', error);
+        console.error('Failed to open system audio settings:', error);
       }
     }
   };
@@ -61,12 +60,12 @@ export function PermissionWarning({
             <div className="flex items-center gap-2">
               {!hasMicrophone && <Mic className="h-4 w-4" />}
               {!hasSystemAudio && <Speaker className="h-4 w-4" />}
-              {!hasMicrophone && !hasSystemAudio ? 'Permissions Required' : !hasMicrophone ? 'Microphone Permission Required' : 'System Audio Permission Required'}
+              {!hasMicrophone && !hasSystemAudio ? 'Check audio devices' : !hasMicrophone ? 'Check your microphone' : 'Check system audio'}
             </div>
           </AlertTitle>
           {/* Action Buttons */}
           <div className="mt-4 flex flex-wrap gap-2">
-            {isMacOS && !hasMicrophone && (
+            {macBuild && !hasMicrophone && (
               <button
                 onClick={openMicrophoneSettings}
                 className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-amber-600 hover:bg-amber-700 rounded-md transition-colors"
@@ -75,13 +74,13 @@ export function PermissionWarning({
                 Open Microphone Settings
               </button>
             )}
-            {isMacOS && !hasSystemAudio && (
+            {macBuild && !hasSystemAudio && (
               <button
-                onClick={openScreenRecordingSettings}
+                onClick={openSystemAudioSettings}
                 className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-md transition-colors"
               >
                 <Speaker className="h-4 w-4" />
-                Open Screen Recording Settings
+                Open System Audio Settings
               </button>
             )}
             <button
@@ -94,45 +93,25 @@ export function PermissionWarning({
             </button>
           </div>
           <AlertDescription className="text-amber-800 mt-2">
-            {/* Microphone Warning */}
             {!hasMicrophone && (
-              <>
-                <p className="mb-3">
-                  oats needs access to your microphone to record meetings. No microphone devices were detected.
-                </p>
-                <div className="space-y-2 text-sm mb-4">
-                  <p className="font-medium">Please check:</p>
-                  <ul className="list-disc list-inside ml-2 space-y-1">
-                    <li>Your microphone is connected and powered on</li>
-                    <li>Microphone permission is granted in System Settings</li>
-                    <li>No other app is exclusively using the microphone</li>
-                  </ul>
-                </div>
-              </>
+              <p className="mb-3">
+                Oats couldn’t find a microphone. Check that it’s connected.{' '}
+                {macBuild
+                  ? 'Allow Oats in System Settings → Privacy & Security → Microphone.'
+                  : 'Check microphone access in your system settings and close any app using it exclusively.'}
+              </p>
             )}
-
-            {/* System Audio Warning */}
             {!hasSystemAudio && (
-              <>
-                <p className="mb-3">
-                  {hasMicrophone
-                    ? 'System audio capture is not available. You can still record with your microphone, but computer audio won\'t be captured.'
-                    : 'System audio capture is also not available.'}
-                </p>
-                {isMacOS && (
-                  <div className="space-y-2 text-sm mb-4">
-                    <p className="font-medium">To enable system audio on macOS:</p>
-                    <ul className="list-disc list-inside ml-2 space-y-1">
-                      <li>Install a virtual audio device (e.g., BlackHole 2ch)</li>
-                      <li>Grant Screen Recording permission to oats</li>
-                      <li>Configure your audio routing in Audio MIDI Setup</li>
-                    </ul>
-                  </div>
+              <div className="space-y-2 text-sm">
+                <p>Oats couldn’t find an audio output. Check your speakers or headphones.{hasMicrophone && ' You can still record with your microphone.'}</p>
+                {macBuild && (
+                  <p>
+                    Allow system audio when macOS asks. To change access, open System Settings → Privacy &amp; Security → Screen &amp; System Audio Recording.
+                    Then make a short test recording while sound is playing.
+                  </p>
                 )}
-              </>
+              </div>
             )}
-
-
           </AlertDescription>
         </Alert>
       )}

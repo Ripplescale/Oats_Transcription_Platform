@@ -36,6 +36,28 @@ class LiveSpeakerTests(unittest.TestCase):
             names.annotate(status)
             self.assertEqual([s['name'] for s in replacement['call_speakers']], ['Dev'])
 
+    def test_light_speaker_features_match_scipy_across_odd_packets(self):
+        import numpy as np
+        from scipy.signal import firwin, get_window, lfilter
+        from sttbench.callhome import _filtered, _window_and_taps, mel_filters
+        window, taps = _window_and_taps()
+        np.testing.assert_allclose(window, np.pad(get_window('hann', 200), (28, 28)), atol=1e-15)
+        reference = firwin(33, .48)
+        np.testing.assert_allclose(taps, reference, atol=1e-15)
+        rng = np.random.default_rng(12)
+        state = np.zeros(32)
+        chunks, out = [], []
+        for n in (1, 19, 32, 111, 16000, 3):
+            x = rng.uniform(-1, 1, n).astype(np.float32)
+            chunks.append(x)
+            filtered, state = _filtered(x, taps, state)
+            out.append(filtered)
+            self.assertEqual(state.size, 32)
+        np.testing.assert_allclose(np.concatenate(out), lfilter(reference, [1.], np.concatenate(chunks)), atol=1e-12)
+        power = rng.random((100, 129), dtype=np.float32)
+        filters = mel_filters()
+        np.testing.assert_allclose(np.einsum('ij,kj->ik', power, filters), power @ filters.T, rtol=1e-6)
+
     def test_alternating_and_simultaneous_voices(self):
         activity = bytes([1, 1, 2, 0, 3])
         estimate = window_speakers(activity, 0, .4)
@@ -45,6 +67,21 @@ class LiveSpeakerTests(unittest.TestCase):
             {'start': 0, 'end': .2, 'slots': [1]}, {'start': .2, 'end': .3, 'slots': [2]}])
         self.assertTrue(window_speakers(activity, .3, .5)['overlap'])
         self.assertEqual(window_speakers(activity, .3, .4)['slots'], [])
+
+    def test_partial_labels_only_use_decoded_remote_activity(self):
+        with patch.object(MeetingSpeakers, '_run'):
+            speakers = MeetingSpeakers(None, None, None)
+            speakers.thread.join()
+        speakers.activity.extend([0, 1, 1, 2])
+        remote = dict(source_track='system', start_seconds=.2, end_seconds=2, provisional=True)
+        mic = dict(remote, source_track='microphone')
+        saved = dict(remote, provisional=False)
+        early = dict(remote, start_seconds=.4)
+        speakers.preview([remote, mic, saved, early])
+        self.assertEqual(remote['live_speakers']['slots'], [1, 2])
+        self.assertEqual(remote['live_speakers']['turns'][-1]['end'], .4)
+        for row in (mic, saved, early):
+            self.assertNotIn('live_speakers', row)
 
     def test_late_results_and_revised_window_keep_microphone_and_text_intact(self):
         ready = threading.Event()

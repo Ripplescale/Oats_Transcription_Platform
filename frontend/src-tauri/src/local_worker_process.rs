@@ -1,8 +1,16 @@
 //! A worker handle owns only the process tree launched for one immutable job.
 use std::{io, process::{Child, Command, ExitStatus}};
 
+enum Owned {
+    Process(Child),
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    Preloaded(super::mac_trelis::Lease),
+}
+
 pub(super) struct WorkerProcess {
-    child: Child,
+    child: Owned,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pause: Option<super::mac_trelis::Pause>,
     pub(super) generation: uuid::Uuid,
     #[cfg(windows)]
     job: Option<ProcessJob>,
@@ -18,21 +26,42 @@ impl WorkerProcess {
             Err(error) => { let _ = child.kill(); let _ = child.wait(); return Err(error); }
         };
         Ok(Self {
-            child,
+            child: Owned::Process(child),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            pause: None,
             generation: uuid::Uuid::new_v4(),
             #[cfg(windows)] job,
             #[cfg(windows)] startup_directory: None,
         })
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(super) fn from_preloaded(lease: super::mac_trelis::Lease) -> Self {
+        Self { child: Owned::Preloaded(lease), pause: None, generation: uuid::Uuid::new_v4() }
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(super) fn hold_preload(&mut self, pause: Option<super::mac_trelis::Pause>) {
+        self.pause = pause;
     }
     #[cfg(windows)]
     pub(super) fn keep_startup_directory(&mut self, directory: tempfile::TempDir) {
         self.startup_directory = Some(directory);
     }
     pub(super) fn take_pipes(&mut self) -> io::Result<(std::process::ChildStdin, std::process::ChildStdout)> {
-        self.child.stdin.take().zip(self.child.stdout.take()).ok_or_else(|| io::Error::other("Worker pipes unavailable"))
+        let child = match &mut self.child {
+            Owned::Process(child) => child,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Owned::Preloaded(_) => return Err(io::Error::other("Preloaded meeting worker has no pipes")),
+        };
+        child.stdin.take().zip(child.stdout.take()).ok_or_else(|| io::Error::other("Worker pipes unavailable"))
     }
     pub(super) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        let result = self.child.try_wait()?;
+        let result = match &mut self.child {
+            Owned::Process(child) => child.try_wait()?,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Owned::Preloaded(lease) => lease.try_wait()?,
+        };
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if result.is_some() { self.pause.take(); }
         // A CLI descendant must not keep running after the owned Python exits.
         #[cfg(windows)]
         if result.is_some() {
@@ -44,7 +73,11 @@ impl WorkerProcess {
     pub(super) fn kill(&mut self) -> io::Result<()> {
         #[cfg(windows)]
         if let Some(job) = &self.job { return job.terminate(); }
-        self.child.kill()
+        match &mut self.child {
+            Owned::Process(child) => child.kill(),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Owned::Preloaded(lease) => lease.kill(),
+        }
     }
 }
 

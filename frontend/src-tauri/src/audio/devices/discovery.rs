@@ -105,36 +105,27 @@ pub fn trigger_audio_permission() -> Result<bool> {
 /// 5s and returns Err. Building + playing the stream also triggers the system
 /// permission dialog if the state is notDetermined.
 ///
-/// A denied mic fails the record-start path loudly instead of recording dead
-/// audio. Deliberately minimal: it checks the default
-/// input device and treats the first callback as "granted" (no sample-content
-/// inspection, no per-selected-device check).
-pub async fn verify_microphone_access() -> anyhow::Result<()> {
-    use log::{info, warn};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
-
-    tokio::task::spawn_blocking(|| {
+/// Verify the selected input, which may differ from the system default. A
+/// callback is sufficient here: a silent room is a valid recording source.
+pub async fn verify_microphone_access(device_name: String) -> anyhow::Result<()> {
+    use log::warn;
+    tokio::task::spawn_blocking(move || {
         let host = cpal::default_host();
-        let Some(device) = host.default_input_device() else {
-            // Let device resolution handle the existing system-audio-only fallback.
-            info!("[verify_microphone_access] No microphone device found; skipping access check");
-            return Ok(());
-        };
+        let device = host.input_devices()?
+            .find(|input| input.name().ok().as_deref() == Some(device_name.as_str()))
+            .ok_or_else(|| anyhow::anyhow!("The selected microphone is unavailable"))?;
 
         let config = device
             .default_input_config()
             .map_err(|e| anyhow::anyhow!("Failed to get microphone config: {}", e))?;
 
-        let callback_fired = Arc::new(AtomicBool::new(false));
-        let callback_fired_clone = callback_fired.clone();
+        let (ready, first_callback) = std::sync::mpsc::sync_channel(1);
 
         let stream = device
-            .build_input_stream(
-                &config.into(),
-                move |_data: &[f32], _: &cpal::InputCallbackInfo| {
-                    callback_fired_clone.store(true, Ordering::SeqCst);
-                },
+            .build_input_stream_raw(
+                &config.config(),
+                config.sample_format(),
+                move |_, _| { let _ = ready.try_send(()); },
                 |err| warn!("[verify_microphone_access] test stream error: {}", err),
                 None,
             )
@@ -144,20 +135,11 @@ pub async fn verify_microphone_access() -> anyhow::Result<()> {
             .play()
             .map_err(|e| anyhow::anyhow!("Cannot start microphone: {}", e))?;
 
-        // Wait up to 5s for the first callback.
-        for _ in 0..50 {
-            if callback_fired.load(Ordering::SeqCst) {
-                drop(stream);
-                info!("[verify_microphone_access] microphone access verified");
-                return Ok(());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-
+        let result = first_callback.recv_timeout(std::time::Duration::from_secs(5));
         drop(stream);
-        Err(anyhow::anyhow!(
-            "Microphone permission not granted. Please allow microphone access in \
-             System Settings > Privacy & Security > Microphone, then try again."
+        result.map_err(|_| anyhow::anyhow!(
+            "No microphone audio arrived. Check the selected input and allow Oats in \
+             System Settings > Privacy & Security > Microphone."
         ))
     })
     .await

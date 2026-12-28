@@ -40,7 +40,7 @@ class SherpaRouteTests(unittest.TestCase):
         return job_model(self.config, {'profile': family+'-20', 'language_mode': language})
 
     def test_each_language_selects_one_family_and_decoder(self):
-        self.assertEqual(set(PROFILES), {'trelis-auto', 'trelis-5', 'trelis-10', 'trelis-15', 'trelis-20', 'nemotron-20', 'indicconformer-20'})
+        self.assertEqual(set(PROFILES), {'trelis-auto', 'trelis-5', 'trelis-10', 'trelis-15', 'trelis-20', 'nemotron-live', 'nemotron-20', 'indicconformer-20'})
         languages = [code for model in self.specs.values() for code in model['language_modes']]
         self.assertEqual(len(languages), 50)
         self.assertEqual(len(set(languages)), len(languages))

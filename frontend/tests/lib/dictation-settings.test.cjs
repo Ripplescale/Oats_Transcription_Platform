@@ -7,7 +7,7 @@ const ts = require('typescript');
 const React = require('react');
 const { create, act } = require('react-test-renderer');
 
-function fixture(overrides = {}) {
+function fixture(overrides = {}, macBuild = false) {
   const state = { status: { phase: 'idle', session_id: null, elapsed_seconds: 0, level: 0, text: null, message: null, microphone: null, available: true,
     shortcuts: { fallback: { label: 'Ctrl + Alt + Shift + D', registered: true }, copilot: { label: 'Win + Shift + F23', registered: false } }, ...overrides }, calls: [], fail: null, interval: null };
   function load(file, mocks = {}) {
@@ -18,6 +18,7 @@ function fixture(overrides = {}) {
   }
   state.Component = load('components/DictationSettings.tsx', {
     '@/lib/dictation': load('lib/dictation.ts'),
+    '@/components/MacSpeechSetup': { macBuild },
     'lucide-react': { Copy: () => null, Mic: () => null, Square: () => null, X: () => null },
     '@tauri-apps/api/core': { invoke: async (command, args) => {
       state.calls.push({ command, args });
@@ -44,6 +45,22 @@ test('Settings mounting only reads status; Start and Stop guard the visible sess
   assert.equal(f.calls.filter(call => call.command === 'dictation_toggle')[1].args.sessionId, 'sample-session');
   assert.ok(button(renderer, 'Cancel'));
   await act(async () => { renderer.unmount(); }); assert.equal(f.interval, null);
+});
+
+test('Mac offers English explicitly with either setup, leaving multilingual dictation unchanged', async () => {
+  for (const [full, english] of [[false, true], [true, true], [true, false]]) {
+    const f = fixture({ available: full, english_available: true }, true);
+    let renderer;
+    await act(async () => { renderer = create(React.createElement(f.Component)); await flush(); });
+    assert.ok(button(renderer, 'Dictate in English'));
+    assert.equal(!!button(renderer, 'Hindi or Hinglish'), full);
+    assert.doesNotMatch(JSON.stringify(renderer.toJSON()), /Copilot|shortcut while/);
+    await act(async () => { button(renderer, english ? 'Dictate in English' : 'Hindi or Hinglish').props.onClick(); await flush(); });
+    const start = f.calls.find(call => call.command === 'dictation_toggle');
+    assert.equal(start.args.fastEnglish, english ? true : undefined);
+    assert.ok(button(renderer, 'Stop dictation'));
+    await act(async () => { renderer.unmount(); });
+  }
 });
 
 test('Result Copy is explicit and an action failure stays visible after status refresh', async () => {

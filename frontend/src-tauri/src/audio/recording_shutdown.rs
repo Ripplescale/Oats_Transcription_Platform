@@ -4,7 +4,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 pub const STOP_WAIT: Duration = Duration::from_secs(15);
-pub const STOP_PENDING: &str = "Recording has stopped accepting audio. Windows is still releasing an audio device or saving the source files. New recording stays unavailable until this finishes. Retry Finish to check again; original source chunks are retained.";
+pub const STOP_PENDING: &str = "Oats has stopped accepting audio and is still releasing an audio device or saving the source files. Wait for this to finish before starting another recording. Retry Finish to check again. Original audio chunks are retained.";
 pub type Completion = Option<Result<(), String>>;
 
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]

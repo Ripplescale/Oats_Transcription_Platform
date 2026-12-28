@@ -7,9 +7,11 @@ import { LocalTranscriptionPanel } from '@/components/LocalTranscriptionPanel';
 import { TrelisStartup } from '@/components/TrelisStartup';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
 import { DisplayModeControl } from '@/components/DisplayModeControl';
+import { MacSpeechSetup } from '@/components/MacSpeechSetup';
 import { DictationSettings } from '@/components/DictationSettings';
 
 export default function SettingsPage() {
+  const [runtimeVersion, setRuntimeVersion] = useState(0);
   const [activeTab, setActiveTab] = useState('general');
   return <div className="xx-settings flex h-full min-h-0 flex-col p-7">
     <header className="mb-6 shrink-0"><p className="xx-eyebrow">Make yourself comfortable</p><h1 className="xx-heading mt-2 text-4xl">Settings</h1><p className="mt-2 text-sm text-[var(--xx-muted)]">A few preferences for the way you listen.</p></header>
@@ -22,8 +24,9 @@ export default function SettingsPage() {
         <TabsContent value="recording" className="m-0 max-w-3xl"><RecordingSettings /></TabsContent>
         <TabsContent value="dictation" className="m-0 max-w-3xl"><DictationSettings /></TabsContent>
         <TabsContent value="transcription" className="m-0 max-w-3xl">
-          <TrelisStartup />
-          <LocalTranscriptionPanel />
+          <MacSpeechSetup onReady={() => setRuntimeVersion(v => v + 1)} />
+          <TrelisStartup key={`startup-${runtimeVersion}`} />
+          <LocalTranscriptionPanel key={runtimeVersion} />
         </TabsContent>
         <TabsContent value="handoff" className="m-0 max-w-2xl"><h2 className="xx-heading text-2xl">A thoughtful handoff</h2><p className="mt-4 text-sm leading-7 text-[var(--xx-muted)]">When your transcript is ready, use <strong className="text-[var(--xx-ink)]">Copy & open Claude</strong> in the meeting workspace. Paste it into the Claude app and send it when you’re ready.</p><p className="mt-4 text-sm leading-7 text-[var(--xx-muted)]">For longer calls, export Markdown or TXT and attach the file. Bring the finished summary back to My notes, where you can edit and save it alongside the conversation.</p><p className="mt-6 rounded-xl bg-[var(--xx-canvas)] p-4 text-xs leading-6 text-[var(--xx-muted)]">No API key or summary model is needed. Nothing is sent to Claude automatically.</p></TabsContent>
       </div>

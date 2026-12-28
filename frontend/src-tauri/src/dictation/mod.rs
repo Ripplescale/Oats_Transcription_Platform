@@ -17,7 +17,7 @@ use tauri::{Emitter, Manager};
 
 static BUSY: AtomicBool = AtomicBool::new(false);
 static ENGINE: Mutex<Option<engine::Worker>> = Mutex::new(None);
-const MODEL_IDLE_LIMIT: Duration = Duration::from_secs(10 * 60);
+use crate::memory_policy::{self, Mode};
 pub(crate) fn is_busy() -> bool { BUSY.load(Ordering::Acquire) }
 pub(crate) fn try_claim() -> Result<(), String> {
     BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -42,10 +42,11 @@ impl Drop for SessionEngineGuard {
 }
 
 fn expire_idle_model() {
+    let limit = if cfg!(windows) { memory_policy::IDLE_LIMIT } else { crate::memory_mode().idle_limit() };
     if is_busy() { return; }
     let Ok(mut slot) = ENGINE.try_lock() else { return; };
     if is_busy() { return; }
-    if slot.as_mut().map(|worker| worker.has_idle_expired(MODEL_IDLE_LIMIT)
+    if slot.as_mut().map(|worker| worker.has_idle_expired(limit)
         || !worker.is_alive().unwrap_or(false)).unwrap_or(false) { slot.take(); }
 }
 
@@ -68,14 +69,14 @@ pub struct Snapshot {
     live_typing: bool, inserted_characters: usize, delivery_message: Option<String>,
     backend: String, draft_text: Option<String>,
     streaming_message: Option<String>,
-    shortcuts: Shortcuts, available: bool,
+    shortcuts: Shortcuts, available: bool, english_available: bool,
 }
 impl Default for Snapshot {
     fn default() -> Self {
         Self { phase: "idle".into(), session_id: None, elapsed_seconds: 0.0, level: 0.0,
             text: None, message: None, microphone: None, live_typing: false, inserted_characters: 0,
             delivery_message: None, backend: "trelis".into(), draft_text: None, streaming_message: None,
-            shortcuts: Shortcuts::default(), available: cfg!(windows) }
+            shortcuts: Shortcuts::default(), english_available: false, available: cfg!(any(windows, target_os = "macos")) }
     }
 }
 struct Control { commands: mpsc::Sender<capture::CaptureCommand>, cancelled: Arc<AtomicBool> }
@@ -122,7 +123,7 @@ impl SessionDelivery {
         }
         #[cfg(not(windows))] {
             let _ = (target, popup);
-            ledger.interrupt("Live dictation typing is available on Windows.".into());
+            ledger.interrupt("Copy the finished text and paste it into your app.".into());
             Self { ledger }
         }
     }
@@ -158,7 +159,7 @@ fn prepare_engine(runtime: &Runtime, closing: &AtomicBool) -> Result<(), String>
     let mut slot = ENGINE.lock().map_err(|e| e.to_string())?;
     if closing.load(Ordering::Acquire) { return Err("oats is closing.".into()); }
     let reusable = slot.as_mut().map(|worker| worker.matches(&runtime.config, &runtime.worker)
-        && !worker.has_idle_expired(MODEL_IDLE_LIMIT) && worker.is_alive().unwrap_or(false)).unwrap_or(false);
+        && !worker.has_idle_expired(memory_policy::IDLE_LIMIT) && worker.is_alive().unwrap_or(false)).unwrap_or(false);
     if !reusable {
         slot.take();
         *slot = Some(engine::Worker::spawn(&runtime.config, &runtime.worker)?);
@@ -166,15 +167,37 @@ fn prepare_engine(runtime: &Runtime, closing: &AtomicBool) -> Result<(), String>
     Ok(())
 }
 fn runtime(app: &tauri::AppHandle) -> Result<Runtime, String> {
-    if !cfg!(windows) { return Err("Dictation shortcuts are available on Windows.".into()); }
+    selected_runtime(app, false)
+}
+
+fn selected_runtime(app: &tauri::AppHandle, english: bool) -> Result<Runtime, String> {
+    if !cfg!(any(windows, target_os = "macos")) { return Err("Dictation is unavailable on this platform.".into()); }
     let root = crate::local_workspace::data_root()?;
-    let path = if let Some(path) = std::env::var_os("OATS_DICTATION_RUNTIME") {
+    let path = if english {
+        if !cfg!(target_os = "macos") || option_env!("NEXT_PUBLIC_OATS_LIVE_PREVIEW") != Some("1") {
+            return Err("English dictation is available in the Mac preview.".into());
+        }
+        root.join("runtime.json")
+    } else if let Some(path) = std::env::var_os("OATS_DICTATION_RUNTIME") {
         let path = PathBuf::from(path);
         if !path.is_absolute() { return Err("The experimental dictation configuration must be an absolute local path.".into()); }
         path
     } else if root.join("dictation-runtime.json").is_file() { root.join("dictation-runtime.json") }
     else { root.join("runtime.json") };
-    let config: Value = serde_json::from_slice(&fs::read(path).map_err(|_| "Set up the local speech runtime before dictating.")?).map_err(|_| "The local speech runtime configuration could not be read.")?;
+    let mut config: Value = serde_json::from_slice(&fs::read(path).map_err(|_| "Set up the local speech runtime before dictating.")?).map_err(|_| "The local speech runtime configuration could not be read.")?;
+    if english {
+        let pack = config["preview_english_path"].as_str().map(PathBuf::from)
+            .ok_or("Set up English calls before using fast English dictation.")?;
+        if !pack.is_absolute() || pack.parent() != Some(root.join("runtime").as_path())
+            || !engine::ENGLISH_FILES.iter().all(|name| pack.join(name).is_file()) {
+            return Err("The local English speech pack needs setup.".into());
+        }
+        // This is a private copy for one worker. Leave the multilingual
+        // runtime and the user's default configuration exactly as they are.
+        config["dictation_backend"] = Value::String("zipformer".into());
+    } else if config["dictation_backend"] == "zipformer" {
+        return Err("Start English dictation explicitly in Settings.".into());
+    }
     let selected = engine::backend(&config)?;
     if selected == "trelis" { crate::local_transcription::prepare_model_working_directory(&config, "trelis")?; }
     let keys: &[&str] = if selected == "faster_whisper" { &["python_executable"] }
@@ -183,7 +206,13 @@ fn runtime(app: &tauri::AppHandle) -> Result<Runtime, String> {
         let path = config[*key].as_str().map(PathBuf::from).ok_or("The local speech runtime needs setup.")?;
         if !path.is_absolute() || !path.is_file() { return Err("The local speech runtime needs setup.".into()); }
     }
-    if selected == "faster_whisper" {
+    if selected == "zipformer" {
+        let source = PathBuf::from(config["worker_script"].as_str().unwrap());
+        if !source.parent().is_some_and(|p| p.join("sttbench/live_english.py").is_file()
+            && p.join("sttbench/live_stream.py").is_file()) {
+            return Err("Update English speech setup for this preview.".into());
+        }
+    } else if selected == "faster_whisper" {
         let model = config["faster_whisper"]["model_path"].as_str().map(PathBuf::from)
             .ok_or("Set up the faster-whisper dictation model first.")?;
         if !model.is_absolute() || !model.is_dir()
@@ -192,7 +221,12 @@ fn runtime(app: &tauri::AppHandle) -> Result<Runtime, String> {
         }
     } else {
     let model = &config["models"]["trelis"];
-    if !matches!(model["backend"].as_str().unwrap_or("transformers"), "transformers" | "openvino") {
+    let native_mac = cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        && model["backend"] == "mlx" && model["device"] == "gpu" && model["mac_live_ready"] == true;
+    if !native_mac && !matches!(model["backend"].as_str().unwrap_or("transformers"), "transformers" | "openvino") {
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            return Err("Set up the local MLX or Transformers runtime for dictation on this Mac.".into());
+        }
         return Err("Dictation needs the local Trelis Transformers or OpenVINO runtime.".into());
     }
     if !model["artifact_path"].as_str().map(|p| PathBuf::from(p).exists()).unwrap_or(false) {
@@ -231,12 +265,15 @@ impl Dictation {
     }
     fn snapshot(&self) -> Snapshot {
         let mut snapshot = self.0.inner.lock().unwrap_or_else(|p| p.into_inner()).snapshot.clone();
+        snapshot.english_available = cfg!(target_os = "macos") && selected_runtime(&self.0.app, true).is_ok();
         match runtime(&self.0.app) {
             Ok(runtime) => {
                 snapshot.available = true;
-                if !active(&snapshot.phase) { snapshot.backend = engine::backend(&runtime.config).unwrap_or("trelis").into(); }
+                if !active(&snapshot.phase) && snapshot.backend != "zipformer" {
+                    snapshot.backend = engine::backend(&runtime.config).unwrap_or("trelis").into();
+                }
             },
-            Err(error) => { snapshot.available = false; if snapshot.message.is_none() { snapshot.message = Some(error); } }
+            Err(error) => { snapshot.available = false; if !snapshot.english_available && snapshot.message.is_none() { snapshot.message = Some(error); } }
         }
         #[cfg(windows)]
         if let Some(hotkeys) = self.0.hotkeys.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
@@ -281,6 +318,13 @@ impl Dictation {
         }
         let window = self.prepare_overlay()?;
         self.position_overlay(&window, &s, target)?;
+        #[cfg(target_os = "macos")]
+        {
+            window.set_size(tauri::LogicalSize::new(placement::WIDTH,
+                if matches!(s.phase.as_str(), "ready" | "error") { placement::EXPANDED_HEIGHT } else { placement::COLLAPSED_HEIGHT }))
+                .map_err(|e| e.to_string())?;
+            window.show().map_err(|e| e.to_string())?;
+        }
         #[cfg(windows)] {
             let hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as usize;
             windows::show_nonactivating(hwnd)?;
@@ -305,7 +349,7 @@ impl Dictation {
         self.0.app.run_on_main_thread(move || { let _ = tx.send(this.paint(&id, target.as_ref())); }).map_err(|e| e.to_string())?;
         rx.await.map_err(|_| "The dictation indicator could not open.".to_owned())?
     }
-    async fn toggle(&self, expected: Option<Option<String>>, target: Option<Target>) -> Result<Snapshot, String> {
+    async fn toggle(&self, expected: Option<Option<String>>, target: Option<Target>, english: bool) -> Result<Snapshot, String> {
         crate::local_transcription::prioritize_user_work();
         // Same lock as both recording entry points, including the tray recorder.
         let _capture_lock = crate::audio::recording_commands::CAPTURE_START_LOCK.lock().await;
@@ -320,7 +364,7 @@ impl Dictation {
         }
         if crate::audio::recording_commands::is_recording().await { return Err("Finish the meeting recording before starting dictation.".into()); }
         let _update_start = crate::updates::start_lease()?;
-        let runtime = runtime(&self.0.app)?;
+        let runtime = selected_runtime(&self.0.app, english)?;
         crate::local_transcription::reserve_for_dictation()?;
         let claim = BusyGuard;
         let id = uuid::Uuid::new_v4().to_string();
@@ -360,6 +404,9 @@ impl Dictation {
         Ok(self.snapshot())
     }
     fn run_session(&self, id: &str, runtime: Runtime, commands: mpsc::Receiver<capture::CaptureCommand>, cancelled: Arc<AtomicBool>, target: Option<Target>) -> Outcome {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let meeting_pause = crate::local_workspace::data_root().ok()
+            .and_then(|root| crate::local_transcription::mac_trelis::pause(&root));
         let mut engine_guard = SessionEngineGuard { keep: false };
         if cancelled.load(Ordering::Acquire) { return Outcome::Cancelled; }
         #[cfg(windows)]
@@ -436,7 +483,9 @@ impl Dictation {
         };
         log::info!("Dictation stop-to-text {:.3}s for {:.3}s audio", stopped.elapsed().as_secs_f64(), audio.duration_seconds);
         if cancelled.load(Ordering::Acquire) { return Outcome::Cancelled; }
-        engine_guard.keep = true;
+        engine_guard.keep = cfg!(windows) || crate::memory_mode() != Mode::OnDemand;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if meeting_pause.is_some() { engine_guard.keep = false; }
         let state = delivery.lock().unwrap_or_else(|p| p.into_inner());
         if text.trim().is_empty() && state.ledger.inserted_characters() == 0 {
             return Outcome::Ready(None, "No speech was detected. Try again.".into());
@@ -515,19 +564,21 @@ pub fn start(app: &tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(2)).await;
         if preparation.0.closing.load(Ordering::Acquire) { return; }
-        let overlay = preparation.clone();
-        let _ = preparation.0.app.run_on_main_thread(move || {
-            if let Err(error) = overlay.prepare_overlay() { log::debug!("Dictation indicator preparation: {error}"); }
-        });
-        // A meeting takes priority. Do not queue a warmup behind active work.
-        if let Ok(_capture_gate) = crate::audio::recording_commands::CAPTURE_START_LOCK.try_lock() {
-            if !crate::audio::recording_commands::capture_in_progress() && !preparation.0.closing.load(Ordering::Acquire) {
-                if let Ok(runtime) = runtime(&preparation.0.app) {
-                    let owner = preparation.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let result = crate::local_transcription::prepare_idle_dictation(|| prepare_engine(&runtime, &owner.0.closing));
-                        if let Err(error) = result { log::debug!("Dictation warmup: {error}"); }
-                    }).await;
+        if cfg!(windows) {
+            let overlay = preparation.clone();
+            let _ = preparation.0.app.run_on_main_thread(move || {
+                if let Err(error) = overlay.prepare_overlay() { log::debug!("Dictation indicator preparation: {error}"); }
+            });
+            // A meeting takes priority. Do not queue a warmup behind active work.
+            if let Ok(_capture_gate) = crate::audio::recording_commands::CAPTURE_START_LOCK.try_lock() {
+                if !crate::audio::recording_commands::capture_in_progress() && !preparation.0.closing.load(Ordering::Acquire) {
+                    if let Ok(runtime) = runtime(&preparation.0.app) {
+                        let owner = preparation.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let result = crate::local_transcription::prepare_idle_dictation(|| prepare_engine(&runtime, &owner.0.closing));
+                            if let Err(error) = result { log::debug!("Dictation warmup: {error}"); }
+                        }).await;
+                    }
                 }
             }
         }
@@ -544,7 +595,7 @@ pub fn start(app: &tauri::AppHandle) {
             let target = windows::snapshot_target().ok();
             let this = callback.clone();
             tauri::async_runtime::spawn(async move {
-                if let Err(error) = this.toggle(None, target).await { this.shortcut_error(error); }
+                if let Err(error) = this.toggle(None, target, false).await { this.shortcut_error(error); }
             });
         }) {
             Ok(guard) => *this.0.hotkeys.lock().unwrap_or_else(|p| p.into_inner()) = Some(guard),
@@ -625,8 +676,13 @@ pub async fn dictation_popup_drag(app: tauri::AppHandle, window: tauri::WebviewW
     }).await
 }
 #[tauri::command]
-pub async fn dictation_toggle(app: tauri::AppHandle, window: tauri::WebviewWindow, session_id: Option<String>) -> Result<Snapshot, String> {
-    allowed(&window)?; service(&app).toggle(Some(session_id), None).await
+pub async fn dictation_toggle(app: tauri::AppHandle, window: tauri::WebviewWindow, session_id: Option<String>,
+                               fast_english: Option<bool>) -> Result<Snapshot, String> {
+    allowed(&window)?;
+    if fast_english == Some(true) && window.label() != "main" {
+        return Err("Choose English dictation from Settings.".into());
+    }
+    service(&app).toggle(Some(session_id), None, fast_english.unwrap_or(false)).await
 }
 #[tauri::command]
 pub fn dictation_cancel(app: tauri::AppHandle, window: tauri::WebviewWindow, session_id: Option<String>) -> Result<(), String> {
@@ -649,7 +705,18 @@ pub fn dictation_copy(app: tauri::AppHandle, window: tauri::WebviewWindow, sessi
     let (id, text) = { let inner = this.0.inner.lock().map_err(|e| e.to_string())?; same_session(&inner.snapshot, &session_id)?;
         (inner.snapshot.session_id.clone().ok_or("No dictation to copy.")?, inner.snapshot.text.clone().ok_or("No dictation to copy.")?) };
     #[cfg(windows)] windows::copy_text(&text)?;
-    #[cfg(not(windows))] { let _ = text; return Err("Dictation copy is available on Windows.".into()); }
+    #[cfg(target_os = "macos")]
+    {
+        use std::{io::Write, process::{Command, Stdio}};
+        let mut child = Command::new("/usr/bin/pbcopy").env("LANG", "en_US.UTF-8")
+            .stdin(Stdio::piped()).spawn().map_err(|error| error.to_string())?;
+        let written = child.stdin.take().ok_or("Clipboard input was unavailable")?
+            .write_all(text.as_bytes());
+        let status = child.wait().map_err(|error| error.to_string())?;
+        if written.is_err() || !status.success() { return Err("Could not copy the dictation.".into()); }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    { let _ = text; return Err("Dictation copy is unavailable on this platform.".into()); }
     this.update(&id, |s| s.message = Some("Copied. Paste it wherever you need it.".into())); Ok(())
 }
 

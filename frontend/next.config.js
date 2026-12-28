@@ -5,6 +5,7 @@ const resolveFromTiptapPm = (pkg) =>
 
 /** @type {import('next').NextConfig} */
 const nextConfig = {
+  env: { NEXT_PUBLIC_OATS_MAC: process.platform === 'darwin' ? '1' : '0' },
   reactStrictMode: false, // Disabled for BlockNote compatibility
   output: 'export',
   images: {

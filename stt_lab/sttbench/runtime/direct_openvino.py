@@ -49,20 +49,34 @@ def _features(model, raw):
     fft_size = model.processor["n_fft"]
     hop = model.processor["hop_length"]
     count = model.processor["n_samples"]
-    samples = np.frombuffer(raw, dtype="<i2").astype(np.float32) / np.float32(32768.0)
+    samples = np.frombuffer(raw, dtype="<i2")
     if not 0 < samples.size <= count:
         raise ValueError("Direct Trelis expects one nonempty PCM window of at most 30 seconds.")
     # Whisper pads the sample batch before reflect-centering its STFT and
     # dropping the last frame. The authenticated IR accepts only features.
-    padded = np.pad(samples, (0, count - samples.size))
+    padded = np.zeros(count, dtype=np.float32)
+    np.multiply(samples, np.float32(1.0 / 32768.0), out=padded[:samples.size])
     centered = np.pad(padded, (fft_size // 2, fft_size // 2), mode="reflect")
+    del padded
     frames = np.lib.stride_tricks.sliding_window_view(centered, fft_size)[::hop][:-1]
-    spectrum = np.fft.rfft(frames * model.hann, axis=1).astype(np.complex64)
-    power = np.square(np.abs(spectrum))
+    # Each FFT is independent. Bound its scratch buffers without changing
+    # frame boundaries, precision or the full-window normalization below.
+    power = np.empty((len(frames), fft_size // 2 + 1), dtype=np.float32)
+    batch = 128
+    for start in range(0, len(frames), batch):
+        section = slice(start, start + batch)
+        spectrum = np.fft.rfft(frames[section] * model.hann, axis=1).astype(np.complex64, copy=False)
+        np.abs(spectrum, out=power[section])
+    del frames, centered
+    np.square(power, out=power)
     mel = model.mel_filters.T @ power.T
-    log_mel = np.log10(np.maximum(mel, np.float32(1.0e-10)))
-    scaled = (np.maximum(log_mel, log_mel.max() - np.float32(8.0)) + np.float32(4.0)) / np.float32(4.0)
-    return np.ascontiguousarray(scaled[None, :, :])
+    del power
+    np.maximum(mel, np.float32(1.0e-10), out=mel)
+    np.log10(mel, out=mel)
+    np.maximum(mel, mel.max() - np.float32(8.0), out=mel)
+    mel += np.float32(4.0)
+    mel /= np.float32(4.0)
+    return np.ascontiguousarray(mel[None, :, :])
 
 
 def _reshape_like_optimum(model, component):
@@ -123,6 +137,8 @@ def load(source, conversion, device, ov_config, timing, checkpoint):
         try:
             compiled = core.compile_model(graph, device, ov_config)
         finally:
+            # Release this graph's mapping before opening the next IR.
+            del graph
             timing["compile_seconds"] += time.perf_counter() - started
         checkpoint()
         models[component] = compiled
@@ -170,7 +186,9 @@ def generate(model, raw, prefix, maximum, checkpoint):
     features = _features(model, raw)
     checkpoint()
     encoder = model.models["encoder"].create_infer_request()
-    encoder.infer(_feed(model, "encoder", {"input_features": features}), share_inputs=True)
+    # The request owns the output tensors. Avoid extra copies for infer()'s
+    # discarded return value and keep the encoder alive until decoding ends.
+    encoder.infer(_feed(model, "encoder", {"input_features": features}), share_inputs=True, share_outputs=True)
     checkpoint()
     hidden = encoder.get_tensor("last_hidden_state").data
     decoder = model.models["decoder"].create_infer_request()
@@ -186,7 +204,7 @@ def generate(model, raw, prefix, maximum, checkpoint):
         checkpoint()
         decoder.infer(_feed(model, "decoder", {
             "input_ids": [next_input], "encoder_hidden_states": hidden, "beam_idx": [0],
-        }), share_inputs=True)
+        }), share_inputs=True, share_outputs=True)
         checkpoint()
         logits = decoder.get_tensor("logits").data[0, -1].astype(np.float32, copy=True)
         logits[suppress] = -np.inf
