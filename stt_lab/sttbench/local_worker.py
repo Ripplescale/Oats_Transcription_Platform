@@ -760,10 +760,14 @@ def prewarm_then_run(config_path: Path, handoff_path: Path):
         registry = read_json(Path(config['registry_path']))
         spec = next(model for model in registry['models'] if model['id'] == 'trelis')
         runtime = config['models']['trelis']
+        if runtime.get('backend') == 'mlx':
+            runtime = dict(runtime, prime_mlx=True)
         loaded = (warmup(spec, runtime, should_continue=parent_alive)
                   if runtime.get('meeting_direct_openvino') is True or runtime.get('backend') == 'mlx' else warmup(spec, runtime))
         if loaded['status'] != 'ok':
             print(f"Meeting model preload: {loaded.get('error')}", file=sys.stderr, flush=True)
+        elif runtime.get('backend') == 'mlx':
+            write_json(handoff_path.with_suffix('.ready.json'), {'pid': os.getpid(), 'backend': 'mlx'})
     except (OSError, ValueError, KeyError, StopIteration) as exc:
         print(f'Meeting model preload: {exc}', file=sys.stderr, flush=True)
 

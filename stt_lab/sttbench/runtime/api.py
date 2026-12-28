@@ -636,6 +636,11 @@ def _mlx_trelis(spec, raw, config, result, checkpoint):
                                 model_reused=cached, decoding=decoding, language=lang)
     checkpoint()
     if raw is None:
+        if config.get("prime_mlx") and not cached:
+            # Compile the two-track Metal path on synthetic silence before sign-in
+            # preload reports ready. Real audio always uses the normal token budget.
+            silence = bytes(5 * 16000 * 2)
+            engine.pair((silence, silence), lang, 2, checkpoint)
         return
     started = time.perf_counter()
     result["provenance"]["max_new_tokens"] = maximum

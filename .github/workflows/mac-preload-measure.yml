@@ -1,0 +1,22 @@
+name: Mac Trelis cold and preloaded timing
+on:
+  push:
+    branches: [codex/mac-preload-measure]
+permissions:
+  contents: read
+jobs:
+  timing:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install the Apple silicon speech package
+        run: |
+          bash scripts/prepare-macos.sh
+          dest="$PWD/frontend/src-tauri/binaries/mac-setup"
+          tar -xzf "$dest/python.tar.gz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/python/bin/python3" -I -B "$dest/stt_lab/tools/setup_macos.py" --data-root "$RUNNER_TEMP/Oats test" --multilingual
+      - name: Time the same two-track call with cold and ready Trelis
+        run: bash scripts/check-mac-live-auto.sh "$RUNNER_TEMP/Oats test"

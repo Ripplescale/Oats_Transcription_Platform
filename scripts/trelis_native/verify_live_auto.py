@@ -2,11 +2,13 @@
 
 Run prepare.py live-auto first. Both tracks use read speech. This exercises the
 installed detector and decoder and the checkout's native observation policy at
-five-second intervals. No microphone, audio device, UI or natural meeting is used.
+five-second intervals. Repeat with an idle Trelis process using the app's
+handoff protocol. No microphone, audio device, UI or natural meeting is used.
 """
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -21,6 +23,16 @@ import wave
 TRACKS = ("microphone", "system")
 RATE = 16000
 DURATION = 100
+TARGET_SECONDS = 10
+# The opening clips are hi_in/1766 and hi_in/1778 respectively (prepare.py).
+# Match either script so that filler, punctuation or a swapped track cannot
+# stop the timer. These checks are evidence of speech, not an accuracy score.
+OPENING_WORDS = {
+    "microphone": ("कुछ", "अणु", "अस्थिर", "केंद्र", "केन्द्र", "मतलब",
+                   "kuch", "asthir", "kendr", "matlab"),
+    "system": ("टेली", "टेलि", "रिपोर्ट", "प्लांट", "प्लान्ट", "सफेद", "सफ़ेद",
+               "television", "report", "plant", "safed"),
+}
 
 # Keep the native vote thresholds, onset and return rules in one place.
 # The ordinary five-second poll skips the desktop's optional early probes.
@@ -115,7 +127,8 @@ def visible(rows, end):
             if any("\u0b80" <= c <= "\u0bff" for c in row["text"]):
                 result.add((row["source_track"], "ta"))
         elif row["model_id"] == "trelis":
-            if row["end_seconds"] <= 20:
+            if row["start_seconds"] == 0 and row["end_seconds"] <= 20 and any(
+                    word in row["text"].casefold() for word in OPENING_WORDS[row["source_track"]]):
                 result.add((row["source_track"], "initial"))
             if row["start_seconds"] >= 60:
                 result.add((row["source_track"], "return"))
@@ -144,7 +157,65 @@ def validate(report, live_times):
             raise RuntimeError(f"Truncated transcript on {track}")
 
 
-def run(root, work):
+def wait_ready(proc, handoff, timeout=180):
+    deadline = time.monotonic() + timeout
+    marker = handoff.with_suffix(".ready.json")
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"Preload worker exited before handoff ({proc.returncode})")
+        try:
+            ready = json.loads(marker.read_bytes())
+        except (FileNotFoundError, PermissionError):
+            # A newly published marker may still have an exclusive file handle.
+            time.sleep(.02)
+        else:
+            if ready.get("pid") != proc.pid or ready.get("backend") != "mlx":
+                raise RuntimeError("Preload marker belongs to a different worker or backend")
+            return
+    raise RuntimeError("Timed out waiting for the idle Mac worker")
+
+
+@contextmanager
+def meeting_worker(python, worker, config, request, preloaded):
+    handoff = request.parent / "handoff.json"
+    args = ["--prewarm-and-wait", handoff] if preloaded else ["--request", request]
+    if any(p.exists() for p in (handoff, handoff.with_suffix(".ready.json"), request.parent / "status.json")):
+        raise RuntimeError("The benchmark requires a fresh worker and job")
+    started = time.monotonic()
+    with subprocess.Popen([python, "-I", "-B", worker, "--config", config, *args],
+                          env={**os.environ, "STTAPP_PARENT_PID": str(os.getpid())}) as proc:
+        try:
+            start = started
+            if preloaded:
+                wait_ready(proc, handoff)
+                # Start at the recording request, before the atomic handoff.
+                # The first five seconds of audio still have to arrive in real time.
+                start = time.monotonic()
+                staging = handoff.with_suffix(".tmp")
+                staging.write_text(json.dumps(dict(config=str(config), request=str(request))), encoding="utf-8")
+                staging.replace(handoff)
+            yield proc, start, start - started
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
+def read_status(status, session):
+    report = json.loads(status.read_bytes())
+    if report["job_id"] != status.parent.name or Path(report["session_dir"]) != session:
+        raise RuntimeError("Unexpected transcript from another job or session")
+    return report
+
+
+def timing_summary(live_times):
+    arrivals = [live_times[track].get("initial") for track in TRACKS]
+    both = max(arrivals) if None not in arrivals else None
+    return dict(first_track_s=min((v for v in arrivals if v is not None), default=None),
+                both_tracks_s=both, target_s=TARGET_SECONDS,
+                both_within_target=both is not None and both <= TARGET_SECONDS)
+
+
+def replay(root, work, observer_exe, preloaded):
     config = root / "runtime.json"
     options = json.loads(config.read_bytes())
     worker = Path(options["worker_script"]).resolve(strict=True)
@@ -153,8 +224,8 @@ def run(root, work):
     model = options["models"]["trelis"]
     if not model.get("mac_live_ready") or "ta" not in options["models"]["indicconformer"]["languages"]:
         raise RuntimeError("Missing live Trelis or Tamil")
-    observer_exe = build_observer(work)
-    session, job = work / "public", work / "job"
+    mode = "preloaded" if preloaded else "cold"
+    session, job = work / f"public-{mode}", work / f"job-{mode}"
     session.mkdir()
     job.mkdir()
     rows = packets(session)
@@ -177,8 +248,7 @@ def run(root, work):
         if json.loads(detector.stdout.readline()) != {"state": "ready"}:
             raise RuntimeError("Detector setup failed")
         detector_ready = time.monotonic() - started
-        start = time.monotonic()
-        with subprocess.Popen([python, "-I", "-B", worker, "--config", config, "--request", request]) as proc, \
+        with meeting_worker(python, worker, config, request, preloaded) as (proc, start, preload), \
              ThreadPoolExecutor(max_workers=1) as pool:
             try:
                 status = job / "status.json"
@@ -189,10 +259,13 @@ def run(root, work):
                             if proc.poll() is not None:
                                 raise RuntimeError(f"Worker exited before stop ({proc.returncode})")
                             if status.is_file():
-                                report = json.loads(status.read_bytes())
+                                report = read_status(status, session)
+                                elapsed = time.monotonic() - start
                                 for track, phase in visible(report.get("segments", []), sec - 1):
-                                    live_times[track].setdefault(phase, round(time.monotonic() - start, 3))
-                            time.sleep(.1)
+                                    live_times[track].setdefault(phase, round(elapsed, 6))
+                            # Poll more frequently only until both opening phrases arrive.
+                            delay = .1 if all("initial" in t for t in live_times.values()) else .02
+                            time.sleep(min(delay, max(0, sec - (time.monotonic() - start))))
                         lag = time.monotonic() - start - sec
                         if lag > 1:
                             raise RuntimeError(f"Pacing delayed by {lag:.2f}s")
@@ -202,7 +275,7 @@ def run(root, work):
                         output.write(packet)
                         output.flush()
                         if sec % 5 == 0:
-                            cursors = json.loads(status.read_bytes()).get("cursors", {}) if status.exists() else {}
+                            cursors = read_status(status, session).get("cursors", {}) if status.exists() else {}
                             backlog.append(round(sec - min(cursors.get(t, 0) for t in TRACKS), 3))
                             # A slow detector cannot pause the simulated recorder.
                             if pending is not None:
@@ -215,17 +288,38 @@ def run(root, work):
             finally:
                 if proc.poll() is None:
                     proc.kill()
-    report = json.loads(status.read_bytes())
+    report = read_status(status, session)
     elapsed = time.monotonic() - start
     startup = report.get("model_startup", {}).get("timing", {})
-    print("AUTO_RESULT", json.dumps(dict(backend=model["backend"], startup=startup, detector_ready_s=round(detector_ready, 3),
+    reused = report.get("model_startup", {}).get("provenance", {}).get("model_reused")
+    opening = {row["source_track"]: dict(audio_s=row["end_seconds"], timing=row["recognition_original"]["timing"])
+               for row in report["segments"] if row["start_seconds"] == 0}
+    print("AUTO_RESULT", json.dumps(dict(mode=mode, preload_s=round(preload, 3), model_reused=reused,
+          opening=opening, **timing_summary(live_times),
+          backend=model["backend"], startup=startup, detector_ready_s=round(detector_ready, 3),
           duration_s=DURATION, elapsed_s=round(elapsed, 3), drain_s=round(elapsed - DURATION, 3),
           first_text_s=live_times, backlog_before_each_5s_commit_s=backlog, state=report["state"],
           switches=report.get("applied_switches", []), error=report.get("live_auto_error"),
           final_cursors=report["cursors"])), flush=True)
     if code:
         raise RuntimeError(report.get("error") or "Worker failed")
+    if model["backend"] != "mlx" or reused is not preloaded:
+        raise RuntimeError(f"Unexpected MLX cache state for {mode}: {reused}")
     validate(report, live_times)
+
+
+def run(root, work):
+    observer_exe = build_observer(work)
+    # Sequential runs keep each trial's GPU load independent. Keep the same
+    # coverage and switch deadlines even if an earlier trial misses one.
+    errors = []
+    for preloaded in (False, True):
+        try:
+            replay(root, work, observer_exe, preloaded)
+        except RuntimeError as exc:
+            errors.append(f"{'preloaded' if preloaded else 'cold'}: {exc}")
+    if errors:
+        raise RuntimeError("; ".join(errors))
 
 
 if __name__ == "__main__":
