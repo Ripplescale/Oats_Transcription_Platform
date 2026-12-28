@@ -217,7 +217,8 @@ def run(root, work):
                     proc.kill()
     report = json.loads(status.read_bytes())
     elapsed = time.monotonic() - start
-    print("AUTO_RESULT", json.dumps(dict(backend=model["backend"], detector_ready_s=round(detector_ready, 3),
+    startup = report.get("model_startup", {}).get("timing", {})
+    print("AUTO_RESULT", json.dumps(dict(backend=model["backend"], startup=startup, detector_ready_s=round(detector_ready, 3),
           duration_s=DURATION, elapsed_s=round(elapsed, 3), drain_s=round(elapsed - DURATION, 3),
           first_text_s=live_times, backlog_before_each_5s_commit_s=backlog, state=report["state"],
           switches=report.get("applied_switches", []), error=report.get("live_auto_error"),

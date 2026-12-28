@@ -10,7 +10,9 @@ Use the **Oats-Mac-arm64** artifact from the [Mac live language preview](https:/
 2. Click **Set up Auto** to download the language detector once (about 117 MB). Select **Auto** as the recording language before starting a new note.
 3. Auto starts in Hinglish. Two strong language checks can switch the recording to another installed model, including Tamil, then switch back. The draft can change from the start of the detected passage. Oats keeps edited segments. Brief changes and overlapping conversations in different languages can be missed. The language choice applies to both tracks.
 
-New full installations use MLX on Apple silicon. An existing CPU setup can be slower. Intel Macs keep the previous one-time detection path. Explicit language choices stay fixed and manual Tamil transcription runs after recording.
+New full installations use MLX on Apple silicon. Auto normally starts with two five-second chunks, then uses ten-second chunks. If both opening chunks are already waiting when the GPU finishes loading, Auto processes them together. Detected language boundaries divide the audio between models. First words and switches can take tens of seconds, particularly with overlapping speakers.
+
+An existing CPU setup can be slower. Intel Macs keep the previous one-time detection path. Explicit language choices stay fixed and manual Tamil transcription runs after recording.
 
 ## Earlier preview downloads
 

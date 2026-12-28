@@ -692,17 +692,36 @@ class LocalWorkerTests(unittest.TestCase):
         self.assertEqual(resumed['segments_revision'],status['segments_revision'])
         self.assertEqual(resumed['segments'],status['segments'])
 
-    def test_mlx_pair_skips_alternate_language_and_boundary_windows(self):
+    def test_mlx_auto_catches_up_without_waiting_or_crossing_a_switch(self):
         from sttbench.live_auto import Routing
         config, request, rows = self.auto_fixture(20, ('microphone', 'system'))
         status = {'cursors': {}, 'segments': [], 'superseded_segments': []}
         routing = Routing(read_json(request), read_json(config), self.session, request.parent, status, worker)
         self.addCleanup(routing.close)
-        for start in (0, 3):
-            routing.events[:] = [dict(language='gu', start_seconds=start, confirmed_at_seconds=10)]
-            self.assertEqual(worker._ready_mlx_pair({}, {}, status, self.session, {},
-                {t: 20 for t in worker.TRACKS}, request.parent, 'trelis-auto', 10,
-                False, lambda: True, routing), {})
+        def end(start, available, route=routing, backend='mlx'):
+            return worker._live_end('trelis-auto', 10, start, available, False, route,
+                                    dict(backend=backend, mlx_pair=True))
+        self.assertIsNone(end(0, 4))
+        self.assertEqual(end(0, 5), 5)
+        self.assertEqual(end(0, 9), 5)
+        self.assertEqual(end(5, 15), 10)
+        self.assertEqual(end(0, 14), 10)
+        self.assertEqual(end(0, 14, None), 5)
+        self.assertEqual(end(0, 14, backend='openvino'), 5)
+        routing.events[:] = [dict(language='gu', start_seconds=11.5, confirmed_at_seconds=20)]
+        self.assertEqual(end(10, 20), 11.5)
+        self.assertEqual(end(11.5, 20), 20)
+
+    def test_mlx_pair_skips_alternate_language_windows(self):
+        from sttbench.live_auto import Routing
+        config, request, rows = self.auto_fixture(20, ('microphone', 'system'))
+        status = {'cursors': {}, 'segments': [], 'superseded_segments': []}
+        routing = Routing(read_json(request), read_json(config), self.session, request.parent, status, worker)
+        self.addCleanup(routing.close)
+        routing.events[:] = [dict(language='gu', start_seconds=0, confirmed_at_seconds=10)]
+        self.assertEqual(worker._ready_mlx_pair({}, {'backend':'mlx','mlx_pair':True}, status, self.session, {},
+            {t: 20 for t in worker.TRACKS}, request.parent, 'trelis-auto', 10,
+            False, lambda: True, routing), {})
 
     def test_live_auto_pin_arriving_during_inference_wins(self):
         config,request,rows=self.auto_fixture()

@@ -419,6 +419,21 @@ def _shorter_retry(spec, config, session, rows, start, end, target, evaluated, i
             'quality_flags': flags, 'alternative': alternative}
 
 
+def _live_end(profile, seconds, start, available, finalized, routing, runtime):
+    end = window_end(profile, seconds, start, available, finalized)
+    if (end is None or not routing or profile != 'trelis-auto'
+            or runtime.get('backend') != 'mlx' or not runtime.get('mlx_pair')):
+        return end
+    # Each Metal call encodes a padded 30 s input. On a cold launch only,
+    # if both opening chunks already exist, decode them together. Never
+    # delay an available five-second chunk to wait for the second one.
+    if start == 0 and available >= 10 and not finalized:
+        end = 10
+    # Stop at a known language boundary. The two aligned Trelis fragments
+    # can then share one GPU pass, and Sherpa gets only its own audio.
+    return next(routing.parts(start, end, routing.events))[1]
+
+
 def _ready_mlx_pair(spec, runtime, status, session, rows, available, job, profile, seconds,
                     finalized, keep_running, routing=None):
     """Batch only aligned, committed windows that would both run this pass."""
@@ -429,7 +444,7 @@ def _ready_mlx_pair(spec, runtime, status, session, rows, available, job, profil
     if starts[0] != starts[1]:
         return {}
     start = starts[0]
-    ends = [window_end(profile, seconds, start, available[t], finalized) for t in TRACKS]
+    ends = [_live_end(profile, seconds, start, available[t], finalized, routing, runtime) for t in TRACKS]
     if ends[0] is None or ends[0] != ends[1]:
         return {}
     # Never spend GPU time on a Tamil window or batch across a switch.
@@ -1153,7 +1168,7 @@ def run_locked(config_path: Path, request_path: Path):
                 else:
                     cursor = status['cursors'].get(track, 0)
                     limit = available[track]
-                    end = window_end(request['profile'], seconds, cursor, limit, finalized)
+                    end = _live_end(request['profile'], seconds, cursor, limit, finalized, routing, runtime)
                     if end is None:
                         continue
                     segment_id = f"{request['job_id']}-{track}-{round(cursor*16000)}"
