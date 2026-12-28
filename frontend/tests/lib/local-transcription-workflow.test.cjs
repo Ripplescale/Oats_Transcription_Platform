@@ -4,22 +4,250 @@ const fs = require('node:fs');
 const path = require('node:path');
 const ts = require('typescript');
 const vm = require('node:vm');
-function loadSource(filename, load = require) {
+function loadSource(filename, load = require, macBuild = false) {
   const source = fs.readFileSync(path.join(__dirname, '../../src/lib', filename), 'utf8');
   const compiled = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS } });
-  const context = { exports: {}, require: load };
+  const context = { exports: {}, require: load, process: { env: { NEXT_PUBLIC_OATS_MAC: macBuild ? '1' : '0' } } };
   vm.runInNewContext(compiled.outputText, context);
   return context.exports;
 }
 const languages = loadSource('local-transcription-languages.ts');
-const workflowExports = loadSource('local-transcription-workflow.ts', name =>
-  name === './local-transcription-languages' ? languages : require(name));
+const workflowRequire = name => name === './local-transcription-languages' ? languages : require(name);
+const workflowExports = loadSource('local-transcription-workflow.ts', workflowRequire);
+const macWorkflow = loadSource('local-transcription-workflow.ts', workflowRequire, true);
 const { LocalWorkflow, readPreferences, pathKey, profileLabel } = workflowExports;
 const clone = value => JSON.parse(JSON.stringify(value));
 const capture = { session_id: 'session-one', session_dir: 'C:\\STTApp\\recordings\\one' };
 const second = { session_id: 'session-two', session_dir: 'C:\\STTApp\\recordings\\two' };
 const third = { session_id: 'session-three', session_dir: 'C:\\STTApp\\recordings\\three' };
 const segment = (id = 'synthetic-one', text = 'मीरा ने seven notebooks कहा') => ({ id, text, source_track: 'system', start_seconds: 0, end_seconds: 20 });
+
+const streaming = { id: 'nemotron-20', available: true, live_replay_supported: true,
+  recommended_timing: 'during-recording', streaming_language_modes: ['english', 'hindi', 'hinglish', 'ja'] };
+
+test('English-only controls require a working English preview with no other ready languages', () => {
+  const english = { ...streaming, preview_english: true, available_language_modes: [], streaming_language_modes: ['english'] };
+  const only = workflowExports.englishCallsOnly;
+  assert.equal(only(undefined), false);
+  assert.equal(only([english, { id: 'trelis-10', available: false }]), true);
+  assert.equal(only([{ ...english, available: false }]), false);
+  assert.equal(only([{ ...english, preview_english: false }]), false);
+  assert.equal(only([{ ...english, available_language_modes: ['ja'] }]), false);
+  assert.equal(only([{ ...english, streaming_language_modes: ['english', 'hindi'] }]), false);
+  assert.equal(only([english, { id: 'trelis-10', available: true }]), false);
+});
+
+test('call-only setup can transcribe English without installed multilingual assets', async () => {
+  const f = fixture();
+  f.workflow.configureProfiles([{ ...streaming, preview_english: true, available_language_modes: [],
+    streaming_language_modes: ['english'] }]);
+  f.workflow.setPreferences({ languageMode: 'english' });
+  assert.equal(f.workflow.nextRecordingPreferences().streaming, true);
+  await f.workflow.captureStarted(capture);
+  assert.equal(f.live().job.profile, 'nemotron-20');
+  assert.equal(f.count('start_local_transcription'), 1);
+});
+
+test('live speech shares the installed multilingual pack and keeps saved settings', async () => {
+  for (const languageMode of streaming.streaming_language_modes) {
+    const f = fixture();
+    f.workflow.configureProfiles([streaming]);
+    f.workflow.setPreferences({languageMode, trelisChunkProfile: 'trelis-5'});
+    await f.workflow.captureStarted(capture);
+    const live = f.live();
+    assert.equal(live.job.profile, 'nemotron-20');
+    assert.equal(live.preferences.languageMode, languageMode);
+    assert.equal(f.workflow.state.preferences.profile, languageMode === 'ja' ? 'nemotron-20' : 'trelis-5');
+    assert.equal(live.preferences.streaming, true);
+    assert.equal(f.count('start_local_transcription'), 1);
+  }
+});
+
+test('an unavailable language or missing streaming capability keeps its original route', () => {
+  const f = fixture();
+  for (const overrides of [{available:false}, {streaming_language_modes:[]},
+    {streaming_language_modes:undefined}, {live_replay_supported:false}, {recommended_timing:'after-recording'}]) {
+    f.workflow.configureProfiles([{...streaming, ...overrides}]);
+    assert.equal(f.workflow.nextRecordingPreferences().profile, 'trelis-auto');
+  }
+});
+
+test('Windows and Mac first-text checks only read the active Trelis job until the first words arrive', async () => {
+  for (const create of [fixture, macFixture]) {
+    const f = create({ preferences: { detectLanguage: true } });
+    await f.workflow.captureStarted(capture);
+    const run = f.live();
+    const id = run.job.job_id;
+    // Between microphone/computer chunks, the worker can be waiting for
+    // more audio even though its first words are ready.
+    if (create === macFixture) run.job.state = 'waiting_for_audio';
+    assert.equal(f.workflow.pendingFirstText, run);
+    const calls = f.calls.length;
+    await f.workflow.refreshFirstText('stale-id');
+    assert.equal(f.calls.length, calls);
+    await f.workflow.refreshFirstText(id);
+    assert.equal(f.workflow.pendingFirstText, run);
+    f.status(run, { state: run.job.state, segments_revision: 1, segments: [segment()] });
+    await f.workflow.refreshFirstText(id);
+    assert.equal(run.job.segments[0].text, segment().text);
+    assert.equal(f.workflow.pendingFirstText, undefined);
+    await f.workflow.refreshFirstText(id);
+    assert.deepEqual(f.calls.slice(calls).map(call => call.command),
+      ['get_local_transcription_status', 'get_local_transcription_status']);
+    await f.workflow.tick();
+    assert.equal(run.importedRevision, 1);
+    assert.equal(f.count('import_local_transcription'), 1);
+  }
+});
+
+test('a delayed first-text check cannot overwrite a newer checkpoint or a stopped recording', async () => {
+  const f = macFixture();
+  await f.workflow.captureStarted(capture);
+  const run = f.live();
+  const id = run.job.job_id;
+  f.status(run, { segments_revision: 1, segments: [segment()] });
+  const reading = f.workflow.refreshFirstText(id);
+  f.status(run, { segments_revision: 2, segments: [segment('latest', 'Updated')] });
+  await Promise.all([reading, f.workflow.tick()]);
+  assert.equal(run.job.segments[0].text, 'Updated');
+  await f.workflow.captureStopped(capture);
+  run.job.segments = [];
+  assert.equal(f.workflow.pendingFirstText, undefined);
+  const calls = f.calls.length;
+  await f.workflow.refreshFirstText(id);
+  assert.equal(f.calls.length, calls);
+});
+
+const trelisDraft = { ...segment('first-window', 'Provisional words'), model_id: 'trelis',
+  provisional: true, end_seconds: 5 };
+
+test('Mac Trelis shows the first draft without a stream ID and imports only its committed replacement', async () => {
+  const f = macFixture({ preferences: { detectLanguage: true } });
+  await f.workflow.captureStarted(capture);
+  const run = f.live();
+  const id = run.job.job_id;
+  assert.equal(run.job.profile, 'trelis-auto');
+  assert.equal(run.job.stream_id, undefined);
+  run.job.state = 'waiting_for_audio';
+  f.status(run, { live_partials: [trelisDraft] });
+  await f.workflow.refreshFirstText(id);
+  assert.equal(run.job.live_partials[0].text, trelisDraft.text);
+  assert.equal(run.job.segments.length, 0);
+  assert.equal(f.workflow.pendingFirstText, run);
+  await f.workflow.tick();
+  assert.equal(run.job.live_partials[0].text, trelisDraft.text);
+  assert.equal(f.count('import_local_transcription'), 0);
+  assert.equal(f.count('get_local_live_progress'), 0);
+  f.status(run, { live_partials: [{ ...trelisDraft, text: 'Revised draft' }] });
+  await f.workflow.refreshFirstText(id);
+  assert.equal(run.job.live_partials[0].text, 'Revised draft');
+  assert.equal(f.workflow.pendingFirstText, run);
+  // A stale draft in the same response cannot survive the first real text.
+  f.status(run, { segments_revision: 1, segments: [segment('first-window', 'Committed words')] });
+  await f.workflow.refreshFirstText(id);
+  assert.equal(run.job.live_partials, undefined);
+  assert.equal(run.job.segments[0].text, 'Committed words');
+  assert.equal(f.workflow.pendingFirstText, undefined);
+  assert.equal(f.count('import_local_transcription'), 0);
+  await f.workflow.tick();
+  assert.equal(run.job.live_partials, undefined);
+  assert.equal(f.count('import_local_transcription'), 1);
+  assert.equal(run.importedCount, 1);
+});
+
+test('Mac Trelis drops drafts on retraction, stop, interruption, cancellation or failure', async () => {
+  for (const action of ['retract', 'finish', 'interrupt', 'cancel', 'failed', 'stopped', 'stop_requested']) {
+    const f = macFixture();
+    await f.workflow.captureStarted(capture);
+    const run = f.live();
+    f.status(run, { live_partials: [trelisDraft] });
+    await f.workflow.tick();
+    assert.equal(run.job.live_partials[0].text, trelisDraft.text);
+    if (action === 'finish') await f.workflow.captureStopped(capture);
+    else if (action === 'interrupt') await f.workflow.captureInterrupted(capture, 'Disconnected');
+    else if (action === 'cancel') await f.workflow.stopWorker(run);
+    else {
+      f.status(run, action === 'retract' ? { live_partials: [] } : { state: action });
+      await f.workflow.refreshFirstText(run.job.job_id);
+    }
+    assert.equal(run.job.live_partials, undefined, action);
+    await f.workflow.tick();
+    assert.equal(run.job.live_partials, undefined, action);
+    assert.equal(run.job.segments.length, 0, action);
+  }
+});
+
+test('Mac and Windows show the first system draft even if the microphone committed silence', async () => {
+  for (const create of [fixture, macFixture]) {
+    const f = create({ preferences: { detectLanguage: true } });
+    await f.workflow.captureStarted(capture);
+    const run = f.live();
+    const silence = { ...segment('quiet', ''), source_track: 'microphone', end_seconds: 5 };
+    f.status(run, { segments: [silence], live_partials: [trelisDraft] });
+    await f.workflow.refreshFirstText(run.job.job_id);
+    assert.equal(run.job.live_partials[0].text, trelisDraft.text);
+    assert.equal(f.count('import_local_transcription'), 0);
+    await f.workflow.tick();
+    assert.equal(run.job.live_partials[0].text, trelisDraft.text);
+    assert.equal(run.job.segments[0].text, '');
+    await f.workflow.captureStopped(capture);
+    assert.equal(run.job.live_partials, undefined);
+    await f.workflow.tick();
+    assert.equal(run.job.live_partials, undefined);
+  }
+});
+
+test('lightweight live polls reject stale previews and fetch saved history only on a revision', async () => {
+  const f = fixture();
+  f.workflow.configureProfiles([streaming]);
+  await f.workflow.captureStarted(capture);
+  const live = f.live();
+  const phrase = {...segment('active', 'now'), provisional: true};
+  f.status(live, {stream_id:'current', segments_revision:0, processed_audio_seconds:0});
+  await f.workflow.refreshLiveWords();
+  assert.equal(live.job.stream_id, 'current');
+  const original = f.count('get_local_transcription_status');
+  const imports = f.count('import_local_transcription');
+  f.status(live, {progress:{stream_id:'stale', live_partials:[phrase]}});
+  await f.workflow.refreshLiveWords();
+  assert.equal(live.job.live_partials, undefined);
+  f.status(live, {progress:{stream_id:'current', processed_audio_seconds:2, live_partials:[phrase]}});
+  await f.workflow.refreshLiveWords();
+  assert.equal(live.job.live_partials[0].text, 'now');
+  assert.equal(f.count('get_local_transcription_status'), original);
+  assert.equal(f.count('import_local_transcription'), imports);
+  await f.workflow.tick();
+  assert.equal(live.job.live_partials[0].text, 'now');
+  assert.equal(live.job.processed_audio_seconds, 2);
+  assert.equal(f.count('get_local_live_status'), 1);
+  assert.equal(live.job.segments.length, 0);
+  f.status(live, {segments_revision:1, segments:[segment('active','now done')], progress:{live_partials:[]}});
+  await f.workflow.refreshLiveWords();
+  assert.equal(live.job.live_partials, undefined);
+  assert.equal(live.job.segments[0].text, 'now done');
+  assert.equal(f.count('import_local_transcription'), imports + 1);
+});
+
+test('changing provisional words are replaced, never counted as saved segments', async () => {
+  const f = fixture();
+  f.workflow.configureProfiles([streaming]);
+  await f.workflow.captureStarted(capture);
+  const live = f.live();
+  const phrase = {...segment('unfinished', 'one'), provisional: true};
+  f.status(live, {segments_revision:0, live_partials:[phrase]});
+  await f.workflow.tick();
+  const start = f.count('import_local_transcription');
+  f.status(live, {live_partials:[{...phrase,text:'one two'}]});
+  await f.workflow.tick();
+  assert.equal(live.job.live_partials[0].text, 'one two');
+  assert.equal(live.job.segments.length, 0);
+  assert.equal(f.count('import_local_transcription'), start);
+  f.status(live, {state:'complete', segments_revision:1, segments:[segment('finished','one two three')]});
+  await f.workflow.tick();
+  assert.equal(live.job.live_partials, undefined);
+  assert.equal(live.job.segments.length, 1);
+  assert.equal(f.count('import_local_transcription'), start + 1);
+});
 
 test('same-count context recovery revision reimports the selected text and survives reload', async () => {
   const f = fixture(); await f.workflow.captureStarted(capture);
@@ -106,7 +334,39 @@ test('an import waits for an active job and survives a folder disappearing', asy
   assert.equal(f.count('import_recording_file'), 1);
 });
 
-function fixture(previous) {
+test('live updates retain review text but release old meetings and recognition diagnostics', async () => {
+  const f = fixture();
+  await f.workflow.captureStarted(capture);
+  const run = f.live();
+  const words = { ...segment(), recognition: { diagnostics: 'large' },
+    recognition_original: { text: 'first pass', diagnostics: 'large' } };
+  f.status(run, { segments: [words], segments_revision: 1, superseded_segments: [words] });
+  await f.workflow.tick();
+  assert.equal(run.job.segments[0].text, words.text);
+  assert.equal(run.job.segments[0].recognition_original.text, 'first pass');
+  assert.equal(run.job.segments[0].recognition, undefined);
+  assert.equal(run.job.superseded_segments, undefined);
+  await f.workflow.captureStopped(capture);
+  f.status(run, { state: 'complete' });
+  await f.workflow.tick();
+  assert.equal(run.importedCount, 1);
+  assert.equal(run.job.segments.length, 1, 'current transcript stays visible');
+  await f.workflow.captureStarted(second);
+  assert.equal(run.job.segments, undefined);
+  assert.equal(run.importedCount, 1);
+  const before = f.count('get_local_transcription_status');
+  f.reload();
+  await f.workflow.refreshAfterReload(second);
+  const oldPolls = f.calls.filter(call => call.command === 'get_local_transcription_status')
+    .slice(before).filter(call => call.args.jobId === run.job.job_id);
+  assert.equal(oldPolls.length, 0, 'a completed prior call is not read back into memory on restart');
+});
+
+function macFixture(previous) {
+  return fixture(previous, macWorkflow.LocalWorkflow);
+}
+
+function fixture(previous, Workflow = LocalWorkflow) {
   const calls = [], imports = [], stops = [], jobs = new Map(), speakers = new Map(), meetings = new Map(), bindings = new Map();
   const importFailures = new Set(), startFailures = new Set();
   let nextJob = 0, stopFailures = 0, startGate, deletionGate, deletionError, profileGate, detection, background = async () => ({ state: 'monitoring' }), preferredTrelisAvailable = true, runtimeTiming='during-recording';
@@ -153,9 +413,10 @@ function fixture(previous) {
         if (!meetings.has(key)) meetings.set(key, `meeting-${meetings.size + 1}`);
         return { meeting_id: meetings.get(key) };
       }
+      if (command === 'detect_local_recording_language') return detection(args.sessionDir);
+      if (command === 'get_local_language_detection_ready') return !!background;
       if (command === 'configure_background_language_detection') return;
       if (command === 'get_background_language_detection') return background(args.sessionDir);
-      if (command === 'detect_local_recording_language') return detection(args.sessionDir);
       if (command === 'start_local_transcription') {
         if (startFailures.has(args.workflowRole)) throw new Error('synthetic model unavailable');
         let job = args.workflowRole && [...jobs.values()].find(item => item.session_dir === args.sessionDir && item.workflow_role === args.workflowRole);
@@ -165,6 +426,16 @@ function fixture(previous) {
         }
         if (startGate) await startGate;
         return clone(job);
+      }
+      if (command === 'get_local_live_progress') {
+        const snapshot = jobs.get(args.jobId);
+        if (snapshot.stream_id !== args.streamId) return null;
+        return clone({...snapshot, ...snapshot.progress});
+      }
+      if (command === 'get_local_live_status') {
+        const snapshot = jobs.get(args.jobId);
+        return clone(snapshot.stream_id === args.knownStream && snapshot.segments_revision === args.knownRevision
+          ? {...snapshot, segments:undefined} : snapshot);
       }
       if (command === 'get_local_transcription_status') {
         assert.ok(jobs.has(args.jobId), `unknown synthetic job ${args.jobId}`);
@@ -193,7 +464,7 @@ function fixture(previous) {
     changed: () => {}, imported: id => imports.push(id), stopped: (id, error) => stops.push({ id, error }),
   };
   const result = {
-    workflow: new LocalWorkflow(dependencies, previous), calls, imports, stops, jobs, speakers, meetings, bindings,
+    workflow: new Workflow(dependencies, previous), calls, imports, stops, jobs, speakers, meetings, bindings,
     startLegacyCapture: async (session, withDraft = true) => {
       if (!result.runs(session).length) {
         const job = withDraft ? { job_id: `historical-draft-${session.session_id}`, session_dir: session.session_dir, profile: 'apex-20',
@@ -236,7 +507,7 @@ function fixture(previous) {
     reload: () => {
       const saved = clone(result.workflow.state);
       for (const run of saved.runs) if (run.job) delete run.job.segments;
-      result.workflow = new LocalWorkflow(dependencies, saved); return result.workflow;
+      result.workflow = new Workflow(dependencies, saved); return result.workflow;
     },
   };
   return result;
@@ -846,11 +1117,12 @@ test('rendered transcription controls respect running jobs and live profile avai
   await f.workflow.captureStarted(second); await f.workflow.captureStopped(second);
   f.status(f.live(second), { state: 'failed' }); await f.workflow.tick();
   const props = { sessionDir: second.session_dir, meetingId: f.live(second).meetingId };
-  const render = (panelProps = props, profiles) => {
+  const render = (panelProps = props, profiles, macBuild = false) => {
     if (profiles) f.workflow.configureProfiles(profiles);
     const panel = { exports: {}, require: id => {
       if (id === 'react') return { ...React, useEffect: () => {}, useState: initial => [initial, () => {}] };
       if (id === '@tauri-apps/api/core') return { invoke: () => { throw new Error('render must not invoke native commands'); } };
+      if (id === '@/components/MacSpeechSetup') return { macBuild };
       if (id === 'next/navigation') return { useRouter: () => ({ push: () => {} }) };
       if (id === '@/components/ui/button') return { Button: buttonProps => React.createElement('button', buttonProps) };
       if (id === '@/contexts/LocalWorkflowContext') return { useLocalWorkflow: () => ({ state: f.workflow.state, workflow: f.workflow }) };
@@ -888,6 +1160,22 @@ test('rendered transcription controls respect running jobs and live profile avai
   html = render({}, [fixed, auto]);
   assert.doesNotMatch(html, /aria-label="Trelis chunk length"/);
   assert.match(html, /Trelis uses two 5-second windows, then 10-second windows/);
+
+  const englishOnly = [{ ...streaming, preview_english: true, available_language_modes: [],
+    streaming_language_modes: ['english'] }];
+  html = render({}, englishOnly);
+  assert.match(html, /Use English/);
+  assert.doesNotMatch(html, /Set up Auto|117 MB|Trelis chunk length|full speech setup/);
+  f.workflow.setPreferences({ languageMode: 'english' });
+  html = render({}, englishOnly, true);
+  assert.match(html, /English live transcription/);
+  assert.match(html, /download full speech setup/);
+  assert.doesNotMatch(html, /Use English|Set up Auto|Recording language/);
+  html = render(props, englishOnly);
+  assert.doesNotMatch(html, /Create another version|Setup needed/);
+  assert.match(html, /Retry transcription/);
+  html = render({}, [{ ...streaming, preview_english: true, available_language_modes: ['ja'] }]);
+  assert.match(html, /Recording language/);
 });
 
 test('adopting a durable fallback cannot bind it as the primary transcript', async () => {
@@ -1108,6 +1396,75 @@ const settleDetection = async workflow => {
   await workflow.tick();
 };
 
+test('live Auto uses Trelis even when Nemotron can stream Hinglish and keeps one job across Tamil and back', async () => {
+  const f = macFixture({ preferences: { detectLanguage: true, languageMode: 'ja' } });
+  f.background(async () => ({ state: 'monitoring' }));
+  f.workflow.configureProfiles([
+    streaming,
+    ...['trelis-auto', 'trelis-10'].map(id => ({ id, available: true, recommended_timing: 'during-recording' })),
+    { id: 'indicconformer-20', available: true, recommended_timing: 'after-recording', available_language_modes: ['ta'] },
+  ]);
+  await Promise.all([f.workflow.captureStarted(capture), f.workflow.captureStarted(capture)]);
+  const start = f.calls.find(call => call.command === 'start_local_transcription').args;
+  assert.equal(start.profile, 'trelis-auto');
+  assert.equal(start.languageMode, 'hinglish');
+  assert.equal(start.liveAuto, true);
+  assert.equal(f.count('detect_local_recording_language'), 0);
+  assert.equal(f.count('configure_background_language_detection'), 1);
+  assert.ok(f.count('get_background_language_detection') > 0);
+  assert.equal(f.live().languageDetection.state, 'background');
+  const jobId = f.live().job.job_id;
+  let revision = 0;
+  for (const [language, profile] of [['hinglish', 'trelis-auto'], ['ta', 'indicconformer-20'], ['hinglish', 'trelis-auto']]) {
+    f.status(f.live(), {live_auto:true, live_language:language, live_profile:profile, segments_revision:++revision,
+      segments:[segment('same-id', language)]});
+    await f.workflow.tick();
+    assert.equal(f.live().importedRevision, revision);
+    assert.equal(f.live().job.live_language, language);
+    assert.equal(f.live().job.live_profile, profile);
+    assert.equal(f.live().job.job_id, jobId);
+    if (language === 'ta') {
+      f.reload();
+      await f.workflow.refreshAfterReload(capture);
+      assert.equal(f.live().job.live_language, 'ta');
+      assert.equal(f.live().languageDetection.state, 'background');
+    }
+  }
+  assert.equal(f.count('start_local_transcription'), 1);
+  assert.equal(f.workflow.state.preferences.languageMode, 'ja');
+  f.background(async () => ({ state: 'stopped' }));
+  await f.workflow.captureStopped(capture);
+  await settleDetection(f.workflow);
+  const polls = f.count('get_background_language_detection');
+  await settleDetection(f.workflow);
+  assert.equal(f.count('get_background_language_detection'), polls);
+});
+
+test('saved-only Trelis uses one-shot detection even when Auto is installed', async () => {
+  const f = macFixture({ preferences:{ detectLanguage:true } });
+  f.background(async () => ({state:'monitoring'}));
+  f.gateProfiles(Promise.resolve(), 'after-recording');
+  f.detect(async () => ({state:'detected', language:'ta'}));
+  await f.workflow.captureStarted(capture);
+  await settleDetection(f.workflow);
+  assert.equal(f.count('configure_background_language_detection'), 0);
+  assert.equal(f.count('detect_local_recording_language'), 1);
+  assert.equal(f.count('start_local_transcription'), 0);
+  await f.workflow.captureStopped(capture);
+  const start = f.calls.find(call => call.command === 'start_local_transcription').args;
+  assert.equal(start.profile, 'indicconformer-20');
+  assert.equal(start.liveAuto, undefined);
+});
+
+test('manual Hinglish stays pinned even with the detector installed', async () => {
+  const f = macFixture();
+  f.background(async () => ({ state: 'monitoring' }));
+  await f.workflow.captureStarted(capture);
+  assert.equal(f.calls.find(call => call.command === 'start_local_transcription').args.liveAuto, undefined);
+  assert.equal(f.count('configure_background_language_detection'), 0);
+  assert.equal(f.count('get_background_language_detection'), 0);
+});
+
 test('Auto warms the detector and starts Trelis Hinglish before background results arrive', async () => {
   const f = fixture();
   assert.equal(f.workflow.state.preferences.detectLanguage, undefined);
@@ -1218,12 +1575,16 @@ test('a saved-language override creates an alternate instead of overwriting the 
   assert.equal(start.projectId, 'project-one');
 });
 
-test('Auto with no installed Hinglish model joins duplicate detection calls', async () => {
-  const f = fixture();
+for (const [scenario, create] of [
+  ['no installed Hinglish model', fixture],
+  ['an unavailable Mac background detector', macFixture],
+]) test(`Auto with ${scenario} joins duplicate detection calls`, async () => {
+  const f = create();
   assert.equal(f.workflow.state.preferences.detectLanguage, undefined);
   f.workflow.setPreferences({ detectLanguage: true, languageMode: 'ja', trelisChunkProfile: 'trelis-5' });
   f.reload();
-  f.withoutHinglish();
+  if (create === macFixture) f.background(undefined);
+  else f.withoutHinglish();
   assert.equal(f.workflow.state.preferences.detectLanguage, true);
   assert.equal(f.workflow.state.preferences.languageMode, 'ja');
   let resolveDetection;

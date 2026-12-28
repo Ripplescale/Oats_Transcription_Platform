@@ -26,8 +26,9 @@ from sttbench.runtime.api import warmup
 from sttbench.speech_gate import assess_window
 
 PROFILES = {f'trelis-{seconds}': ('trelis', seconds) for seconds in (5, 10, 15, 20)}
-PROFILES.update({'trelis-auto': ('trelis', 10), 'nemotron-20': ('nemotron', 20), 'indicconformer-20': ('indicconformer', 20)})
+PROFILES.update({'trelis-auto': ('trelis', 10), 'nemotron-live': ('nemotron', 1), 'nemotron-20': ('nemotron', 20), 'indicconformer-20': ('indicconformer', 20)})
 TRACKS = ('microphone', 'system')
+_WINDOWS_SNAPSHOTS = sys.platform == 'win32'
 
 
 def window_end(profile: str, seconds: int, cursor: float, limit: float, finalized: bool) -> float | None:
@@ -54,7 +55,26 @@ def write_json(path: Path, value):
     Historical jobs retain their immutable worker, so their checkpoint bytes and
     downstream speaker identity bindings are never rewritten by this change.
     """
-    _write_json(path, value, compact=True)
+    if not _WINDOWS_SNAPSHOTS:
+        _write_json(path, value, compact=True)
+        return True
+    # Keep decoding while a Windows reader holds a progress or history file.
+    # Only intermediate snapshots may be retried by the streaming loop. All
+    # terminal states must be published or report an error to the parent.
+    live = path.name == 'status.json' and value.get('stream_id')
+    opening_draft = (path.name == 'status.json' and value.get('profile') == 'trelis-auto'
+                     and value.get('state') == 'running' and value.get('live_partials'))
+    update = path.name == 'live-progress.json' or opening_draft or (
+        live and value.get('phase') in ('streaming', 'waiting_for_audio')
+        and value.get('state') in ('running', 'waiting_for_audio'))
+    terminal = live and value.get('state') in ('complete', 'stopped', 'failed')
+    try:
+        _write_json(path, value, compact=True, replace_attempts=1 if update else (48 if terminal else 12))
+    except PermissionError as exc:
+        if update and getattr(exc, 'winerror', None) in (5, 32, 33):
+            return False
+        raise
+    return True
 
 
 def contained(root: Path, relative: str) -> Path:
@@ -64,15 +84,46 @@ def contained(root: Path, relative: str) -> Path:
     return path
 
 
-def journal_snapshot(session: Path):
-    raw = (session / 'timeline.jsonl').read_bytes()
-    # Ignore a live writer's partial last record; complete malformed records fail.
-    complete = raw[:raw.rfind(b'\n') + 1]
-    rows = [json.loads(line) for line in complete.splitlines() if line.strip()]
-    chunks = {track: [] for track in TRACKS}
-    finalized = False
-    final_time = 0.0
-    for row in rows:
+class _JournalCache:
+    """One job's committed rows. Recheck the prefix before reusing parsed events."""
+
+    def __init__(self):
+        self.rows = []
+        self.chunks = {track: [] for track in TRACKS}
+        self.finalized = False
+        self.final_time = 0.0
+        self.offset = 0
+        self.prefix = hashlib.sha256().digest()
+
+    def read(self, source):
+        verification = hashlib.sha256()
+        remaining = self.offset
+        while remaining:
+            block = source.read(min(remaining, 128 * 1024))
+            if not block:
+                break
+            verification.update(block)
+            remaining -= len(block)
+        if remaining or verification.digest() != self.prefix:
+            raise ValueError('Committed capture journal changed during transcription')
+        for line in source:
+            if not line.endswith(b'\n'):
+                # Leave a live writer's partial record for the next read. Crash
+                # recovery must still verify every byte, including this tail.
+                self.prefix = verification.digest()
+                verification.update(line)
+                return verification.hexdigest()
+            verification.update(line)
+            self.offset += len(line)
+            if line.strip():
+                # JSON decodes the same field names afresh for each line.
+                row = {sys.intern(k): v for k, v in json.loads(line).items()}
+                self.append(row)
+        self.prefix = verification.digest()
+        return verification.hexdigest()
+
+    def append(self, row):
+        chunks = self.chunks
         if row.get('kind') == 'audio_chunk':
             track = row.get('track')
             if track not in chunks:
@@ -85,11 +136,20 @@ def journal_snapshot(session: Path):
             if row['sample_count'] <= 0 or row['sample_rate'] <= 0 or abs((end-start) - row['sample_count']/row['sample_rate']) > .002:
                 raise ValueError('Committed sample count differs from timeline')
             chunks[track].append(row)
-            final_time = max(final_time, end)
+            self.final_time = max(self.final_time, end)
         elif row.get('kind') == 'capture_stopped':
-            final_time = max(final_time, float(row.get('at_seconds', 0)))
+            self.final_time = max(self.final_time, float(row.get('at_seconds', 0)))
         elif row.get('kind') == 'capture_finalized':
-            finalized = True
+            self.finalized = True
+        self.rows.append(row)
+
+
+def journal_snapshot(session: Path, cache=None):
+    if cache is None:
+        cache = _JournalCache()
+    with (session / 'timeline.jsonl').open('rb') as source:
+        journal_sha256 = cache.read(source)
+    finalized, final_time = cache.finalized, cache.final_time
     # Crash recovery keeps the original journal immutable. Only a recovery
     # report bound to those exact bytes may finalize a missing tail marker.
     if not finalized and (session/'metadata.json').is_file():
@@ -97,19 +157,21 @@ def journal_snapshot(session: Path):
         report_path = session/'recovery-verified.json'
         if metadata.get('status') == 'recovered' and report_path.is_file():
             report = read_json(report_path)
-            if report.get('verified') is not True or report.get('source_journal_sha256') != hashlib.sha256(raw).hexdigest():
+            if report.get('verified') is not True or report.get('source_journal_sha256') != journal_sha256:
                 raise ValueError('Recovered recording no longer matches its verified journal')
             duration = report.get('duration_seconds')
             if type(duration) not in (int,float) or not math.isfinite(duration) or duration < final_time:
                 raise ValueError('Invalid recovered duration')
             finalized = True
             final_time = duration
-    return chunks, finalized, final_time, rows
+    # Keep the speaker thread and the current inference pass on their original
+    # lengths while the backlog check reads newer events. Rows are immutable.
+    chunks = {track: rows.copy() for track, rows in cache.chunks.items()}
+    return chunks, finalized, final_time, cache.rows.copy()
 
 
-def window_pcm(session: Path, rows: list[dict], start: float, end: float):
+def window_pcm(session: Path, rows: list[dict], start: float, end: float, *, live=False):
     import numpy as np
-    from scipy.signal import resample_poly
     n = round((end - start) * 16000)
     values = np.zeros(n, dtype=np.float32)
     covered = np.zeros(n, dtype=np.bool_)
@@ -126,7 +188,9 @@ def window_pcm(session: Path, rows: list[dict], start: float, end: float):
             rate = wav.getframerate()
             if (wav.getnchannels(), wav.getsampwidth(), rate, wav.getnframes()) != (1, 2, row['sample_rate'], row['sample_count']):
                 raise ValueError('Committed WAV metadata differs from journal')
-            audio = np.frombuffer(wav.readframes(wav.getnframes()), dtype='<i2').astype(np.float32) / 32768
+            audio = np.frombuffer(wav.readframes(wav.getnframes()), dtype='<i2')
+            if len(audio) != row['sample_count']:
+                raise ValueError('Committed WAV data is shorter than its frame count')
         # Resample adjacent source chunks together: resetting the filter at every
         # recorder file boundary would add avoidable artifacts each second.
         if spans and rate == spans[-1]['rate'] and abs(row['start_seconds'] - spans[-1]['end']) <= .5/rate:
@@ -137,9 +201,22 @@ def window_pcm(session: Path, rows: list[dict], start: float, end: float):
         bindings.append({'file': row['file'], 'sha256': actual_hash, 'sequence': row['sequence']})
     for span in spans:
         rate = span['rate']
-        audio = np.concatenate(span['parts'])
+        # Keep source chunks as int16 until the continuous filter input is
+        # needed. Release those buffers as each span is converted.
+        audio = np.concatenate(span.pop('parts'), dtype=np.float32)
+        audio /= 32768
         divisor = math.gcd(rate, 16000)
-        converted = resample_poly(audio, 16000 // divisor, rate // divisor) if rate != 16000 else audio
+        if live and rate == 48000:
+            from sttbench.live_stream import decimate_48k
+            converted = decimate_48k(audio)
+        elif live and rate == 44100:
+            from sttbench.live_stream import resample_44100
+            converted = resample_44100(audio)
+        elif rate != 16000:
+            from scipy.signal import resample_poly
+            converted = resample_poly(audio, 16000 // divisor, rate // divisor)
+        else:
+            converted = audio
         offset = round((span['start'] - start) * 16000)
         left, right = max(0, offset), min(n, offset + len(converted))
         if right <= left:
@@ -148,8 +225,7 @@ def window_pcm(session: Path, rows: list[dict], start: float, end: float):
         occupied = covered[left:right]
         overlaps += int(occupied.sum())
         # Do not double-amplify callback jitter; earliest committed audio wins.
-        view = values[left:right]
-        view[~occupied] = segment[~occupied]
+        np.copyto(values[left:right], segment, where=~occupied)
         covered[left:right] = True
     return values, covered, bindings, overlaps
 
@@ -211,8 +287,7 @@ def review_flags(text: str, audio: dict, duration: float, language=None) -> list
     return flags
 
 
-def _recognize_window(spec, config, session, rows, start, end, target, infer, speech_gate, gate,
-                      *, allow_gate_skip=True):
+def _prepare_window(spec, session, rows, start, end, target, speech_gate, gate, *, allow_gate_skip=True):
     audio = materialize(session, rows, start, end, target)
     if audio['digital_silence']:
         return ({'status': 'ok', 'text': '', 'segments': [],
@@ -246,12 +321,20 @@ def _recognize_window(spec, config, session, rows, start, end, target, infer, sp
             return ({'status': 'ok', 'text': '', 'segments': [],
                      'warnings': ['Silero found no speech evidence in either original or analysis-gain pass.'],
                      'provenance': {'speech_gate': assessment}, 'timing': {}}, audio)
-    try:
-        result = infer(spec, target, config)
-    except _RecoveryInterrupted:
-        raise
-    except Exception as exc:
-        result = {'status': 'failed', 'text': '', 'error': str(exc)}
+    return None, audio
+
+
+def _recognize_window(spec, config, session, rows, start, end, target, infer, speech_gate, gate,
+                      *, allow_gate_skip=True, prepared=None):
+    result, audio = prepared or _prepare_window(spec, session, rows, start, end, target,
+                                               speech_gate, gate, allow_gate_skip=allow_gate_skip)
+    if result is None:
+        try:
+            result = infer(spec, target, config)
+        except _RecoveryInterrupted:
+            raise
+        except Exception as exc:
+            result = {'status': 'failed', 'text': '', 'error': str(exc)}
     if audio.get('speech_gate', {}).get('status') == 'unavailable':
         result = copy.deepcopy(result)
         result.setdefault('warnings', []).append('speech_gate_unavailable: original audio retained for recognition.')
@@ -338,12 +421,86 @@ def _shorter_retry(spec, config, session, rows, start, end, target, evaluated, i
             'quality_flags': flags, 'alternative': alternative}
 
 
+def _live_end(profile, seconds, start, available, finalized, routing, runtime):
+    end = window_end(profile, seconds, start, available, finalized)
+    if (end is None or not routing or profile != 'trelis-auto'
+            or runtime.get('backend') != 'mlx' or not runtime.get('mlx_pair')):
+        return end
+    # Each Metal call encodes a padded 30 s input. On a cold launch only,
+    # if both opening chunks already exist, decode them together. Never
+    # delay an available five-second chunk to wait for the second one.
+    if start == 0 and available >= 10 and not finalized:
+        end = 10
+    # Stop at a known language boundary. The two aligned Trelis fragments
+    # can then share one GPU pass, and Sherpa gets only its own audio.
+    return next(routing.parts(start, end, routing.events))[1]
+
+
+def _opening_preview(runtime, job, status, tracks, end, keep_running):
+    """Publish replaceable words, never a segment, source cursor or revision."""
+    last = None
+    visible_tracks = set()
+
+    def publish(words):
+        nonlocal last
+        now = time.monotonic()
+        first_on_track = any(text and track not in visible_tracks for track, text in zip(tracks, words))
+        if (not first_on_track and last is not None and now - last < .18) or not keep_running():
+            return
+        drafts = [{'id': f"{status['job_id']}-{track}-0", 'text': text, 'provisional': True,
+                   'model_id': 'trelis', 'source_track': track, 'start_seconds': 0, 'end_seconds': end}
+                  for track, text in zip(tracks, words) if text]
+        if not drafts:
+            return
+        try:
+            if not write_json(job / 'status.json', dict(status, state='running', phase='transcribing', live_partials=drafts)):
+                return
+            visible_tracks.update(draft['source_track'] for draft in drafts)
+            last = now
+        except OSError:
+            # Failure to display a provisional update must not abort a real decode.
+            pass
+
+    return dict(runtime, _opening_words=publish)
+
+
+def _ready_mlx_pair(spec, runtime, status, session, rows, available, job, profile, seconds,
+                    finalized, keep_running, routing=None, *, opening=False):
+    """Batch only aligned, committed windows that would both run this pass."""
+    from sttbench.runtime.api import transcribe_mlx_pair
+    if any(_pending_recovery(status, t) is not None for t in TRACKS):
+        return {}
+    starts = [status['cursors'].get(t, 0) for t in TRACKS]
+    if starts[0] != starts[1]:
+        return {}
+    start = starts[0]
+    ends = [_live_end(profile, seconds, start, available[t], finalized, routing, runtime) for t in TRACKS]
+    if ends[0] is None or ends[0] != ends[1]:
+        return {}
+    # Never spend GPU time on a Tamil window or batch across a switch.
+    if routing and any(lang != 'hinglish' for _, _, lang in routing.parts(start, ends[0], routing.events)):
+        return {}
+    paths = [job/'windows'/f'{track}-{round(start*16000)}.wav' for track in TRACKS]
+    prepared = {t: _prepare_window(spec, session, rows[t], start, ends[0], target,
+                                   runtime.get('speech_gate'), assess_window)
+                for t, target in zip(TRACKS, paths)}
+    if any(result is not None for result, _ in prepared.values()):
+        # One side is silent. Send only the other through ordinary recognition.
+        return prepared
+    if opening and start == 0:
+        runtime = _opening_preview(runtime, job, status, TRACKS, ends[0], keep_running)
+    results = transcribe_mlx_pair(spec, paths, runtime, should_continue=keep_running)
+    if any(result.get('status') == 'cancelled' for result in results):
+        raise _RecoveryInterrupted()
+    return {t: (result, prepared[t][1]) for t, result in zip(TRACKS, results)}
+
+
 def evaluate_window(spec, config, session, rows, start, end, target, infer=transcribe,
-                    speech_gate=None, gate=assess_window, *, defer_recovery=False):
+                    speech_gate=None, gate=assess_window, *, defer_recovery=False, prepared=None):
     if speech_gate is None:
         speech_gate = config.get('speech_gate')
     result, audio = _recognize_window(spec, config, session, rows, start, end, target,
-                                      infer, speech_gate, gate)
+                                      infer, speech_gate, gate, prepared=prepared)
     trelis = spec.get('id') == 'trelis'
     if result.get('status') != 'ok':
         raise RuntimeError(result.get('error', 'Local model failed'))
@@ -635,10 +792,16 @@ def prewarm_then_run(config_path: Path, handoff_path: Path):
         registry = read_json(Path(config['registry_path']))
         spec = next(model for model in registry['models'] if model['id'] == 'trelis')
         runtime = config['models']['trelis']
+        if runtime.get('backend') == 'mlx':
+            runtime = dict(runtime, prime_mlx=True)
         loaded = (warmup(spec, runtime, should_continue=parent_alive)
-                  if runtime.get('meeting_direct_openvino') is True else warmup(spec, runtime))
+                  if runtime.get('meeting_direct_openvino') is True or runtime.get('backend') == 'mlx' else warmup(spec, runtime))
         if loaded['status'] != 'ok':
             print(f"Meeting model preload: {loaded.get('error')}", file=sys.stderr, flush=True)
+            if runtime.get('backend') == 'mlx':
+                write_json(handoff_path.with_suffix('.failed.json'), {'pid': os.getpid()})
+        elif runtime.get('backend') == 'mlx':
+            write_json(handoff_path.with_suffix('.ready.json'), {'pid': os.getpid(), 'backend': 'mlx'})
     except (OSError, ValueError, KeyError, StopIteration) as exc:
         print(f'Meeting model preload: {exc}', file=sys.stderr, flush=True)
 
@@ -659,11 +822,54 @@ def prewarm_then_run(config_path: Path, handoff_path: Path):
     return 0
 
 
+def streaming_request(config, request):
+    # The public 20-second profile also describes the maximum length of
+    # one saved streaming utterance. Older jobs own their previous worker.
+    if request['profile'] == 'nemotron-live':
+        return True
+    if request['profile'] != 'nemotron-20' or request.get('workflow_role') != 'live-final':
+        return False
+    mode = request['language_mode']
+    # Mirror profiles.rs. Installed Trelis owns Hindi and Hinglish. Windows
+    # keeps its original buffered Nemotron path outside the dedicated previews.
+    if isinstance(config['models'].get('trelis'), dict) and (sys.platform == 'win32' or mode in ('hindi', 'hinglish')):
+        return False
+    if mode == "english" and config.get("preview_english_path"):
+        return True
+    packs = config['models']['nemotron'].get('languages', {})
+    entry = (packs.get('ja') or packs.get('es')) if mode in ('english', 'hinglish', 'hindi') else packs.get(mode)
+    return bool(entry and entry.get('source_revision') == '560ms-int8-2026-06-11')
+
+
 def job_model(config, request):
     model, _ = PROFILES[request['profile']]
     language = request['language_mode']
     registry = read_json(Path(config['registry_path']))
     spec = copy.deepcopy(next(m for m in registry['models'] if m['id'] == model))
+    if streaming_request(config, request):
+        if language == "english" and config.get("preview_english_path"):
+            from sttbench.live_english import SPEC, options
+            return copy.deepcopy(SPEC), options(config["preview_english_path"])
+        # The shared multilingual export already ships with Windows. Resolve
+        # the installed receipt without adding aliases to historical registries.
+        prompts = {**spec['language_prompts'], **spec['live_language_prompts']}
+        if language not in prompts:
+            raise ValueError(f'Live transcription does not support {language}')
+        runtime = copy.deepcopy(config['models'][model])
+        packs = runtime.pop('languages')
+        entry = packs.get(language) if language in spec['language_modes'] else (packs.get('ja') or packs.get('es'))
+        if not entry or entry.get('source_revision') != '560ms-int8-2026-06-11':
+            raise ValueError('Install the multilingual Nemotron 3.5 speech pack for live transcription')
+        runtime.update(entry)
+        if runtime['backend'] != 'sherpa_onnx':
+            raise ValueError('Live transcription requires the local Sherpa recognizer')
+        # One Windows decoder thread kept both tracks moving fastest in our
+        # tests. Leave CPU time for audio capture and the speaker thread.
+        runtime['threads'] = 1 if sys.platform == 'win32' else min(2, max(1, os.cpu_count() or 1))
+        spec['language_prompts'] = prompts
+        spec['language_modes'] = list(prompts)
+        spec['decoding'] = {'task': 'transcribe', 'language': language}
+        return spec, runtime
     if language not in spec['language_modes']:
         raise ValueError(f'{model} does not serve language {language}')
     runtime = copy.deepcopy(config['models'][model])
@@ -681,6 +887,182 @@ def job_model(config, request):
     return spec, runtime
 
 
+def _run_streaming(status, job, spec, runtime, session, journal, call_names, speakers, keep_running):
+    """Feed each source once per tick. Resume only from its last sealed utterance."""
+    # Only provisional text can be replaced by a newer update. Keep the
+    # durable transcript, source audio and final checkpoint on the main path.
+    drafts = _LiveDrafts(job / 'live-progress.json')
+    try:
+        return _stream_packets(status, job, spec, runtime, session, journal, call_names,
+                               speakers, keep_running, drafts)
+    finally:
+        drafts.close()
+
+
+class _LiveDrafts:
+    """At most one in-flight file, never a queue of out-of-date drafts."""
+
+    def __init__(self, path):
+        self.path = path
+        self.pool = self.writing = None
+        self.dirty = False
+
+    def ready(self, changed):
+        self.dirty |= changed
+        if self.writing is not None:
+            if not self.writing.done():
+                return False
+            completed, self.writing = self.writing, None
+            if completed.result() is False:
+                self.dirty = True
+        return self.dirty
+
+    def send(self, document, behind):
+        # Late Windows writes can take several seconds even for a small
+        # file. Do not allocate another thread on a call keeping pace.
+        if self.pool is None and behind and _WINDOWS_SNAPSHOTS:
+            from concurrent.futures import ThreadPoolExecutor
+            self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='live-draft')
+        if self.pool is None:
+            self.dirty = write_json(self.path, document) is False
+        else:
+            # Only reached after ready(). This document contains independent
+            # snapshots. Saved segments and tracks stay on this thread.
+            self.writing = self.pool.submit(write_json, self.path, document)
+            self.dirty = False
+
+    def close(self):
+        if self.pool is not None:
+            self.pool.shutdown(wait=True)
+            # Surface I/O failures. A sharing conflict may drop the last
+            # provisional update, never the authoritative final snapshot.
+            if self.writing is not None:
+                self.writing.result()
+
+
+def _stream_packets(status, job, spec, runtime, session, journal, call_names, speakers, keep_running, drafts):
+    from sttbench.live_stream import Decoder, Track, RATE, catch_up
+
+    status_path = job / 'status.json'
+    status.update(state='running', phase='loading_model', live_engine=spec['id'], stream_id=os.urandom(16).hex())
+    write_json(status_path, status)
+    started = time.monotonic()
+    decoder = Decoder(spec, runtime)
+    status['model_startup'] = {'status': 'ok', 'timing': {'load_seconds': time.monotonic()-started},
+                               'provenance': {'backend': 'sherpa_onnx', 'device': 'cpu',
+                                              'language_prompt': decoder.prompt}}
+    tracks = {name: Track(name, status['cursors'].get(name, 0)) for name in TRACKS}
+    status['phase'] = 'streaming'
+    checkpoint_due = write_json(status_path, status) is False
+    last_input = time.monotonic()
+    revision = status['segments_revision']
+    served_live = False
+    hint_until = 0.
+    while keep_running():
+        rows, final, duration, events = journal_snapshot(session, journal)
+        available = {name: duration if final and rows[name] else max(
+            (row['end_seconds'] for row in rows[name]), default=0) for name in TRACKS}
+        if speakers is not None:
+            speakers.offer(rows['system'], available['system'], final)
+            speakers.annotate(status)
+        call_names.annotate(status)
+        pending = []
+        for name, track in tracks.items():
+            limit = available[name]
+            if limit + .5 / RATE < track.end:
+                raise ValueError('Live cursor is beyond committed audio')
+            # A recording may be finalized without any additional audio.
+            if limit >= track.end + 1 or (final and limit - track.end >= .5 / RATE):
+                end = min(track.end + 1, limit)
+                block = window_pcm(session, rows[name], track.end, end, live=True)
+                track.feed(decoder, end, block)
+                pending.append(track)
+            if final and limit - track.end < .5 / RATE and track.end > track.start:
+                track.close()
+                if track not in pending:
+                    pending.append(track)
+        resumed = bool(pending) and status['state'] == 'waiting_for_audio'
+        if pending:
+            started = time.monotonic()
+            # If another whole second is already waiting, give just this
+            # decoding step a small Windows scheduling hint. Keep both
+            # tracks, speaker estimates, output quality and every sample.
+            # Stop may leave live audio in the queue. Continue helping
+            # that call drain, but never elevate a saved recording opened later.
+            if not final:
+                served_live = True
+            late = served_live and any(available[t.name] - t.end >= 1 - .5 / RATE for t in pending)
+            # Avoid alternating between falling behind and catching up.
+            # Remember the signal briefly, only during individual decodes.
+            if late:
+                hint_until = started + 4.
+            with catch_up(late or (not final and started < hint_until)):
+                if not decoder.decode(pending, keep_running):
+                    break
+            last_input = time.monotonic()
+            status.update(state='running', phase='streaming')
+            for track in pending:
+                track.inference_seconds += last_input - started
+                if not track.closing:
+                    continue
+                result, audio = track.finish(decoder, job)
+                flags = recognition_flags(result, audio, track.end - track.start)
+                evaluated = {'text': result['text'], 'audio': audio, 'quality_flags': flags,
+                             'result': result, 'original_result': result, 'alternative': None}
+                segment_id = track.partial(status['job_id'])['id']
+                status['segments'].append(_segment_record(segment_id, track.name, status['profile'],
+                    spec['id'], track.start, track.end, evaluated))
+                status['cursors'][track.name] = track.end
+                tracks[track.name] = Track(track.name, track.end)
+                _selection_changed(status)
+            call_names.annotate(status)
+            if speakers is not None:
+                speakers.annotate(status)
+        status['capture_finalized'] = final
+        status['capture_event_count'] = len(events)
+        status['available_audio_seconds'] = max(available.values())
+        status['processed_audio_seconds'] = min((t.end for t in tracks.values() if available[t.name]), default=0)
+        status['backlog_seconds'] = max(0., *(available[t.name]-t.end for t in tracks.values()))
+        if final and all(status['cursors'].get(name, 0) >= end - .5 / RATE for name, end in available.items()):
+            status.update(state='complete', phase='complete')
+            return
+        if not keep_running():
+            break
+        idle = not pending and time.monotonic() - last_input > 3 and status['state'] != 'waiting_for_audio'
+        if idle:
+            status.update(state='waiting_for_audio', phase='waiting_for_audio')
+        if checkpoint_due or resumed or idle or revision != status['segments_revision']:
+            # Do not advance the published revision until the atomic swap succeeds.
+            # Retry just the newest state even when the recorder has gone quiet.
+            status['updated_at'] = datetime.now(timezone.utc).isoformat()
+            if write_json(status_path, status) is False:
+                if not checkpoint_due:
+                    print("Meeting status file busy. Retrying while transcribing.", file=sys.stderr, flush=True)
+                checkpoint_due = True
+            else:
+                revision = status['segments_revision']
+                checkpoint_due = False
+        if drafts.ready(bool(pending)) and not checkpoint_due:
+            # Provisional text never enters a transcript, export or correction.
+            # The revision and run nonce prevent a stale preview on crash/resume.
+            progress = {key: status[key] for key in ('job_id', 'stream_id', 'segments_revision',
+                        'available_audio_seconds', 'processed_audio_seconds', 'backlog_seconds')}
+            progress['live_partials'] = [t.partial(status['job_id']) for t in tracks.values() if t.visible_text()]
+            if speakers is not None:
+                speakers.preview(progress['live_partials'])
+            drafts.send(progress, served_live and status['backlog_seconds'] >= 2 - .5 / RATE)
+        if not pending:
+            # While waiting for a one-second packet, watch the file length.
+            # Re-hash the committed prefix on every actual read, including an
+            # unchanged length at least once per second (pause or recovery).
+            for _ in range(10):
+                time.sleep(.1)
+                if (not keep_running() or (session / "timeline.jsonl").stat().st_size != journal.offset
+                        or (drafts.writing is not None and drafts.writing.done())):
+                    break
+    status['state'] = 'stopped'
+
+
 def run_locked(config_path: Path, request_path: Path):
     config = read_json(config_path)
     request = read_json(request_path)
@@ -688,11 +1070,23 @@ def run_locked(config_path: Path, request_path: Path):
     job = request_path.parent.resolve()
     model, seconds = PROFILES[request['profile']]
     spec, runtime = job_model(config, request)
+    streaming = streaming_request(config, request)
+    if streaming:
+        # A worker runs one job. Set math pool sizes before either decoder
+        # imports NumPy. These settings never change the parent application.
+        for key in ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS"):
+            os.environ[key] = "1"
+    if streaming and config.get("speech_gate"):
+        runtime = {**runtime, "speech_gate": config["speech_gate"]}
     identity = {'request_sha256': file_digest(request_path), 'session_sha256': file_digest(session/'session.json'),
                 'spec': spec, 'runtime': runtime, 'worker_sha256': file_digest(Path(__file__))}
     if model == 'trelis':
         identity.update(speech_gate=config.get('speech_gate'),
                         speech_gate_worker_sha256=file_digest(Path(__file__).with_name('speech_gate.py')))
+    if streaming:
+        identity['streaming_worker_sha256'] = file_digest(Path(__file__).with_name('live_stream.py'))
+        if spec['id'] == 'zipformer':
+            identity['english_worker_sha256'] = file_digest(Path(__file__).with_name('live_english.py'))
     if request.get('live_auto') is True:
         from sttbench.live_auto import Routing
         identity['auto_worker_sha256'] = file_digest(Path(__file__).with_name('live_auto.py'))
@@ -708,6 +1102,9 @@ def run_locked(config_path: Path, request_path: Path):
         'live_qualified': False, 'speaker_identification': 'unavailable', 'timestamp_kind': 'audio_window'}
     if status.get('identity_sha256') != identity_hash:
         raise ValueError('Cannot resume changed model, input or worker identity')
+    # A crash can leave the last provisional view on disk. It has no authority
+    # over the immutable recording, committed text or resume point.
+    status.pop('live_partials', None)
     status.setdefault('segments_revision', 0)
     status.setdefault('superseded_segments', [])
     disable_network()
@@ -716,7 +1113,7 @@ def run_locked(config_path: Path, request_path: Path):
         return not stop.exists() and parent_alive()
 
     def infer_window(spec, path, options):
-        if options.get('meeting_direct_openvino') is not True:
+        if options.get('meeting_direct_openvino') is not True and options.get('backend') != 'mlx':
             return transcribe(spec, path, options)
         result = transcribe(spec, path, options, should_continue=keep_running)
         if result.get('status') == 'cancelled':
@@ -725,9 +1122,13 @@ def run_locked(config_path: Path, request_path: Path):
 
     status.pop('error', None)
     last_idle_publication = None
+    show_opening = (request.get('workflow_role') == 'live-final' and request['profile'] == 'trelis-auto'
+                    and (runtime.get('backend') == 'mlx' or runtime.get('meeting_direct_openvino') is True))
+    opening_deadline = time.monotonic() + 10 if show_opening else 0
     speakers = None
     from sttbench.call_names import CallNames
     call_names = CallNames(session)
+    journal = _JournalCache()
     routing = (Routing(request, config, session, job, status, sys.modules[__name__])
                if request.get('live_auto') is True else None)
 
@@ -739,20 +1140,34 @@ def run_locked(config_path: Path, request_path: Path):
         write_json(status_path, status)
 
     try:
-        if model == 'trelis' and config.get('callhome_model') and not stop.exists():
+        if (model == 'trelis' or streaming) and config.get('callhome_model') and not stop.exists():
             status.pop('live_speaker_error', None)
             try:
+                if (sys.platform == 'win32' and config.get('preview_windows_speakers') is True
+                        and config.get('preview_english_path')):
+                    # The verified CPU wheels are isolated from the installed
+                    # Trelis and Sherpa environments. Never load their .pth files.
+                    modules = Path(config['preview_english_path']).parent / 'windows-speakers'
+                    if modules.is_absolute() and modules.is_dir() and str(modules) not in sys.path:
+                        sys.path.append(str(modules))
                 from sttbench.live_speakers import MeetingSpeakers
-                speakers = MeetingSpeakers(config['callhome_model'], session, window_pcm)
+                from functools import partial
+                speakers = MeetingSpeakers(config['callhome_model'], session, partial(window_pcm, live=streaming))
             except (ImportError, OSError, RuntimeError) as exc:
                 status['live_speaker_error'] = str(exc)
-        if runtime.get('backend') in ('openvino','sherpa_onnx') and not stop.exists() and parent_alive():
+        if streaming:
+            if keep_running():
+                _run_streaming(status, job, spec, runtime, session, journal, call_names, speakers, keep_running)
+            else:
+                status['state'] = 'stopped'
+            return status
+        if runtime.get('backend') in ('openvino','sherpa_onnx','mlx') and not stop.exists() and parent_alive():
             # Compile while the independent recorder accumulates its first window.
             # No dummy inference or fabricated transcript enters the checkpoint.
             status.update(state='running', phase='loading_model')
             write_json(status_path, status)
             loaded = (warmup(spec, runtime, should_continue=keep_running)
-                      if runtime.get('meeting_direct_openvino') is True else warmup(spec, runtime))
+                      if runtime.get('meeting_direct_openvino') is True or runtime.get('backend') == 'mlx' else warmup(spec, runtime))
             status['model_startup'] = loaded
             if loaded.get('status') == 'cancelled':
                 raise _RecoveryInterrupted()
@@ -763,7 +1178,7 @@ def run_locked(config_path: Path, request_path: Path):
         while True:
             if stop.exists() or not parent_alive():
                 status['state'] = 'stopped'; break
-            rows, finalized, final_time, events = journal_snapshot(session)
+            rows, finalized, final_time, events = journal_snapshot(session, journal)
             progressed = False
             available = {track: (final_time if finalized and rows[track] else max((r['end_seconds'] for r in rows[track]), default=0)) for track in TRACKS}
             if speakers is not None:
@@ -779,13 +1194,18 @@ def run_locked(config_path: Path, request_path: Path):
                     status.update(phase='switching_language', state='running')
                     write_json(status_path, status)
                     routing.apply(changes, rows, infer_window, keep_running, publish_switch)
-                    # Capture and language detection may have advanced during backfill.
+                    # Detection and capture may have advanced during backfill.
                     continue
                 if not finalized:
                     routing.prepare(rows, available, infer_window, keep_running)
-            # Round-robin tracks; one bounded window per track per pass.
+            window_runtime = {**runtime, 'speech_gate': config.get('speech_gate')} if model == 'trelis' else runtime
+            prepared = {}
+            opening = show_opening and not finalized
+            if model == 'trelis' and runtime.get('backend') == 'mlx' and runtime.get('mlx_pair') is True:
+                prepared = _ready_mlx_pair(spec, window_runtime, status, session, rows, available, job,
+                                           request['profile'], seconds, finalized, keep_running, routing, opening=opening)
+            # Each track still has its own checkpoint, recovery and journal cursor.
             for track in TRACKS:
-                window_runtime = {**runtime, 'speech_gate': config.get('speech_gate')} if model == 'trelis' else runtime
                 if _pending_recovery(status, track) is not None:
                     if routing:
                         if not routing.recover(track, rows[track], spec, window_runtime, finalized, infer_window, keep_running):
@@ -797,7 +1217,7 @@ def run_locked(config_path: Path, request_path: Path):
                 else:
                     cursor = status['cursors'].get(track, 0)
                     limit = available[track]
-                    end = window_end(request['profile'], seconds, cursor, limit, finalized)
+                    end = _live_end(request['profile'], seconds, cursor, limit, finalized, routing, runtime)
                     if end is None:
                         continue
                     segment_id = f"{request['job_id']}-{track}-{round(cursor*16000)}"
@@ -814,9 +1234,16 @@ def run_locked(config_path: Path, request_path: Path):
                             status['live_auto_error'] = 'A language model failed. Trelis covered this window.'
                         status['segments'].extend(pieces)
                     else:
+                        infer = infer_window
+                        if opening and cursor == 0 and not any(s.get('text', '').strip() for s in status['segments']):
+                            def infer(spec, path, options):
+                                if path == target:
+                                    options = _opening_preview(options, job, status, [track], end, keep_running)
+                                return infer_window(spec, path, options)
                         evaluated = evaluate_window(spec, window_runtime, session, rows[track], cursor,
-                                                     end, target, infer=infer_window, gate=assess_window,
-                                                     defer_recovery=model == 'trelis')
+                                                     end, target, infer=infer, gate=assess_window,
+                                                     defer_recovery=model == 'trelis',
+                                                     **({'prepared': prepared[track]} if track in prepared else {}))
                         segment = _segment_record(segment_id, track, request['profile'], model, cursor, end, evaluated)
                         if model == 'trelis' and needs_context_recovery(evaluated['result'], evaluated['quality_flags']):
                             committed_end = max((row['end_seconds'] for row in rows[track]), default=0)
@@ -836,7 +1263,7 @@ def run_locked(config_path: Path, request_path: Path):
                     speakers.annotate(status)
                 write_json(status_path, status)
                 # Inference can be slower than capture; refresh the backlog clock.
-                fresh_rows, fresh_finalized, fresh_end, _ = journal_snapshot(session)
+                fresh_rows, fresh_finalized, fresh_end, _ = journal_snapshot(session, journal)
                 fresh_available = {t: (fresh_end if fresh_finalized and fresh_rows[t] else max((r['end_seconds'] for r in fresh_rows[t]), default=0)) for t in TRACKS}
                 status['available_audio_seconds'] = max(fresh_available.values())
                 status['processed_audio_seconds'] = min((status['cursors'].get(t,0) for t in TRACKS if fresh_available[t]), default=0)
@@ -866,7 +1293,11 @@ def run_locked(config_path: Path, request_path: Path):
                 if idle_key != last_idle_publication:
                     write_json(status_path, status)
                     last_idle_publication = idle_key
-                time.sleep(.5)
+                # Check for the fifth one-second packet promptly. A pause
+                # during that second must not keep a fast poll running.
+                opening_due = (opening and not status['segments'] and 4 <= status['available_audio_seconds'] < 5
+                               and time.monotonic() < opening_deadline)
+                time.sleep(.08 if opening_due else .5)
     except _RecoveryInterrupted:
         status['state'] = 'stopped'
     except Exception as exc:

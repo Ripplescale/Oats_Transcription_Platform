@@ -6,7 +6,8 @@ export interface DictationStatus {
   elapsed_seconds: number;
   level: number;
   text: string | null;
-  backend?: 'trelis' | 'faster_whisper';
+  backend?: 'trelis' | 'faster_whisper' | 'zipformer';
+  english_available?: boolean;
   draft_text?: string | null;
   live_typing?: boolean;
   inserted_characters?: number;

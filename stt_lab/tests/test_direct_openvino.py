@@ -88,6 +88,22 @@ class DirectOpenVINOContracts(unittest.TestCase):
         )
         self.load = self.enterContext(patch.object(direct, "load", return_value=self.model))
 
+    def test_blocked_fft_preserves_full_window_features_bit_for_bit(self):
+        rng = np.random.default_rng(712)
+        for count in (1, 5 * 16000 + 3, 10 * 16000, 30 * 16000):
+            with self.subTest(count=count):
+                samples = rng.integers(-32768, 32768, size=count, dtype="<i2")
+                padded = np.pad(samples.astype(np.float32) / np.float32(32768), (0, 480000-count))
+                centered = np.pad(padded, (200, 200), mode="reflect")
+                frames = np.lib.stride_tricks.sliding_window_view(centered, 400)[::160][:-1]
+                spectrum = np.fft.rfft(frames * self.model.hann, axis=1).astype(np.complex64)
+                mel = self.model.mel_filters.T @ np.square(np.abs(spectrum)).T
+                log_mel = np.log10(np.maximum(mel, np.float32(1e-10)))
+                expected = (np.maximum(log_mel, log_mel.max() - np.float32(8)) + np.float32(4)) / np.float32(4)
+                actual = direct._features(self.model, samples.tobytes())
+                self.assertTrue(actual.flags.c_contiguous)
+                np.testing.assert_array_equal(actual, expected[None, :, :], strict=True)
+
     def test_warmup_and_hinglish_window_use_direct_graph_and_stock_diagnostics(self):
         ready = api.warmup(self.spec, self.config)
         self.assertEqual(ready["status"], "ok", ready)
@@ -102,11 +118,36 @@ class DirectOpenVINOContracts(unittest.TestCase):
         inputs = [call.args[0]["input_ids"].tolist() for call in self.decoder.infer.call_args_list]
         self.assertEqual(inputs, [[[50258, 50276, 51866, 50360, 50364]], [[9]]])
         self.decoder.reset_state.assert_called_once()
+        self.assertTrue(self.encoder.infer.call_args.kwargs["share_outputs"])
+        self.assertTrue(all(call.kwargs["share_outputs"] for call in self.decoder.infer.call_args_list))
         self.model.tokenizer.decode.assert_called_once_with([9, 50257], skip_special_tokens=True)
         self.assertEqual(result["decoding_diagnostics"]["generated_token_count"], 2)
         self.assertTrue(result["decoding_diagnostics"]["ended_with_eos"])
         self.assertFalse(result["decoding_diagnostics"]["token_cap_reached"])
         self.load.assert_called_once()
+
+    def test_opening_words_observe_only_complete_words_and_preserve_generated_ids(self):
+        # No second model call, no early commitment of a UTF-8 fragment.
+        self.model.tokenizer.decode.side_effect = ["incomplete\ufffd word", "नमस्ते दुनिया"]
+        seen = []
+        result = api.transcribe(self.spec, self.wav, {**self.config, "_opening_words": seen.append})
+        self.assertEqual(seen, [])
+        self.assertEqual(result["text"], "नमस्ते दुनिया")
+        self.model.tokenizer.decode.side_effect = ["नमस्ते दु", "नमस्ते दुनिया"]
+        previewed = api.transcribe(self.spec, self.wav, {**self.config, "_opening_words": seen.append})
+        self.assertEqual(seen, [["नमस्ते"]])
+        self.assertEqual(previewed["text"], result["text"])
+        self.assertEqual(previewed["decoding_diagnostics"], result["decoding_diagnostics"])
+        self.assertEqual(self.decoder.infer.call_count, 4)
+
+    def test_failed_opening_display_cannot_interrupt_recognition_or_change_backends(self):
+        display = Mock(side_effect=OSError("status file busy"))
+        result = api.transcribe(self.spec, self.wav, {**self.config, "_opening_words": display})
+        display.assert_called_once_with(["matching"])
+        self.assertEqual(result["status"], "ok", result)
+        self.assertEqual(result["text"], "matching words")
+        self.assertEqual(result["provenance"]["implementation"], "direct_openvino")
+        self.assertEqual(self.decoder.infer.call_count, 2)
 
     def test_english_prefix_with_token_cap(self):
         spec = {**self.spec, "decoding": {"language": "en", "mixed_code": False}}

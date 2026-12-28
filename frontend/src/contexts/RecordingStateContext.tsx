@@ -323,7 +323,9 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
           // Fires at recording start, before isRecording flips true, so this
           // is intentionally NOT gated by isRecordingRef.
           toast.error(
-            'No microphone available — recording system audio only.',
+            process.env.NEXT_PUBLIC_OATS_MAC === '1'
+              ? 'Only computer audio is available. Check your input and allow Oats in System Settings → Privacy & Security → Microphone. Then start a new recording.'
+              : 'No microphone available — recording system audio only.',
             { duration: 8000 }
           );
         });

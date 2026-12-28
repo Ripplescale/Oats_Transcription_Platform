@@ -1,3 +1,6 @@
+#[cfg(test)]
+#[path = "../../src/memory_policy.rs"]
+mod memory_policy;
 #[path = "../../src/audio/durable_capture.rs"]
 pub mod durable_capture;
 #[cfg(all(test, windows))]
@@ -9,8 +12,12 @@ mod call_window;
 // Compile the production state machine too, substituting only the opaque
 // device handle. These tests never open a microphone or a speaker.
 #[cfg(test)]
+#[path = "../../src/audio/tap_packets.rs"]
+mod tap_packets;
+#[cfg(test)]
 mod audio {
     pub use crate::durable_capture;
+    pub(crate) use crate::tap_packets;
     pub mod devices {
         pub struct AudioDevice;
     }
@@ -60,7 +67,10 @@ mod local_worker_policy;
 #[cfg(test)]
 #[path = "../../src/local_worker_process.rs"]
 mod local_worker_process;
-#[cfg(all(test, windows))]
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+#[path = "../../src/trelis_mac_worker.rs"]
+mod mac_trelis;
+#[cfg(all(test, any(windows, all(target_os = "macos", target_arch = "aarch64"))))]
 mod prewarm_helpers {
     use super::local_worker_policy::{self as worker_policy, WorkerKind};
     use serde_json::Value;
@@ -74,6 +84,8 @@ mod prewarm_helpers {
 #[cfg(all(test, windows))]
 use {local_worker_policy::{self as worker_policy, WorkerKind}, local_worker_process::WorkerProcess,
     prewarm_helpers::{read_config as read, command as worker_command}};
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+use {local_worker_policy::WorkerKind, prewarm_helpers::command as worker_command};
 #[cfg(all(test, windows))]
 #[path = "../../src/meeting_model_prewarm.rs"]
 mod meeting_model_prewarm;
@@ -91,6 +103,17 @@ mod worker_lifecycle {
     use serde_json::{json, Value};
     use crate::local_worker_policy::{WorkerActivity, WorkerKind};
     include!(concat!(env!("OUT_DIR"), "/worker_lifecycle.rs"));
+
+    #[test]
+    fn opening_words_require_their_live_worker() {
+        let mut checkpoint = json!({"profile":"trelis-auto", "state":"running", "segments":[],
+            "live_partials":[{"provisional":true, "text":"early words"}]});
+        project_worker_lifecycle(&mut checkpoint, false);
+        assert_eq!(checkpoint["live_partials"][0]["text"], "early words");
+        project_worker_lifecycle(&mut checkpoint, true);
+        assert!(checkpoint.get("live_partials").is_none());
+        assert_eq!(checkpoint["segments"], json!([]));
+    }
 
     #[test]
     fn terminal_checkpoint_does_not_release_a_running_process_slot() {
@@ -254,6 +277,9 @@ mod syntax_checks {
         }
     }
 }
+
+#[path = "../../src/live_projection.rs"]
+mod live_projection;
 
 #[path = "../../src/local_transcription/profiles.rs"]
 mod transcription_profiles;

@@ -225,6 +225,9 @@ class Routing:
             spec, options = w.job_model(self.config, dict(profile=profile, language_mode=language))
             if spec['id'] == 'trelis':
                 options['speech_gate'] = self.config.get('speech_gate')
+            elif self.config['models']['trelis'].get('backend') == 'mlx':
+                # Keep Sherpa off the Metal thread and out of the Trelis cache.
+                options['python_executable'] = sys.executable
             self.cache[language] = spec, options
         spec, options = self.cache[language]
 
@@ -255,6 +258,9 @@ class Routing:
             return
         if (language == 'hinglish') == (self.status['live_language'] == 'hinglish'):
             return  # Never run two requests against one model or Sherpa pipe.
+        if language == 'hinglish' and self.config['models']['trelis'].get('backend') == 'mlx':
+            # MLX streams are thread-local. Decode confirmed returns on the owner thread.
+            return
         try:
             start = sample_time(vote['first_start_seconds'])
             cursor = sample_time(vote['vote_cursor'])

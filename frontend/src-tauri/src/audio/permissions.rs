@@ -89,24 +89,17 @@ pub async fn request_screen_recording_permission_command() -> Result<(), String>
         .map_err(|e| e.to_string())
 }
 
-/// Trigger system audio permission request and verify it was granted
-/// Returns Ok(true) if permission granted (tap created successfully), Ok(false) if denied
+/// Prompt for system audio access. Successful startup only confirms that the
+/// device opened. A denied tap and an idle system can both yield silence.
 #[cfg(target_os = "macos")]
 pub fn trigger_system_audio_permission() -> Result<bool> {
     info!("🔐 Triggering Audio Capture permission request...");
 
-    // Try to create a Core Audio capture - this triggers the permission dialog
-    // if NSAudioCaptureUsageDescription is present in Info.plist
-    // NOTE: We only create the tap, don't start streaming - similar to mic permission approach
-    match crate::audio::capture::CoreAudioCapture::new() {
-        Ok(_capture) => {
-            info!("✅ Core Audio tap created successfully");
-            // Sleep briefly to allow permission dialog to appear (if shown)
-            // Similar to microphone permission handling in discovery.rs
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            info!("✅ Audio Capture permission appears to be granted");
-            // Note: On macOS, even with permission denied, tap creation may succeed
-            // but audio will be silence. For onboarding, we just check tap creation.
+    // macOS prompts on the first aggregate device start, not on tap creation.
+    // Discard the probe immediately. No samples are stored or sent to a worker.
+    match crate::audio::capture::CoreAudioCapture::new().and_then(|tap| tap.stream()) {
+        Ok(_stream) => {
+            info!("Core Audio probe started");
             Ok(true)
         }
         Err(e) => {
@@ -132,7 +125,7 @@ pub fn trigger_system_audio_permission() -> Result<bool> {
 }
 
 /// Tauri command to trigger system audio permission request
-/// Returns true if permission was granted (stream created), false if denied
+/// Returns whether the probe could start.
 #[tauri::command]
 pub async fn trigger_system_audio_permission_command() -> Result<bool, String> {
     // Run in blocking task to avoid blocking the async runtime

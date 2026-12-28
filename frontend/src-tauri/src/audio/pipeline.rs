@@ -238,7 +238,10 @@ impl AudioCapture {
         // CRITICAL FIX: Detect if resampling is needed
         // Pipeline expects 48kHz, but Bluetooth devices often report 8kHz, 16kHz, or 44.1kHz
         const TARGET_SAMPLE_RATE: u32 = 48000;
-        let needs_resampling = sample_rate != TARGET_SAMPLE_RATE;
+        // The local worker reads the original tracks. Its callback exits before
+        // any legacy DSP runs, so avoid constructing the filters and sinc tables.
+        let source_only = state.has_capture_sink();
+        let needs_resampling = !source_only && sample_rate != TARGET_SAMPLE_RATE;
 
         // Detect device kind (Bluetooth vs Wired) for adaptive processing
         // Use reasonable defaults for buffer size (512 samples is typical)
@@ -271,7 +274,7 @@ impl AudioCapture {
                 "Moderate downsampling (sinc_len=384, Linear)"
             };
             info!("   Resampling strategy: {}", strategy);
-        } else {
+        } else if !source_only {
             info!(
                 "✅ [{:?}] Audio device '{}' ({:?}) uses {} Hz (matches pipeline)",
                 device_type, device.name, device_kind, sample_rate
@@ -280,7 +283,7 @@ impl AudioCapture {
 
         // Initialize audio enhancement processors for MICROPHONE ONLY
         // System audio doesn't need enhancement (already clean)
-        let (noise_suppressor, high_pass_filter, normalizer) = if matches!(device_type, DeviceType::Microphone) {
+        let (noise_suppressor, high_pass_filter, normalizer) = if !source_only && matches!(device_type, DeviceType::Microphone) {
             // Initialize noise suppression (RNNoise) at 48kHz - CONDITIONAL based on flag
             let ns = if super::ffmpeg_mixer::RNNOISE_APPLY_ENABLED {
                 match NoiseSuppressionProcessor::new(TARGET_SAMPLE_RATE) {
@@ -320,8 +323,7 @@ impl AudioCapture {
 
             (ns, hpf, norm)
         } else {
-            // System audio: no enhancement needed
-            info!("ℹ️ System audio '{}' captured raw (no enhancement)", device.name);
+            info!("Audio '{}' captured raw (no enhancement)", device.name);
             (None, None, None)
         };
 
@@ -386,7 +388,9 @@ impl AudioCapture {
             recording_sender,
             needs_resampling,
             resampler: Arc::new(std::sync::Mutex::new(resampler)),
-            resampler_input_buffer: Arc::new(std::sync::Mutex::new(Vec::with_capacity(RESAMPLER_CHUNK_SIZE * 2))),
+            resampler_input_buffer: Arc::new(std::sync::Mutex::new(
+                if needs_resampling { Vec::with_capacity(RESAMPLER_CHUNK_SIZE * 2) } else { Vec::new() }
+            )),
             resampler_chunk_size: RESAMPLER_CHUNK_SIZE,
             noise_suppressor: Arc::new(std::sync::Mutex::new(noise_suppressor)),
             high_pass_filter: Arc::new(std::sync::Mutex::new(high_pass_filter)),
@@ -406,11 +410,12 @@ impl AudioCapture {
             return;
         }
 
-        // Convert to mono if needed
-        let mut mono_data = if self.channels > 1 {
-            audio_to_mono(data, self.channels)
+        // Mono callbacks already have the required layout. Only the durable
+        // writer needs to own a copy past the end of the callback.
+        let mono_data = if self.channels > 1 {
+            std::borrow::Cow::Owned(audio_to_mono(data, self.channels))
         } else {
-            data.to_vec()
+            std::borrow::Cow::Borrowed(data)
         };
 
         // Persist raw mono before resampling, denoising, VAD or model execution.
@@ -420,6 +425,7 @@ impl AudioCapture {
         if self.state.capture_source(track, self.sample_rate, start.max(0.0), &mono_data) {
             return;
         }
+        let mut mono_data = mono_data.into_owned();
 
         // CRITICAL FIX: Resample to 48kHz if device uses different sample rate
         // This fixes Bluetooth devices (like Sony WH-1000XM4) that report 16kHz or 44.1kHz
@@ -1117,6 +1123,27 @@ impl Default for AudioPipelineManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_capture_skips_legacy_dsp_for_native_rate_audio() {
+        let root = tempfile::tempdir().unwrap();
+        let mut recorder = crate::audio::durable_capture::DurableRecorder::start(
+            root.path(), None, None, None,
+        ).unwrap();
+        let state = RecordingState::new();
+        state.set_capture_sink(recorder.sink.clone());
+        state.start_recording().unwrap();
+        let device = Arc::new(AudioDevice::from_name("Headset (input)").unwrap());
+        let capture = AudioCapture::new(device, state.clone(), 16_000, 1, DeviceType::Microphone, None);
+        assert!(!capture.needs_resampling);
+        assert!(capture.resampler.lock().unwrap().is_none());
+        assert!(capture.noise_suppressor.lock().unwrap().is_none());
+        assert!(capture.high_pass_filter.lock().unwrap().is_none());
+        assert!(capture.normalizer.lock().unwrap().is_none());
+        capture.process_audio_data(&[0.5; 160]);
+        state.stop_recording();
+        recorder.finish(0.01).unwrap();
+    }
 
     #[test]
     fn test_live_vad_redemption_matches_pro_policy() {

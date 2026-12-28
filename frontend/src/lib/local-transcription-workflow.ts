@@ -7,12 +7,12 @@ import { isTrelisProfile, trelisProfile, isLocalLanguageMode, localActiveProfile
 export { isTrelisProfile, trelisProfile, type TrelisProfileId, type TrelisRunProfileId };
 export type WorkflowRole = 'live-draft' | 'final' | 'live-final' | 'fallback';
 export type LocalProfileId = ActiveLocalProfile | 'apex-20';
-export interface LocalProfile { id: string; model: string; chunk_seconds: number; available: boolean; reason?: string; live_qualified: boolean; recommended_timing?: LocalPreferences['timing']; live_replay_supported?: boolean; language_modes?: string[]; available_language_modes?: string[] }
-export interface LocalSegment extends TranscriptSegmentMetadata { id: string; text: string; source_track: string; start_seconds?: number; end_seconds?: number; recognition_original?: { text?: string } }
+export interface LocalProfile { id: string; model: string; chunk_seconds: number; available: boolean; reason?: string; live_qualified: boolean; recommended_timing?: LocalPreferences['timing']; live_replay_supported?: boolean; language_modes?: string[]; available_language_modes?: string[]; preview_english?: boolean; streaming_language_modes?: string[] }
+export interface LocalSegment extends TranscriptSegmentMetadata { provisional?: boolean; id: string; text: string; source_track: string; start_seconds?: number; end_seconds?: number; recognition_original?: { text?: string } }
 export interface LocalJob {
   live_auto?: boolean; live_language?: LocalLanguageMode; live_profile?: ActiveLocalProfile; live_auto_error?: string;
-  job_id: string; session_dir: string; profile: string; final_profile?: TrelisRunProfileId; state: string; phase?: string; workflow_role?: WorkflowRole; capture_session_id?: string; language_mode?: string; processed_audio_seconds?: number; available_audio_seconds?: number; backlog_seconds?: number; segments?: LocalSegment[]; segments_revision?: number; superseded_segments?: TranscriptArchivedSegment[]; error?: string }
-export interface LocalPreferences { profile: LocalProfileId; languageMode: LocalLanguageMode; timing: 'after-recording' | 'during-recording'; trelisChunkProfile?: TrelisProfileId; detectLanguage?: boolean }
+  job_id: string; stream_id?: string; live_engine?: string; live_speaker_error?: string; session_dir: string; profile: string; final_profile?: TrelisRunProfileId; state: string; phase?: string; workflow_role?: WorkflowRole; capture_session_id?: string; language_mode?: string; processed_audio_seconds?: number; available_audio_seconds?: number; backlog_seconds?: number; segments?: LocalSegment[]; live_partials?: LocalSegment[]; segments_revision?: number; superseded_segments?: TranscriptArchivedSegment[]; error?: string }
+export interface LocalPreferences { streaming?: boolean; profile: LocalProfileId; languageMode: LocalLanguageMode; timing: 'after-recording' | 'during-recording'; trelisChunkProfile?: TrelisProfileId; detectLanguage?: boolean }
 export interface SpeakerJob { job_id: string; state: string; error?: string; result?: unknown }
 export interface CaptureSession { session_id: string; session_dir: string }
 type LanguageDetection =
@@ -68,7 +68,14 @@ export function profileLabel(profile: unknown): string | null {
   return model && Number.isFinite(seconds) ? `${model} · ${seconds}s` : null;
 }
 export const localProfileAvailable = (profile: LocalProfile | undefined, language: LocalLanguageMode) =>
-  !!profile?.available && (profile.available_language_modes?.includes(language) ?? true);
+  !!profile?.available && (profile.streaming_language_modes?.includes(language) === true || (profile.available_language_modes?.includes(language) ?? true));
+/** Only the English pack is present. Keep multilingual choices on full installations. */
+export function englishCallsOnly(profiles: LocalProfile[] | undefined): boolean {
+  const live = profiles?.find(item => item.id === 'nemotron-20');
+  return Boolean(live?.available && live.preview_english && live.streaming_language_modes?.length === 1
+    && live.streaming_language_modes[0] === 'english' && live.available_language_modes?.length === 0
+    && !profiles?.some(other => other.id !== live.id && other.available));
+}
 export const isTerminalJob = (state: string) => ['complete', 'failed', 'stopped'].includes(state);
 export const pathKey = (value: string) => value.replace(/^\\\\\?\\/, '').replace(/\\/g, '/').replace(/\/$/, '').toLowerCase();
 /** Global settings describe new recordings. Existing run settings are never migrated. */
@@ -83,9 +90,35 @@ function jobPreferences(job: LocalJob, languageMode: LocalLanguageMode): Workflo
   const model = localModelName(job.profile);
   const legacyLanguage = (model === 'Apex' || model === 'Trelis') && !isTrelisProfile(localProfileForLanguage(languageMode))
     ? 'hinglish' : languageMode;
-  return { profile: job.profile, languageMode: localLanguageMode(job.language_mode ?? legacyLanguage),
+  return { profile: job.profile, ...(job.stream_id ? {streaming:true} : {}), languageMode: localLanguageMode(job.language_mode ?? legacyLanguage),
     timing: ['live-draft', 'live-final', 'fallback'].includes(job.workflow_role ?? '') ? 'during-recording' : 'after-recording' };
 }
+// The native checkpoint and workspace keep the complete recognition audit trail.
+// Live rendering uses the text and review flags, never the decoder diagnostics.
+function displayJob(job: LocalJob): LocalJob {
+  const { superseded_segments: _history, live_partials, ...checkpoint } = job;
+  const visible: LocalJob = checkpoint;
+  if (job.state === 'running' && live_partials) {
+    if (job.profile === 'nemotron-20') visible.live_partials = live_partials;
+    // A silent microphone checkpoint can precede the first system words.
+    // The first committed text replaces the entire opening draft.
+    else if (job.profile === 'trelis-auto' && job.workflow_role === 'live-final'
+      && !job.stream_id && !job.error && !job.segments?.some(segment => segment.text.trim())) {
+      const draft = live_partials.filter(word => word.provisional && word.text?.trim());
+      if (draft.length) visible.live_partials = draft;
+    }
+  }
+  if (visible.segments) {
+    visible.segments = visible.segments.map(segment => {
+      const { recognition: _raw, recognition_original, ...fields } =
+        segment as LocalSegment & { recognition?: unknown };
+      return recognition_original?.text == null ? fields
+        : { ...fields, recognition_original: { text: recognition_original.text } };
+    });
+  }
+  return visible;
+}
+
 type Invoke = <T>(command: string, args?: Record<string, unknown>) => Promise<T>;
 interface Dependencies { invoke: Invoke; changed: (state: WorkflowState) => void; imported: (meetingId: string) => void; stopped: (meetingId?: string, error?: string) => void }
 
@@ -104,26 +137,46 @@ export class LocalWorkflow {
   private profileProbe?: Promise<void>;
   private detecting = new Set<string>();
   private backgroundEnabled = false;
+  private readonly macBuild = process.env.NEXT_PUBLIC_OATS_MAC === '1';
+  private backgroundReady = false;
   private backgroundConfiguration = Promise.resolve();
   constructor(private dependencies: Dependencies, previous?: Partial<WorkflowState>) {
     this.state = { preferences: readPreferences(previous?.preferences), runs: Array.isArray(previous?.runs) ? previous.runs : [], currentSession: previous?.currentSession };
   }
   private changed() {
+    // A stop or interruption may arrive before the worker clears its draft.
+    for (const run of this.state.runs) {
+      if (run.job?.profile === 'trelis-auto' && run.job.live_partials
+        && (run.job.state !== 'running' || this.pendingFirstText !== run)) {
+        run.job = { ...run.job, live_partials: undefined };
+      }
+    }
     this.state = { ...this.state, runs: [...this.state.runs] };
-    const enabled = this.state.preferences.detectLanguage === true || this.state.runs.some(run =>
+    const enableAuto = this.macBuild ? this.supportsLiveAuto() : this.state.preferences.detectLanguage === true;
+    const enabled = enableAuto || this.state.runs.some(run =>
       run.languageDetection?.state === 'background' && !run.languageDetection.finished && !run.needsRecovery);
     if (enabled !== this.backgroundEnabled) {
       this.backgroundEnabled = enabled;
-      // Warmup stays independent of capture, note creation, and the ASR launch.
       this.backgroundConfiguration = this.backgroundConfiguration.then(async () => {
         if (this.backgroundEnabled !== enabled) return;
-        try { await this.dependencies.invoke('configure_background_language_detection', { enabled }); }
-        catch { /* A detector failure is reported by the next background poll. */ }
+        this.backgroundReady = false;
+        try {
+          if (this.macBuild && enabled && !await this.dependencies.invoke<boolean>('get_local_language_detection_ready')) return;
+          await this.dependencies.invoke('configure_background_language_detection', { enabled });
+          this.backgroundReady = enabled;
+        } catch { /* New calls can still use the single-language detector. */ }
       });
     }
     this.dependencies.changed(this.state);
   }
   setPreferences(preferences: LocalPreferences) { this.state.preferences = readPreferences(preferences); this.changed(); }
+  languageDetectorInstalled() {
+    // A saved Auto preference can precede installation or repair of AmberNet.
+    if (!this.backgroundReady && this.backgroundEnabled) {
+      this.backgroundEnabled = false;
+      this.changed();
+    }
+  }
   configureProfiles(profiles: LocalProfile[]) {
     this.state.profiles = profiles.filter(profile => localActiveProfile(profile.id));
     this.state.profileError = undefined;
@@ -150,9 +203,22 @@ export class LocalWorkflow {
       ? readPreferences({ ...preferences, profile: preferences.trelisChunkProfile, languageMode: 'hinglish' })
       : preferences);
   }
+  supportsLiveAuto(): boolean {
+    if (!this.state.preferences.detectLanguage || this.state.profileError) return false;
+    const preferences = this.nextRecordingPreferences();
+    const profile = this.state.profiles?.find(item => item.id === preferences.profile);
+    return localModelName(preferences.profile) === 'Trelis' && profile?.recommended_timing === 'during-recording'
+      && localProfileAvailable(profile, 'hinglish');
+  }
   private recordingPreferences(preferences: LocalPreferences): LocalPreferences {
     const { profiles, profileError } = this.state;
     const { profile, languageMode } = preferences;
+    // Preserve fixed windows for saved versions and for historical jobs.
+    const streaming = profiles?.find(item => item.id === 'nemotron-20');
+    if (!preferences.detectLanguage && streaming?.available && streaming.streaming_language_modes?.includes(languageMode)
+      && streaming.live_replay_supported && streaming.recommended_timing === 'during-recording') {
+      return { ...preferences, profile: 'nemotron-20', streaming: true, timing: 'during-recording' };
+    }
     const runtime = profiles?.find(item => item.id === profile);
     if (isTrelisProfile(profile)) {
       const timing = runtime?.recommended_timing ?? (profileError !== undefined ? 'after-recording' : 'during-recording');
@@ -292,8 +358,11 @@ export class LocalWorkflow {
       const role = localModelName(preferences.profile) === 'Trelis' || preferences.timing === 'during-recording' ? 'live-final' : 'final';
       const preferredAvailable = localProfileAvailable(
         this.state.profiles?.find(profile => profile.id === preferences.profile), preferences.languageMode);
+      // macOS falls back to one-shot detection when Trelis is saved-only or
+      // the detector is missing. Windows also offers background suggestions.
+      const useBackground = this.macBuild ? recording && this.supportsLiveAuto() && this.backgroundReady : preferredAvailable;
       run = { capture, role, primary: true, recording, captureEnded: !recording, preferences,
-        ...(preferences.detectLanguage ? { languageDetection: { state: preferredAvailable ? 'background' : 'detecting' } } : {}),
+        ...(preferences.detectLanguage ? { languageDetection: { state: useBackground ? 'background' : 'detecting' } } : {}),
         meetingId: fallback?.meetingId, pausedByUser: !!fallback, fallbackRequested: !!fallback };
       this.state.runs.push(run);
     }
@@ -353,6 +422,7 @@ export class LocalWorkflow {
 
   async captureStarted(capture: CaptureSession) {
     await this.prepareProfiles();
+    if (this.macBuild && this.supportsLiveAuto()) await this.backgroundConfiguration;
     await this.serialize(capture.session_id, async () => {
       const legacy = this.legacy(capture);
       if (legacy) {
@@ -496,7 +566,7 @@ export class LocalWorkflow {
       if (localActiveProfile(job.profile) || job.profile === 'apex-20') {
         run.preferences = { ...run.preferences, profile: job.profile };
       }
-      run.job = { ...job, session_dir: run.capture.session_dir, ...(run.role ? { workflow_role: run.role } : {}) };
+      run.job = { ...displayJob(job), session_dir: run.capture.session_dir, ...(run.role ? { workflow_role: run.role } : {}) };
       run.error = undefined;
     } catch (error) {
       run.error = `Transcription did not start. Audio remains saved. ${String(error)}`;
@@ -508,13 +578,14 @@ export class LocalWorkflow {
     this.startInFlight = true; run.resumeRequested = false;
     try {
       const next = await this.dependencies.invoke<Partial<LocalJob>>('resume_local_transcription', { jobId: run.job.job_id });
-      run.job = { ...run.job, ...next }; run.stopRequested = false; run.stopAttempted = false; run.stopError = undefined;
+      run.job = { ...run.job, live_partials: undefined, ...next }; run.stopRequested = false; run.stopAttempted = false; run.stopError = undefined;
     } catch (error) { run.error = String(error); }
     finally { this.startInFlight = false; this.changed(); }
   }
   private async requestStop(run: WorkflowRun) {
     if (!run.job || isTerminalJob(run.job.state) || run.stopAttempted) return;
     run.stopAttempted = true;
+    if (run.job.profile === 'trelis-auto' && run.job.live_partials) this.changed();
     try {
       await this.dependencies.invoke('stop_local_transcription', { jobId: run.job.job_id });
       run.stopRequested = true; run.stopError = undefined;
@@ -659,6 +730,65 @@ export class LocalWorkflow {
       });
     } finally { this.deleting = false; }
   }
+  get pendingFirstText() {
+    return this.state.runs.find(run => run.capture.session_id === this.state.currentSession
+      && run.recording && run.primary && !run.captureEnded && !run.pausedByUser && !run.needsRecovery
+      && !run.stopRequested && !run.stopAttempted && !run.fallbackRequested
+      && run.preferences.timing === 'during-recording' && !!run.job
+      && (run.job.state === 'running' || run.job.state === 'waiting_for_audio')
+      && localModelName(run.job.profile) === 'Trelis' && !run.job.segments?.some(segment => segment.text.trim()));
+  }
+  async refreshFirstText(jobId: string) {
+    if (this.ticking || this.deleting) return;
+    const run = this.pendingFirstText;
+    const job = run?.job;
+    if (!run || !job || job.job_id !== jobId) return;
+    // While the first checkpoint is small, read only this live job. Leave
+    // imports, detector checks and retries to the regular workflow tick.
+    try {
+      const next = await this.dependencies.invoke<LocalJob>('get_local_transcription_status', { jobId });
+      if (this.ticking || this.deleting || this.pendingFirstText !== run || run.job !== job || next.job_id !== jobId) return;
+      const active = next.state === 'running' || next.state === 'waiting_for_audio';
+      const checkpoint = displayJob(next);
+      if (active && checkpoint.segments?.some(segment => segment.text.trim())) {
+        run.job = { ...job, live_partials: undefined, ...checkpoint };
+      } else {
+        if (job.profile !== 'trelis-auto') return;
+        const draft = next.profile === job.profile ? checkpoint.live_partials : undefined;
+        if (JSON.stringify(draft) === JSON.stringify(job.live_partials)) return;
+        // No stream ID or revision for this preview. Keep polling for the
+        // first real segment and leave the durable job pointers untouched.
+        run.job = { ...job, state: draft ? next.state : job.state, live_partials: draft };
+      }
+      this.changed();
+    } catch { /* The regular poll handles checkpoint errors. */ }
+  }
+  async refreshLiveWords() {
+    if (this.ticking || this.deleting) return;
+    const run = this.state.runs.find(item => item.capture.session_id === this.state.currentSession
+      && item.job?.profile === 'nemotron-20' && !isTerminalJob(item.job.state));
+    const job = run?.job;
+    if (!run || !job || job.state !== 'running') return;
+    if (!job.stream_id) {
+      if (run.preferences.streaming) await this.tick();
+      return;
+    }
+    try {
+      const next = await this.dependencies.invoke<LocalJob | null>('get_local_live_progress',
+        { jobId: job.job_id, streamId: job.stream_id });
+      if (!next || run.job !== job || this.ticking || this.deleting || !this.state.runs.includes(run)
+        || job.job_id !== next.job_id || next.stream_id !== job.stream_id) return;
+      if (next.segments_revision !== job.segments_revision) {
+        if ((next.segments_revision ?? 0) > (job.segments_revision ?? 0)) await this.tick();
+        return;
+      }
+      if (next.processed_audio_seconds === job.processed_audio_seconds
+        && JSON.stringify(next.live_partials) === JSON.stringify(job.live_partials)) return;
+      run.job = { ...job, live_partials: next.live_partials, processed_audio_seconds: next.processed_audio_seconds,
+        available_audio_seconds: next.available_audio_seconds, backlog_seconds: next.backlog_seconds };
+      this.changed();
+    } catch { /* A full checkpoint, including any failure, is polled independently. */ }
+  }
   async tick() {
     if (this.ticking || this.deleting) return;
     this.ticking = true;
@@ -671,16 +801,44 @@ export class LocalWorkflow {
           else await this.ensureMeeting(run);
         }
         this.detectRecordingLanguage(run);
-        if (run.job) {
+        // An older, fully imported meeting is read through its workspace when
+        // opened. Keep its small job pointer, not every prior transcript in RAM.
+        const archived = run.job?.state === 'complete' && run.importedState === 'complete'
+          && run.importedRevision === run.job.segments_revision && run.importedCount != null
+          && !!run.transcriptMeetingId && !run.recording && !run.error && !run.needsRecovery
+          && run.capture.session_id !== this.state.currentSession
+          && (run.role === 'live-final' || run.role === 'final') && !run.fallbackRequested;
+        if (archived && run.job) {
+          delete run.job.segments;
+          delete run.job.superseded_segments;
+        } else if (run.job) {
           try {
             if (!run.job.segments || !isTerminalJob(run.job.state)) {
-              const next = await this.dependencies.invoke<LocalJob>('get_local_transcription_status', { jobId: run.job.job_id });
-              run.job = { ...run.job, ...next };
+              const next = run.preferences.streaming && run.job.stream_id
+                ? await this.dependencies.invoke<LocalJob>('get_local_live_status', {
+                  jobId: run.job.job_id, knownStream: run.job.stream_id,
+                  knownRevision: run.job.segments ? run.job.segments_revision ?? null : null,
+                })
+                : await this.dependencies.invoke<LocalJob>('get_local_transcription_status', { jobId: run.job.job_id });
+              const previous = run.job;
+              const sameStream = next.state === 'running' && !!next.stream_id && next.stream_id === previous.stream_id
+                && next.segments_revision === previous.segments_revision;
+              run.job = { ...previous, live_partials: undefined, ...displayJob(next) };
+              if (sameStream && !next.live_partials) {
+                run.job.live_partials = previous.live_partials;
+                if ((previous.processed_audio_seconds ?? 0) > (next.processed_audio_seconds ?? 0)) {
+                  run.job.processed_audio_seconds = previous.processed_audio_seconds;
+                  run.job.available_audio_seconds = previous.available_audio_seconds;
+                  run.job.backlog_seconds = previous.backlog_seconds;
+                }
+              }
             }
             if (isTerminalJob(run.job.state)) run.stopError = undefined;
             const count = run.job.segments?.length ?? 0;
+            const waitingForCommit = run.job.profile === 'trelis-auto'
+              && !count && !isTerminalJob(run.job.state);
             // A recovered range can replace text without changing the segment count.
-            if (run.meetingId && run.job.segments && (count !== (run.importedCount ?? -1) || run.job.state !== run.importedState || run.job.segments_revision !== run.importedRevision)) {
+            if (!waitingForCommit && run.meetingId && run.job.segments && (count !== (run.importedCount ?? -1) || run.job.state !== run.importedState || run.job.segments_revision !== run.importedRevision)) {
               const result = await this.dependencies.invoke<{ meeting_id: string }>('import_local_transcription', { jobId: run.job.job_id, meetingId: run.meetingId, primary: run.primary });
               run.transcriptMeetingId = result.meeting_id; run.importedCount = count; run.importedState = run.job.state; run.importedRevision = run.job.segments_revision;
               run.error = run.needsRecovery ? 'The recording was interrupted. Recover its saved audio before resuming transcription.' : run.stopError;
