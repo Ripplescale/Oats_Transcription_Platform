@@ -223,7 +223,12 @@ fn selected_runtime(app: &tauri::AppHandle, english: bool) -> Result<Runtime, St
         }
     } else {
     let model = &config["models"]["trelis"];
-    if !matches!(model["backend"].as_str().unwrap_or("transformers"), "transformers" | "openvino") {
+    let native_mac = cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        && model["backend"] == "mlx" && model["device"] == "gpu" && model["mac_live_ready"] == true;
+    if !native_mac && !matches!(model["backend"].as_str().unwrap_or("transformers"), "transformers" | "openvino") {
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            return Err("Set up the local MLX or Transformers runtime for dictation on this Mac.".into());
+        }
         return Err("Dictation needs the local Trelis Transformers or OpenVINO runtime.".into());
     }
     if !model["artifact_path"].as_str().map(|p| PathBuf::from(p).exists()).unwrap_or(false) {

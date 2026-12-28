@@ -692,6 +692,18 @@ class LocalWorkerTests(unittest.TestCase):
         self.assertEqual(resumed['segments_revision'],status['segments_revision'])
         self.assertEqual(resumed['segments'],status['segments'])
 
+    def test_mlx_pair_skips_alternate_language_and_boundary_windows(self):
+        from sttbench.live_auto import Routing
+        config, request, rows = self.auto_fixture(20, ('microphone', 'system'))
+        status = {'cursors': {}, 'segments': [], 'superseded_segments': []}
+        routing = Routing(read_json(request), read_json(config), self.session, request.parent, status, worker)
+        self.addCleanup(routing.close)
+        for start in (0, 3):
+            routing.events[:] = [dict(language='gu', start_seconds=start, confirmed_at_seconds=10)]
+            self.assertEqual(worker._ready_mlx_pair({}, {}, status, self.session, {},
+                {t: 20 for t in worker.TRACKS}, request.parent, 'trelis-auto', 10,
+                False, lambda: True, routing), {})
+
     def test_live_auto_pin_arriving_during_inference_wins(self):
         config,request,rows=self.auto_fixture()
         def infer(spec,audio,runtime):

@@ -78,6 +78,19 @@ if [[ "${GITHUB_REF:-}" == refs/heads/codex/mac-live-language-parity && "$arch" 
   "$stage/python/bin/python3" -I -B "$payload/stt_lab/tools/setup_macos.py" --data-root "$root" --multilingual
   bash scripts/check-mac-live-auto.sh "$root"
   kill -0 "$pid"
+  # Check the full setup also serves Hinglish dictation via its packaged adapter.
+  runtime=$(/usr/bin/plutil -extract python_executable raw -o - "$root/runtime.json")
+  "$runtime" -I -B - "$app/Contents/Resources/dictation_worker.py" "$root/runtime.json" <<'PY'
+import json, runpy, sys
+from pathlib import Path
+worker = runpy.run_path(sys.argv[1])
+config = json.loads(Path(sys.argv[2]).read_bytes())
+spec, runtime = worker["model_configuration"](config, "trelis", "hinglish")
+assert runtime["backend"] == "mlx" and spec["decoding"]["mixed_code"]
+ready, *_ = worker["warm_runtime"](config)
+assert ready["status"] == "ok", ready
+print("Hinglish dictation loaded on Apple silicon")
+PY
 else
   "$stage/python/bin/python3" -I -B "$payload/stt_lab/tools/setup_macos.py" --data-root "$root"
 fi

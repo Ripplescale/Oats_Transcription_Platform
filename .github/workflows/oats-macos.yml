@@ -29,6 +29,7 @@ concurrency:
 
 jobs:
   capture-tests:
+    if: github.ref != 'refs/heads/codex/mac-live-language-parity'
     runs-on: macos-15
     timeout-minutes: 20
     steps:
@@ -42,6 +43,7 @@ jobs:
           export TMPDIR="$(cd "$TMPDIR" && pwd -P)"
           cargo test --locked --manifest-path frontend/src-tauri/capture-core-tests/Cargo.toml --lib -- tap_packets recording_state durable_capture transcription_profiles live_projection memory_policy english_preview_only_returns_drafts_until_stop observation
   speech-test:
+    if: github.ref != 'refs/heads/codex/mac-live-language-parity'
     runs-on: macos-15
     timeout-minutes: 45
     steps:
@@ -49,7 +51,6 @@ jobs:
         with:
           persist-credentials: false
       - name: Install the speech runtime on a clean Mac and decode synthetic audio
-        if: github.ref != 'refs/heads/codex/mac-live-language-parity'
         run: |
           bash scripts/prepare-macos.sh
           dest="$PWD/frontend/src-tauri/binaries/mac-setup"
@@ -59,14 +60,6 @@ jobs:
           say -r 140 -o "$RUNNER_TEMP/test.aiff" "The meeting starts at nine on Monday. Please bring the sales report and the new budget."
           afconvert "$RUNNER_TEMP/test.aiff" "$RUNNER_TEMP/test.wav" -f WAVE -d LEI16@16000 -c 1
           bash scripts/check-macos-speech.sh "$RUNNER_TEMP/Oats test" "$RUNNER_TEMP/test.wav"
-      - name: Exercise live Auto on a clean Apple silicon Mac with public speech
-        if: github.ref == 'refs/heads/codex/mac-live-language-parity'
-        run: |
-          bash scripts/prepare-macos.sh
-          dest="$PWD/frontend/src-tauri/binaries/mac-setup"
-          tar -xzf "$dest/python.tar.gz" -C "$RUNNER_TEMP"
-          "$RUNNER_TEMP/python/bin/python3" -I -B "$dest/stt_lab/tools/setup_macos.py" --data-root "$RUNNER_TEMP/Oats test" --multilingual
-          bash scripts/check-mac-live-auto.sh "$RUNNER_TEMP/Oats test"
   package:
     strategy:
       fail-fast: false
@@ -115,6 +108,13 @@ jobs:
       - name: Test recording workflow
         working-directory: frontend
         run: node --test tests/lib/local-transcription-workflow.test.cjs tests/lib/transcript-workspace.test.cjs
+      # A single arm64 runner can verify capture, setup and live speech directly
+      # from the DMG without queuing two more Macs or downloading models twice.
+      - name: Check native capture and live language decisions on the preview Mac
+        if: github.ref == 'refs/heads/codex/mac-live-language-parity' && matrix.arch == 'arm64'
+        run: |
+          export TMPDIR="$(cd "$TMPDIR" && pwd -P)"
+          cargo test --locked --manifest-path frontend/src-tauri/capture-core-tests/Cargo.toml --lib -- tap_packets recording_state durable_capture transcription_profiles live_projection memory_policy english_preview_only_returns_drafts_until_stop observation
       - name: Build native application
         working-directory: frontend
         run: pnpm exec tauri build --bundles app,dmg -- --locked

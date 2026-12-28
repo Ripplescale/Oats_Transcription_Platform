@@ -2,7 +2,17 @@
 
 This is a test build for macOS 15 or newer. It keeps the Oats workspace, local recordings, transcription versions, corrections, playback and export. The Windows release channel and installer are unchanged.
 
-## Choose the download
+## Live Auto on Apple silicon
+
+Use the **Oats-Mac-arm64** artifact from the [Mac live language preview](https://github.com/Ripplescale/Oats_Transcription_Platform/actions/workflows/oats-macos.yml?query=branch%3Acodex%2Fmac-live-language-parity). The older downloads below predate live switching. Use a separate folder for the app if you are keeping an earlier preview. The multilingual preview uses the standard Oats workspace. Recordings from the isolated Trelis-only experiment stay in its separate workspace.
+
+1. Open **Settings → Transcription**. Choose **Download full speech setup** and include the 21 extra languages for Tamil. If full setup is already installed, choose **Install 21 more languages** if offered. The small English-only setup cannot switch languages.
+2. Click **Set up Auto** to download the language detector once (about 117 MB). Select **Auto** as the recording language before starting a new note.
+3. Auto starts in Hinglish. Two strong language checks can switch the recording to another installed model, including Tamil, then switch back. The draft can change from the start of the detected passage. Oats keeps edited segments. Brief changes and overlapping conversations in different languages can be missed. The language choice applies to both tracks.
+
+New full installations use MLX on Apple silicon. An existing CPU setup can be slower. Intel Macs keep the previous one-time detection path. Explicit language choices stay fixed and manual Tamil transcription runs after recording.
+
+## Earlier preview downloads
 
 Open **Apple menu → About This Mac**. A **Chip** entry with an M-series processor means Apple silicon. A **Processor** entry naming Intel means Intel. Use only the matching link in the table. GitHub requires sign-in for Actions downloads. The artifacts expire after 14 days.
 
@@ -31,7 +41,7 @@ Setup downloads public dependencies and models. Speech recognition runs locally.
 
 The test starts with the shipped disk image. It checks the checksum, mounts and copies the app, validates the signature and architecture, runs FFmpeg, starts Oats for 20 seconds and installs the bundled speech runtime. A generated English sentence about a Monday meeting is transcribed twice in one process. The first pass includes model loading. Both passes are offline.
 
-The Apple silicon build uses native CPU inference. Apple Metal produced repeated punctuation with two common numeric formats. A diagnostic test using another attention implementation reproduced the sentence but took 6.6 seconds for 4.9 seconds of audio after loading. Neither Metal variant is selected in this preview. See the [Metal diagnostic log](https://github.com/Ripplescale/Oats_Transcription_Platform/actions/runs/50481146000/job/155763264968) and compare the CPU timing in the `Speech probe` lines of the Apple silicon package job.
+The earlier Apple silicon build used native CPU inference. The [original Metal diagnostic](https://github.com/Ripplescale/Oats_Transcription_Platform/actions/runs/50481146000/job/155763264968) tested a separate implementation. See the [MLX measurements](../scripts/trelis_native/README.md) for the paired GPU worker used by the live Auto preview.
 
 The [Intel CPU test](https://github.com/Ripplescale/Oats_Transcription_Platform/actions/runs/50480241658/job/155760516036) reproduced the entire ten-second sentence twice, in 41.8 seconds and then 19.5 seconds. The speech process peaked at about 6.68 GiB. This route is for saved recordings. It did not keep up with speech on the Intel test machine.
 

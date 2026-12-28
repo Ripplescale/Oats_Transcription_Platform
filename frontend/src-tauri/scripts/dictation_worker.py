@@ -266,7 +266,12 @@ def model_configuration(config, model, language):
         raise ValueError(f"The selected {model} dictation model is not configured")
     runtime = copy.deepcopy(config["models"][model])
     # The parent owns exactly one child, including during warmup/cancellation.
-    if runtime.get("backend", "transformers") not in ("transformers", "openvino"):
+    native_mac = (sys.platform == "darwin" and os.uname().machine == "arm64"
+                  and runtime.get("backend") == "mlx" and runtime.get("device") == "gpu"
+                  and runtime.get("mac_live_ready") is True)
+    if not native_mac and runtime.get("backend", "transformers") not in ("transformers", "openvino"):
+        if sys.platform == "darwin" and os.uname().machine == "arm64":
+            raise ValueError("Set up the local MLX or Transformers runtime for dictation on this Mac")
         raise ValueError("Dictation requires the configured Transformers or OpenVINO local runtime")
     runtime.update(timestamps=False, reuse_model=True)
     spec.setdefault("decoding", {}).update(language="en" if language == "english" else "hi", mixed_code=language != "english")

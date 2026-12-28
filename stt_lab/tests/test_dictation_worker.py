@@ -190,10 +190,29 @@ class DictationWorkerTests(unittest.TestCase):
             self.run_worker()
         self.assertEqual(self.calls, [])
 
+    def test_verified_mac_full_setup_can_also_dictate(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        config = json.loads(self.config.read_text())
+        runtime = config['models']['trelis']
+        runtime.update(backend='mlx', device='gpu', mac_live_ready=True)
+        with patch.object(worker.sys, 'platform', 'darwin'), patch.object(
+                worker.os, 'uname', create=True, return_value=SimpleNamespace(machine='arm64')):
+            spec, selected = worker.model_configuration(config, 'trelis', 'hinglish')
+            self.assertEqual(selected['backend'], 'mlx')
+            self.assertTrue(spec['decoding']['mixed_code'])
+            runtime['mac_live_ready'] = False
+            with self.assertRaises(ValueError):
+                worker.model_configuration(config, 'trelis', 'hinglish')
+        with patch.object(worker.sys, 'platform', 'win32'):
+            runtime['mac_live_ready'] = True
+            with self.assertRaises(ValueError):
+                worker.model_configuration(config, 'trelis', 'hinglish')
+
     def test_nested_cli_backend_is_rejected_so_native_cancel_owns_one_process(self):
         self.wav()
         config = json.loads(self.config.read_text()); config['models']['trelis']['backend'] = 'whisper_cpp'; self.config.write_text(json.dumps(config))
-        with self.assertRaisesRegex(ValueError, 'Transformers or OpenVINO'):
+        with self.assertRaisesRegex(ValueError, 'Transformers or OpenVINO|MLX or Transformers'):
             self.run_worker()
 
     def test_worker_blocks_network_during_fake_inference_and_restores_test_process(self):

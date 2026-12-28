@@ -72,29 +72,6 @@ def setup_rs(s):
 """, "existing speech installation")
 
 
-def profiles_rs(s):
-    s = section(s, '            "trelis" if cfg!(target_os = "macos")', '            "trelis" => model["backend"]', """            "trelis" if cfg!(target_os = "macos") =>
-                cfg!(target_arch = "aarch64") && model["backend"] == "mlx" && model["device"] == "gpu" &&
-                model["mlx_schedule"] == "pipeline" && model["mac_live_ready"] == true,
-""", "mac_live_ready")
-    return section(s, "    fn only_verified_native_mac_configs_offer_live_trelis()", "    #[test]", """    fn only_verified_native_mac_configs_offer_live_trelis() {
-        let profile = profile_for("trelis-auto").unwrap();
-        let mut config = json!({"models":{"trelis":{"backend":"mlx","device":"gpu","mlx_schedule":"pipeline"}}});
-        assert!(!profile.supports_live(&config));
-        config["models"]["trelis"]["mac_live_ready"] = true.into();
-        assert_eq!(profile.supports_live(&config), cfg!(target_arch = "aarch64"));
-        config["models"]["trelis"]["mlx_schedule"] = "serial".into();
-        assert!(!profile.supports_live(&config));
-    }
-
-""", "mac_live_ready")
-
-
-def live_runtime(s):
-    return replace(s, 'if cfg!(target_os = "macos") && config["models"]["trelis"]["backend"] == "transformers" {',
-                   'if cfg!(target_os = "macos") && config["models"]["trelis"]["backend"] == "mlx" {')
-
-
 def tauri_config(s):
     config = json.loads(s)
     if config.get("identifier") not in (None, IDENTIFIER):
@@ -163,8 +140,6 @@ EDITS = {
     "src/components/LocalTranscriptionPanel.tsx": panel,
     "src-tauri/tauri.macos.conf.json": tauri_config,
     "src-tauri/src/local_workspace.rs": workspace_rs,
-    "src-tauri/src/local_transcription.rs": live_runtime,
-    "src-tauri/src/local_transcription/profiles.rs": profiles_rs,
     "src-tauri/src/mac_setup.rs": setup_rs,
     "src/components/MacSpeechSetup.tsx": setup_ui,
     "src/components/onboarding/LocalSetup.tsx": onboarding,
