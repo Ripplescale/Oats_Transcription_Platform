@@ -8,7 +8,7 @@ Record a call and take notes, or speak into the app where you are already writin
 
 **[Download for Windows](https://github.com/Ripplescale/Oats_Transcription_Platform/releases/latest/download/Oats-Setup.exe)** · [Windows setup](docs/COMPLETE_SETUP.md)
 
-**[Download for Mac 0.9.4 (Apple silicon preview)](https://github.com/Ripplescale/Oats_Transcription_Platform/releases/download/v0.9.4/Oats-arm64.dmg)** · [Mac setup](docs/MACOS.md)
+**[Download for Mac (Apple silicon preview)](https://github.com/Ripplescale/Oats_Transcription_Platform/releases/latest/download/Oats-arm64.dmg)** · [Mac setup](docs/MACOS.md)
 
 [Releases](https://github.com/Ripplescale/Oats_Transcription_Platform/releases) · [How it works](docs/HOW_IT_WORKS.md)
 

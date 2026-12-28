@@ -1,5 +1,14 @@
 name: Oats Mac preview
 on:
+  workflow_call:
+    inputs:
+      for_release:
+        type: boolean
+        required: true
+    outputs:
+      dmg_sha256:
+        description: SHA-256 of the tested Apple silicon disk image
+        value: ${{ jobs.package.outputs.dmg_sha256 }}
   workflow_dispatch:
   push:
     branches: [codex/oats-mac-low-memory, codex/mac-live-language-parity, codex/mac-main-integration]
@@ -29,7 +38,7 @@ concurrency:
 
 jobs:
   windows-compatibility:
-    if: github.ref == 'refs/heads/codex/mac-main-integration'
+    if: github.ref == 'refs/heads/codex/mac-main-integration' || (inputs.for_release && github.ref_type != 'tag')
     runs-on: windows-2022
     timeout-minutes: 60
     env:
@@ -123,10 +132,12 @@ jobs:
           afconvert "$RUNNER_TEMP/test.aiff" "$RUNNER_TEMP/test.wav" -f WAVE -d LEI16@16000 -c 1
           bash scripts/check-macos-speech.sh "$RUNNER_TEMP/Oats test" "$RUNNER_TEMP/test.wav"
   package:
+    outputs:
+      dmg_sha256: ${{ steps.mac_metadata.outputs.dmg_sha256 }}
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(contains(github.event.head_commit.message, '[arm64 only]') && '[{"runner":"macos-15","arch":"arm64"}]' || '[{"runner":"macos-15","arch":"arm64"},{"runner":"macos-15-intel","arch":"x86_64"}]') }}
+        include: ${{ fromJSON((inputs.for_release || contains(github.event.head_commit.message, '[arm64 only]')) && '[{"runner":"macos-15","arch":"arm64"}]' || '[{"runner":"macos-15","arch":"arm64"},{"runner":"macos-15-intel","arch":"x86_64"}]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     env:
@@ -143,6 +154,9 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '22'
+      - name: Check the release version before building
+        if: inputs.for_release
+        run: node scripts/mac-release.cjs version
       - name: Prepare native toolchain
         run: |
           test "$(uname -m)" = "${{ matrix.arch }}"
@@ -204,9 +218,18 @@ jobs:
           shasum -a 256 *.dmg > SHA256SUMS
       - name: Verify the app and generated speech from the disk image
         run: bash scripts/verify-macos.sh "preview/Oats-${{ matrix.arch }}.dmg"
+      - name: Bind the tested disk image to this release
+        id: mac_metadata
+        if: inputs.for_release
+        run: |
+          mv preview/SHA256SUMS preview/MAC-SHA256SUMS.txt
+          printf '%s\n' "$GITHUB_SHA" > preview/MAC-SOURCE-COMMIT.txt
+          digest=$(node scripts/mac-release.cjs verify preview)
+          echo "dmg_sha256=$digest" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: Oats-Mac-${{ matrix.arch }}
           path: preview/
+          overwrite: ${{ inputs.for_release == true }}
           if-no-files-found: error
           retention-days: 14

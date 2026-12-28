@@ -1,4 +1,4 @@
-name: Publish signed oats Windows release
+name: Publish oats for Windows and Apple silicon
 
 # A deliberate version tag publishes a release after one-time activation.
 # Ordinary branch pushes do not build, sign or publish an app update.
@@ -17,11 +17,21 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  windows-release:
-    # The repository ID survives renames; forks cannot publish this release.
+  mac-release:
     if: >-
       github.repository_id == '1398488057' && vars.OATS_RELEASES_ENABLED == 'true' &&
-      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+      github.event_name == 'push' && github.ref_type == 'tag'
+    uses: ./.github/workflows/oats-macos.yml
+    with:
+      for_release: true
+
+  windows-release:
+    needs: mac-release
+    # The repository ID survives renames; forks cannot publish this release.
+    if: >-
+      !cancelled() && github.repository_id == '1398488057' && vars.OATS_RELEASES_ENABLED == 'true' &&
+      ((github.event_name == 'push' && github.ref_type == 'tag' && needs.mac-release.result == 'success') ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && needs.mac-release.result == 'skipped'))
     runs-on: windows-2022
     timeout-minutes: 120
     permissions:
@@ -57,6 +67,11 @@ jobs:
           "OATS_RELEASE_VERSION=$version" >> $env:GITHUB_ENV
           "OATS_RELEASE_KEY_PATH=$publicKeyPath" >> $env:GITHUB_ENV
           "OATS_RELEASE_NOTES=$notes" >> $env:GITHUB_ENV
+      - name: Verify the matching Mac image before using the Windows signer
+        if: github.event_name == 'push'
+        uses: ./.github/actions/receive-mac
+        with:
+          digest: ${{ needs.mac-release.outputs.dmg_sha256 }}
       - name: Provision public build dependencies
         run: |
           $ErrorActionPreference = 'Stop'
@@ -144,6 +159,7 @@ jobs:
       - name: Publish the complete verified release
         env:
           GH_TOKEN: ${{ github.token }}
+          OATS_MAC_DIGEST: ${{ needs.mac-release.outputs.dmg_sha256 }}
         run: |
           $ErrorActionPreference = 'Stop'
           function Confirm-UploadedRelease([string]$tag, [string[]]$paths) {
@@ -181,14 +197,28 @@ jobs:
           }
           $existing = & gh release view $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --json tagName 2>$null
           if ($LASTEXITCODE -eq 0) { throw 'This release already exists. Never overwrite published or partial release files automatically.' }
-          $files += $extras + $setup
-          $releaseNotes = Join-Path $env:RUNNER_TEMP 'windows-release.md'
-          $download = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:RELEASE_TAG/Oats-Setup.exe"
-          $intro = "**[Download Oats for Windows]($download)** for a new PC. Already using Oats? Open **About → Check for updates**."
+          if ((Get-Content -Raw -LiteralPath 'C:\OatsRelease\SOURCE-COMMIT.txt').Trim() -cne $env:GITHUB_SHA) {
+            throw 'Windows and Mac must share the tagged source commit.'
+          }
+          $macRoot = Join-Path $env:RUNNER_TEMP 'oats-mac'
+          node scripts/mac-release.cjs receive $macRoot
+          if ($LASTEXITCODE) { throw 'Mac build failed final verification.' }
+          $macFiles = @('Oats-arm64.dmg', 'MAC-SHA256SUMS.txt', 'MAC-SOURCE-COMMIT.txt') | ForEach-Object { Join-Path $macRoot $_ }
+          $files += $extras + $setup + $macFiles
+          $releaseNotes = Join-Path $env:RUNNER_TEMP 'desktop-release.md'
+          $download = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:RELEASE_TAG"
+          $intro = "**[Download Oats for Windows]($download/Oats-Setup.exe)** for a new PC. Already using Oats? Open **About → Check for updates**."
+          $intro += "`n`n**[Download Oats for Mac]($download/Oats-arm64.dmg)** · Apple silicon preview for macOS 15 or newer. [Mac setup and signing details](https://github.com/$env:GITHUB_REPOSITORY/blob/$env:RELEASE_TAG/docs/MACOS.md)."
           $notes = Get-Content -Raw -LiteralPath $env:OATS_RELEASE_NOTES
           [IO.File]::WriteAllText($releaseNotes, "$intro`n`n$notes")
           & gh release create $env:RELEASE_TAG @files --repo $env:GITHUB_REPOSITORY --verify-tag --draft --title "oats $($env:OATS_RELEASE_VERSION)" --notes-file $releaseNotes
           if ($LASTEXITCODE -ne 0) { throw 'Release upload failed. Any draft remains unpublished for review.' }
           Confirm-UploadedRelease $env:RELEASE_TAG $files
+          # Another tag could finish while this build was waiting for a Mac.
+          $latest = & gh api "repos/$env:GITHUB_REPOSITORY/releases/latest" --jq .tag_name
+          if ($LASTEXITCODE -or $latest -cnotmatch '^v\d+\.\d+\.\d+$' -or
+              [version]$latest.Substring(1) -ge [version]$env:OATS_RELEASE_VERSION) {
+            throw 'Could not confirm a newer stable version. The verified draft remains unpublished.'
+          }
           & gh release edit $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --draft=false --latest
           if ($LASTEXITCODE -ne 0) { throw 'The complete release remains a draft; publication failed.' }

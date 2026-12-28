@@ -1,16 +1,17 @@
-# Signed Windows updates
+# Publishing Oats for Windows and Mac
 
 ## Normal release process
 
-Publishing an app update means publishing a complete signed GitHub Release,
-not just pushing source. Commit the reviewed changes and release notes, use a
-stable version higher than installed and published versions, then push its
-matching `vX.Y.Z` tag. The Windows workflow runs regression checks, builds and
-signs the installer, verifies the feed, uploads all assets to a draft, and makes
-the complete release latest. Verify the public feed and signed bytes before
-reporting that the update is available. Ordinary branch pushes remain development
-work; they do not distribute an installer. Installing locally is a separate user
-action and is not part of publishing.
+1. Choose a version higher than the latest public version. Update `frontend/package.json`, `frontend/src-tauri/tauri.conf.json`, `frontend/src-tauri/Cargo.toml` and the workspace Cargo lockfile together. Commit `docs/releases/X.Y.Z.md` with the changes.
+2. Merge the reviewed changes into main and push the matching stable `vX.Y.Z` tag. Let GitHub Actions create the release. Creating a public release by hand first prevents the workflow from safely publishing it.
+3. Check **Actions → Publish oats for Windows and Apple silicon**. It builds the Apple silicon preview first and tests the app inside the disk image, including speech setup. Windows checks the Mac source commit and image hash, builds and signs the Windows installer and setup, then verifies the combined GitHub draft before promoting it to latest.
+4. Check the [Windows setup](https://github.com/Ripplescale/Oats_Transcription_Platform/releases/latest/download/Oats-Setup.exe), [Mac disk image](https://github.com/Ripplescale/Oats_Transcription_Platform/releases/latest/download/Oats-arm64.dmg) and [Windows feed](https://github.com/Ripplescale/Oats_Transcription_Platform/releases/latest/download/latest.json). All three links follow the latest stable release.
+
+If a build or validation fails, the previous public downloads remain available. Review any partial draft before retrying. The publisher refuses to replace an existing release. Use **Actions → Check Windows and Mac release packaging** for a read-only rehearsal without signing or publishing. The manual action on the publishing workflow is reserved for the historical 0.9.2 setup repair.
+
+Windows users receive the usual in-app update notification. Mac users download the new [Apple silicon preview](MACOS.md) and replace the app in Applications. Mac images use ad hoc signing and lack Apple notarization. Ordinary branch pushes never publish an update.
+
+## Signed Windows updates
 
 Starting with 0.8.8, the executable embeds the reviewed recording-worker Python
 source and model registry. On the first launch of a new job it creates an
@@ -49,7 +50,7 @@ The old `.github/workflows/*.disabled`, `scripts/generate-update-manifest-github
 
 The new `.github/workflows/oats-windows-release.yml` intentionally publishes on **stable `vX.Y.Z` tag pushes only**, after one-time setup. Ordinary branch pushes do not publish. It is gated by repository variable `OATS_RELEASES_ENABLED=true` and the stable repository ID. Set repository variable `OATS_UPDATER_PUBLIC_KEY` to the public `.pub` contents, and secrets `OATS_UPDATER_PRIVATE_KEY` / `OATS_UPDATER_PRIVATE_KEY_PASSWORD` to the protected signing credentials. Merge the reviewed workflow and source, supply those values, enable the variable, and push a reviewed version tag with matching committed release notes. No extra per-release approval is introduced; the deliberate tag is the publishing trigger, subject to any existing repository protections.
 
-CI uses Windows 2022, verified official GitHub Actions revisions, pnpm 9.15.9, a Rust MSVC toolchain, the runner's Microsoft C++ Build Tools, and a pinned SHA-256-checked public libclang wheel. The same packaging helper supplies Microsoft CRT and stages native build dependencies. It uploads every verified file to a draft before making it the latest release. Failed uploads remain unpublished, and existing releases are not overwritten automatically. The first complete public CI run and installer smoke test remain release qualification steps; source validation alone does not establish end-to-end publication and installation.
+Windows CI uses Windows 2022, pinned GitHub Actions revisions, pnpm 9.15.9, a Rust MSVC toolchain, the runner's Microsoft C++ Build Tools and a pinned libclang wheel. The packaging helper supplies Microsoft CRT and stages native build dependencies. The Apple silicon build runs on macOS 15 with read-only repository access and receives no Windows signing secrets.
 
 ## One-time signing and first upgrade
 
