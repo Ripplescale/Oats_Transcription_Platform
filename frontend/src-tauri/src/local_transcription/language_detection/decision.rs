@@ -9,6 +9,7 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom};
 pub(super) struct AudioProgress {
     offset: u64,
     rows: u64,
+    pub(super) end_seconds: f64,
 }
 
 impl AudioProgress {
@@ -26,7 +27,10 @@ impl AudioProgress {
             if line.len() > 65_536 { return Err("Invalid recording timeline entry".into()); }
             if line.last() != Some(&b'\n') { break; }
             let row: Value = serde_json::from_slice(&line).map_err(|e| e.to_string())?;
-            if row["kind"] == "audio_chunk" { self.rows += 1; }
+            if row["kind"] == "audio_chunk" {
+                self.rows += 1;
+                if let Some(end) = row["end_seconds"].as_f64() { self.end_seconds = self.end_seconds.max(end); }
+            }
             self.offset += line.len() as u64;
         }
         Ok(self.rows)

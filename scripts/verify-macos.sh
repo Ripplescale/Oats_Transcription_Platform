@@ -74,7 +74,13 @@ echo "English-only call with the bundled model"
 # Upgrade the very same test root to full setup. Any existing job must
 # keep its own runtime when this switches the default interpreter.
 echo "Upgrading the call setup to full speech"
-"$stage/python/bin/python3" -I -B "$payload/stt_lab/tools/setup_macos.py" --data-root "$root"
+if [[ "${GITHUB_REF:-}" == refs/heads/codex/mac-live-language-parity && "$arch" == arm64 ]]; then
+  "$stage/python/bin/python3" -I -B "$payload/stt_lab/tools/setup_macos.py" --data-root "$root" --multilingual
+  bash scripts/check-mac-live-auto.sh "$root"
+  kill -0 "$pid"
+else
+  "$stage/python/bin/python3" -I -B "$payload/stt_lab/tools/setup_macos.py" --data-root "$root"
+fi
 say -r 140 -o "$stage/test.aiff" "The meeting starts at nine on Monday. Please bring the sales report and the new budget."
 "$app/Contents/MacOS/ffmpeg" -loglevel error -i "$stage/test.aiff" -ar 16000 -ac 1 -af apad -t 10 -c:a pcm_s16le "$stage/test.wav"
 python=$(/usr/bin/plutil -extract python_executable raw -o - "$root/runtime.json")

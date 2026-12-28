@@ -54,11 +54,12 @@ export function MacSpeechSetup({ onReady }: { onReady?: () => void }) {
       <p><strong>Full setup</strong> adds multilingual dictation, saved recording versions and live transcription in Hindi, Hinglish and 26 other languages. Allow about 10 GB of free space. Other languages can take longer to transcribe.</p>
       <label className="flex items-start gap-2">
         <input type="checkbox" checked={extra} disabled={running} onChange={event => setExtra(event.target.checked)} />
-        Include 21 more languages for saved recordings (about 4 GB extra).
+        Include Tamil and 20 more Indian languages (about 4 GB extra).
       </label>
       <Button type="button" disabled={!status || running} onClick={() => void install()}>Download full speech setup</Button>
     </div> : status?.multilingual ? <p>All language packs are installed.</p> :
       <Button type="button" disabled={running} onClick={() => void install()}>Install 21 more languages</Button>}
+    <p>On Apple silicon, use full setup and choose Auto in Transcription settings to switch languages during calls. For Tamil, include the 21-language pack. If you select Tamil manually, transcription runs after recording.</p>
     <p>Allow microphone and system audio access when macOS asks. You can change access in System Settings → Privacy &amp; Security.</p>
     <p role="status" className="text-xs text-[var(--xx-muted)]">{running ?
       'Downloading and checking the speech files. Keep Oats open. This can take several minutes.' :

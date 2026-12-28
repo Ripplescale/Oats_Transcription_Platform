@@ -420,7 +420,7 @@ def _shorter_retry(spec, config, session, rows, start, end, target, evaluated, i
 
 
 def _ready_mlx_pair(spec, runtime, status, session, rows, available, job, profile, seconds,
-                    finalized, keep_running):
+                    finalized, keep_running, routing=None):
     """Batch only aligned, committed windows that would both run this pass."""
     from sttbench.runtime.api import transcribe_mlx_pair
     if any(_pending_recovery(status, t) is not None for t in TRACKS):
@@ -431,6 +431,9 @@ def _ready_mlx_pair(spec, runtime, status, session, rows, available, job, profil
     start = starts[0]
     ends = [window_end(profile, seconds, start, available[t], finalized) for t in TRACKS]
     if ends[0] is None or ends[0] != ends[1]:
+        return {}
+    # Never spend GPU time on a Tamil window or batch across a switch.
+    if routing and any(lang != 'hinglish' for _, _, lang in routing.parts(start, ends[0], routing.events)):
         return {}
     paths = [job/'windows'/f'{track}-{round(start*16000)}.wav' for track in TRACKS]
     prepared = {t: _prepare_window(spec, session, rows[t], start, ends[0], target,
@@ -1027,6 +1030,11 @@ def run_locked(config_path: Path, request_path: Path):
         identity['streaming_worker_sha256'] = file_digest(Path(__file__).with_name('live_stream.py'))
         if spec['id'] == 'zipformer':
             identity['english_worker_sha256'] = file_digest(Path(__file__).with_name('live_english.py'))
+    if request.get('live_auto') is True:
+        from sttbench.live_auto import Routing
+        identity['auto_worker_sha256'] = file_digest(Path(__file__).with_name('live_auto.py'))
+        identity['auto_models_sha256'] = digest(config['models'])
+        identity['auto_registry_sha256'] = file_digest(Path(config['registry_path']))
     identity_hash = digest(identity)
     status_path = job/'status.json'
     status = read_json(status_path) if status_path.exists() else {
@@ -1058,6 +1066,16 @@ def run_locked(config_path: Path, request_path: Path):
     from sttbench.call_names import CallNames
     call_names = CallNames(session)
     journal = _JournalCache()
+    routing = (Routing(request, config, session, job, status, sys.modules[__name__])
+               if request.get('live_auto') is True else None)
+
+    def publish_switch():
+        call_names.annotate(status)
+        if speakers is not None:
+            speakers.annotate(status)
+        status['updated_at'] = datetime.now(timezone.utc).isoformat()
+        write_json(status_path, status)
+
     try:
         if (model == 'trelis' or streaming) and config.get('callhome_model') and not stop.exists():
             status.pop('live_speaker_error', None)
@@ -1107,15 +1125,28 @@ def run_locked(config_path: Path, request_path: Path):
             status['available_audio_seconds'] = max(available.values())
             status['capture_finalized'] = finalized
             status['capture_event_count'] = len(events)
+            if routing:
+                changes = routing.refresh(status['available_audio_seconds'], finalized)
+                if changes:
+                    status.update(phase='switching_language', state='running')
+                    write_json(status_path, status)
+                    routing.apply(changes, rows, infer_window, keep_running, publish_switch)
+                    # Detection and capture may have advanced during backfill.
+                    continue
+                if not finalized:
+                    routing.prepare(rows, available, infer_window, keep_running)
             window_runtime = {**runtime, 'speech_gate': config.get('speech_gate')} if model == 'trelis' else runtime
             prepared = {}
             if model == 'trelis' and runtime.get('backend') == 'mlx' and runtime.get('mlx_pair') is True:
                 prepared = _ready_mlx_pair(spec, window_runtime, status, session, rows, available, job,
-                                           request['profile'], seconds, finalized, keep_running)
+                                           request['profile'], seconds, finalized, keep_running, routing)
             # Each track still has its own checkpoint, recovery and journal cursor.
             for track in TRACKS:
                 if _pending_recovery(status, track) is not None:
-                    if not recover_pending_segment(status, status_path, job, spec, window_runtime,
+                    if routing:
+                        if not routing.recover(track, rows[track], spec, window_runtime, finalized, infer_window, keep_running):
+                            continue
+                    elif not recover_pending_segment(status, status_path, job, spec, window_runtime,
                             session, rows[track], track, finalized, infer=infer_window, gate=assess_window,
                             keep_running=keep_running):
                         continue
@@ -1129,19 +1160,31 @@ def run_locked(config_path: Path, request_path: Path):
                     target = job/'windows'/f'{track}-{round(cursor*16000)}.wav'
                     status.update(state='running', phase='transcribing')
                     write_json(status_path, status)
-                    evaluated = evaluate_window(spec, window_runtime, session, rows[track], cursor,
-                                                 end, target, infer=infer_window, gate=assess_window,
-                                                 defer_recovery=model == 'trelis',
-                                                 **({'prepared': prepared[track]} if track in prepared else {}))
-                    segment = _segment_record(segment_id, track, request['profile'], model, cursor, end, evaluated)
-                    if model == 'trelis' and needs_context_recovery(evaluated['result'], evaluated['quality_flags']):
-                        committed_end = max((row['end_seconds'] for row in rows[track]), default=0)
-                        left, right, desired_right, _ = context_window_bounds(cursor, end, committed_end, finalized)
-                        segment['recovery'] = {'state': 'waiting_for_context', 'method': 'pending',
-                            'core_segment_id': segment_id, 'core_start_seconds': cursor, 'core_end_seconds': end,
-                            'context_start_seconds': left, 'context_end_seconds': right,
-                            'desired_context_end_seconds': desired_right, 'requires_review': True, 'attempts': []}
-                    status['segments'].append(segment)
+                    if routing and any(lang != 'hinglish' for _, _, lang in routing.parts(cursor, end, routing.events)):
+                        try:
+                            pieces = routing.new_window(track, rows[track], cursor, end, infer_window, keep_running)
+                        except (OSError, RuntimeError, ValueError, KeyError, StopIteration):
+                            if not keep_running():
+                                raise _RecoveryInterrupted()
+                            pieces = [routing.decode(track, rows[track], cursor, end, 'hinglish', infer_window, keep_running)]
+                            status['live_auto_error'] = 'A language model failed. Trelis covered this window.'
+                        status['segments'].extend(pieces)
+                    else:
+                        evaluated = evaluate_window(spec, window_runtime, session, rows[track], cursor,
+                                                     end, target, infer=infer_window, gate=assess_window,
+                                                     defer_recovery=model == 'trelis',
+                                                     **({'prepared': prepared[track]} if track in prepared else {}))
+                        segment = _segment_record(segment_id, track, request['profile'], model, cursor, end, evaluated)
+                        if model == 'trelis' and needs_context_recovery(evaluated['result'], evaluated['quality_flags']):
+                            committed_end = max((row['end_seconds'] for row in rows[track]), default=0)
+                            left, right, desired_right, _ = context_window_bounds(cursor, end, committed_end, finalized)
+                            segment['recovery'] = {'state': 'waiting_for_context', 'method': 'pending',
+                                'core_segment_id': segment_id, 'core_start_seconds': cursor, 'core_end_seconds': end,
+                                'context_start_seconds': left, 'context_end_seconds': right,
+                                'desired_context_end_seconds': desired_right, 'requires_review': True, 'attempts': []}
+                        if routing:
+                            segment['language_mode'] = 'hinglish'
+                        status['segments'].append(segment)
                     status['cursors'][track] = end
                     _selection_changed(status)
                 # Publish the complete canonical change before further work.
@@ -1164,6 +1207,14 @@ def run_locked(config_path: Path, request_path: Path):
                 status['state'] = 'stopped'; break
             if finalized and not any(_pending_recovery(status, t) for t in TRACKS) and all(
                     status['cursors'].get(t, 0) >= available[t]-1/16000 for t in TRACKS):
+                if routing:
+                    # Include decisions that arrived during inference, even on the last chunk.
+                    if progressed:
+                        continue
+                    if routing.waiting():
+                        status.update(state='waiting_for_audio', phase='checking_language')
+                        time.sleep(.25)
+                        continue
                 status.update(state='complete', phase='complete'); break
             if not progressed:
                 phase = 'waiting_for_context' if any(_pending_recovery(status, t) for t in TRACKS) else 'waiting_for_audio'
@@ -1178,6 +1229,8 @@ def run_locked(config_path: Path, request_path: Path):
     except Exception as exc:
         status.update(state='failed', error=str(exc))
     finally:
+        if routing:
+            routing.close()
         if speakers is not None:
             speakers.close(status)
         call_names.annotate(status)

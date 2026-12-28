@@ -94,6 +94,7 @@ export function LocalTranscriptionPanel({ sessionDir, meetingId, projectId = nul
     try {
       await invoke('prepare_local_language_detection');
       setAutoReady(true);
+      workflow.languageDetectorInstalled();
     } catch {
       setAutoSetupError(true);
     } finally {
@@ -143,7 +144,9 @@ export function LocalTranscriptionPanel({ sessionDir, meetingId, projectId = nul
     </div>}
     {!autoSelected && isTrelisProfile(selectedProfile) && <p id={meetingId ? 'rerun-chunk-help' : 'recording-chunk-help'} className="text-xs leading-5 text-[var(--xx-muted)]">Shorter chunks give the model less context and require more processing calls. Repetitive chunks longer than 5 seconds are retried in 5-second windows.</p>}
     {!meetingId && <p className="text-xs leading-5 text-[var(--xx-muted)]">{autoSelected
-      ? 'Oats listens to the first clear speech and picks one language and local model for the recording. Select Hinglish for mixed Hindi and English.'
+      ? autoReady && (isRecording && primaryRun ? primaryRun.languageDetection?.state === 'background' : workflow.supportsLiveAuto())
+        ? 'Auto starts in Hinglish. When two clear checks agree, Oats switches to the installed language model and updates the draft from the first match.'
+        : 'Oats listens to the first clear speech and picks one language and local model for the recording. Select Hinglish for mixed Hindi and English.'
       : recordingPreferences.streaming
         ? selectedLanguage === 'hinglish'
           ? 'Live Hinglish may write English words in Devanagari. Choose English for faster calls in English.'

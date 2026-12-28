@@ -109,7 +109,7 @@ def install_worker_source(root: Path):
     registry_sha=file_digest(LAB/'models.json')
     wrapper=("import runpy, sys\nfrom pathlib import Path\n"
              "sys.path.insert(0, str(Path(__file__).resolve().parent))\n"
-             "runpy.run_module('sttbench.local_worker', run_name='__main__')\n")
+             "runpy.run_module('sttbench.local_worker', run_name='__main__', alter_sys=True)\n")
     wrapper_sha=hashlib.sha256(wrapper.encode('utf-8')).hexdigest()
     identity=digest({'files':files,'registry_sha256':registry_sha,'worker_sha256':wrapper_sha})[:16]
     target=root/'runtime'/identity

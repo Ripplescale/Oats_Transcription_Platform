@@ -649,6 +649,8 @@ pub fn run() {
             audio::recording_commands::restart_after_capture_failure,
             local_transcription::get_local_stt_profiles,
             local_transcription::detect_local_recording_language,
+            local_transcription::configure_background_language_detection,
+            local_transcription::get_background_language_detection,
             language_id_assets::get_local_language_detection_ready,
             language_id_assets::prepare_local_language_detection,
             local_transcription::ensure_capture_meeting,

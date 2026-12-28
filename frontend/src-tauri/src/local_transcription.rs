@@ -9,6 +9,16 @@ mod profiles;
 mod language_detection;
 
 #[tauri::command]
+pub fn configure_background_language_detection(enabled: bool) -> Result<(), String> {
+    language_detection::background::configure(enabled)
+}
+
+#[tauri::command]
+pub async fn get_background_language_detection(session_dir: String) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || language_detection::background::status(&session_dir)).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub async fn detect_local_recording_language(session_dir: String) -> Result<Value, String> {
     tokio::task::spawn_blocking(move || language_detection::detect(&session_dir)).await.map_err(|e| e.to_string())?
 }
@@ -168,7 +178,7 @@ fn require_runtime_profile(config: &Value, profile: &str) -> Result<(), String> 
     let (model, seconds) = profile_parts(profile)?;
     if profile == "trelis-auto" {
         if !trelis_live_gpu(config) {
-            return Err("Automatic live Trelis requires a configured GPU runtime.".into());
+            return Err("Automatic live Trelis requires a compatible local runtime.".into());
         }
         if !registry_supports_profile(runtime_registry(config).as_ref(), profile) {
             return Err("Automatic live Trelis requires a runtime with both 5-second and 10-second windows. Update the local STT runtime; saved recordings are preserved.".into());
@@ -542,7 +552,7 @@ pub fn get_speaker_job_status(job_id: String) -> Result<Value,String> {
 }
 
 #[tauri::command]
-pub async fn start_local_transcription(session_dir: String, profile: String, language_mode: String, project_id: Option<String>, workflow_role: Option<String>, final_profile: Option<String>) -> Result<Value, String> {
+pub async fn start_local_transcription(live_auto: Option<bool>, session_dir: String, profile: String, language_mode: String, project_id: Option<String>, workflow_role: Option<String>, final_profile: Option<String>) -> Result<Value, String> {
     let _update_start = crate::updates::start_lease()?;
     prioritize_user_work();
     while RETENTION_BUSY.load(std::sync::atomic::Ordering::SeqCst) {
@@ -550,16 +560,20 @@ pub async fn start_local_transcription(session_dir: String, profile: String, lan
     }
     tokio::task::spawn_blocking(move || {
         let _update_start = _update_start;
-        start_local_transcription_inner(session_dir, profile, language_mode, project_id, workflow_role, final_profile)
+        start_local_transcription_inner(live_auto.unwrap_or(false), session_dir, profile, language_mode, project_id, workflow_role, final_profile)
     })
         .await.map_err(|e|e.to_string())?
 }
 
-fn start_local_transcription_inner(session_dir: String, profile: String, language_mode: String, project_id: Option<String>, workflow_role: Option<String>, final_profile: Option<String>) -> Result<Value, String> {
+fn start_local_transcription_inner(live_auto: bool, session_dir: String, profile: String, language_mode: String, project_id: Option<String>, workflow_role: Option<String>, final_profile: Option<String>) -> Result<Value, String> {
     let _start_guard = JOB_START_LOCK.lock().map_err(|e| e.to_string())?;
     let selected = profile_for(&profile)?;
     selected.validate_language(&language_mode)?;
     validate_workflow_role(workflow_role.as_deref(), &profile)?;
+    if live_auto && (workflow_role.as_deref() != Some("live-final")
+        || selected.model != "trelis" || language_mode != "hinglish") {
+        return Err("Live Auto must start with a primary Hinglish transcript.".into());
+    }
     validate_final_profile(final_profile.as_deref())?;
     if let Some(final_id) = final_profile.as_deref() { profile_for(final_id)?.validate_language(&language_mode)?; }
     if let Some(id) = &project_id { valid_id(id)?; }
@@ -588,7 +602,23 @@ fn start_local_transcription_inner(session_dir: String, profile: String, languag
     let job_id = uuid::Uuid::new_v4().to_string();
     let dir = job_dir(&job_id)?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    // Snapshot only installed, language-qualified routes. This is separate from
+    // the manual timing policy; the primary Trelis worker owns both tracks.
+    let mut routes = serde_json::Map::new();
+    if live_auto {
+        routes.insert("hinglish".to_owned(), json!(profile));
+        let registry = runtime_registry(&config);
+        for route in profiles::PROFILES.iter().filter(|p| p.model != "trelis") {
+            if !registry_supports_profile(registry.as_ref(), route.id) { continue; }
+            for &code in route.languages {
+                if route.language_available(&config, code) {
+                    routes.insert(code.to_owned(), json!(route.id));
+                }
+            }
+        }
+    }
     let request = json!({"version":1,"job_id":job_id,"session_dir":session.to_string_lossy(),"profile":profile,
+        "live_auto":live_auto,"live_routes":routes,
         "language_mode":language_mode,"project_id":project_id,"workflow_role":workflow_role,"final_profile":final_profile,
         "capture_session_id":capture["session_id"],"created_at":chrono::Utc::now().to_rfc3339()});
     fs::write(dir.join("request.json"),serde_json::to_vec_pretty(&request).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
@@ -617,7 +647,7 @@ fn capture_ready_for_final(session: &Path) -> Result<bool, String> {
 }
 
 fn trelis_live_gpu(config: &Value) -> bool {
-    if cfg!(target_os = "macos") && config["models"]["trelis"]["backend"] == "transformers" {
+    if cfg!(target_os = "macos") && matches!(config["models"]["trelis"]["backend"].as_str(), Some("transformers" | "mlx")) {
         return profile_for("trelis-20").is_ok_and(|profile| profile.supports_live(config));
     }
     config["models"]["trelis"]["backend"] == "openvino" && config["models"]["trelis"]["device"] == "GPU"
@@ -864,7 +894,7 @@ fn stop_meeting_workers_at(root: &Path, mut lease: MeetingDeletionLease, ids: Ha
 }
 
 fn project_request_metadata(status: &mut Value, request: &Value) {
-    for key in ["workflow_role", "capture_session_id", "language_mode", "created_at", "final_profile"] {
+    for key in ["workflow_role", "capture_session_id", "language_mode", "created_at", "final_profile", "live_auto"] {
         status[key] = request[key].clone();
     }
 }

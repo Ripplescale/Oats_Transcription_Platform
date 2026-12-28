@@ -104,9 +104,12 @@ def install_nemotron(assets: Path) -> dict:
     return {lang: entry for lang in multilingual.NEMOTRON_LANGUAGES}
 
 
-def trelis_config(artifact: str) -> dict:
-    # Metal produced repeated punctuation on both float16 and bfloat16 in the
-    # packaged speech tests. Use the native CPU implementation on both Macs.
+def trelis_config(artifact: str, apple_silicon: bool = False) -> dict:
+    if apple_silicon:
+        return {"backend": "mlx", "device": "gpu", "mlx_schedule": "pipeline",
+                "mlx_pair": True, "artifact_path": artifact, "num_beams": 1,
+                "meeting_direct_openvino": False}
+    # Intel Macs use the native CPU implementation for saved recordings.
     return {"backend": "transformers", "device": "cpu", "dtype": "float32",
             "artifact_path": artifact, "threads": min(4, os.cpu_count() or 1),
             "num_beams": 1, "meeting_direct_openvino": False}
@@ -135,7 +138,13 @@ def check_dependencies(english_only: bool = False) -> None:
     import onnxruntime
     import scipy.signal
     import sherpa_onnx
-    if not english_only:
+    if not english_only and platform.machine() == "arm64":
+        import mlx.core as mx
+        import mlx.nn
+        import tokenizers
+        if not mx.metal.is_available():
+            raise RuntimeError("Apple silicon speech setup requires Metal.")
+    elif not english_only:
         import torch
         from transformers import WhisperForConditionalGeneration, WhisperProcessor
 
@@ -187,7 +196,7 @@ def provision(root: Path, include_languages: bool, apple_silicon: bool) -> None:
     models = dict(previous.get("models", {}))
     print("Preparing English, Hindi and Hinglish", flush=True)
     trelis = model_assets.fetch("trelis", lab_root=root / "lab")
-    models["trelis"] = trelis_config(trelis["artifact_path"])
+    models["trelis"] = trelis_config(trelis["artifact_path"], apple_silicon)
     print("Preparing live speech recognition", flush=True)
     assets = root / "lab" / "models"
     models["nemotron"] = {"backend": "sherpa_onnx", "threads": 2,
@@ -237,7 +246,7 @@ def main() -> None:
         if sys.prefix == sys.base_prefix or Path(sys.prefix).parent != root / "runtime":
             parser.error("Speech setup requires its private Python environment.")
         check_dependencies(args.english_only)
-        print("Speech libraries ready for native CPU", flush=True)
+        print("Native speech libraries ready", flush=True)
         if not args.check_dependencies:
             if args.english_only:
                 provision_english(root)

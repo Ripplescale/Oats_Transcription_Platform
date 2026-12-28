@@ -28,6 +28,21 @@ HINDI = [
      "e15385240ea707ea4edfce9db06808efc73658090d132015b8baee99514e2f30",
      "99827044a3e93a7eba797066a27ca715cb2311b6d9441e91b71879b5ab0d5241"),
 ]
+# Google FLEURS Tamil test, same source and licence as the Hindi samples.
+TAMIL = [
+    (1792, "10015420708072669120.wav",
+     "449d0c9516dc1cf0d5082f0ffdb744b858dd0bb67033e2c02a13ea989987b439",
+     "3945fc7445f9840b92ccfdd1f9753a772f88e6d7063d8b376c90aae23211ea6f"),
+    (1891, "10072217146537983584.wav",
+     "b2ec2dd1f835acc101cb09ad16458fea1bbd8132ad208c38b7757e2fd1d40a88",
+     "f91659bea42a27dc19c6b803cfb337c57e7354431630196fc0896503c54c8753"),
+    (1771, "10151944176129497809.wav",
+     "3d82f155f2e3ae24c69809083c36d86da5bba15139a7e0d386607a9d929a92b3",
+     "1822266babadff5a6e21cd785313cb2df4bfb8d9c2ae46898d509a5f07611774"),
+    (1800, "10170056955437280049.wav",
+     "0162731daabe23ed5b3c472b60be0103cbd4febf11800da4122f7bc0c6ecdefa",
+     "02a79883b5b76a36e016112cebb33186947c44b42969b60d8ca09416de0ba83a"),
+]
 
 
 def source(root):
@@ -39,15 +54,13 @@ def source(root):
     print("Checked Trelis revision", path.name, flush=True)
 
 
-def fixtures(root):
+def fixtures(root, live_auto=False):
     import numpy as np
-    import imageio_ffmpeg
     # Keep the original checksums, licensing, decoder and text normalization.
     public = runpy.run_path(str(HERE.parent / "qualify-live-english.py"))
     def digest(data):
         return hashlib.sha256(data).hexdigest()
-    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
-    en, hi = {}, {}
+    en, hi, ta = {}, {}, {}
     read_url = public["read_url"]
 
     def checked(record, data, text):
@@ -62,6 +75,8 @@ def fixtures(root):
             samples = np.frombuffer(data, dtype="<f4", offset=58)
             return text, np.clip(samples, -1, 32767/32768)
         # The four Common Voice MP3s use a fixed-point decoder on every host.
+        import imageio_ffmpeg
+        ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
         pcm = subprocess.run([ffmpeg, "-nostdin", "-loglevel", "error", "-cpuflags", "0",
                               "-protocol_whitelist", "pipe", "-flags", "+bitexact", "-c:a", "mp3",
                               "-i", "pipe:0", "-ac", "1", "-af", "aresample=16000:tsf=s16p",
@@ -69,7 +84,10 @@ def fixtures(root):
                              check=True, timeout=20).stdout
         return text, np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768
 
-    for lang, entries, result in [("en_us", public["FLEURS"], en), ("hi_in", HINDI, hi)]:
+    groups = [("en_us", public["FLEURS"], en), ("hi_in", HINDI, hi)]
+    if live_auto:
+        groups.append(("ta_in", TAMIL, ta))
+    for lang, entries, result in groups:
         url = public["ROOT"].replace("en_us", lang)
         refs = {row[1]: row for row in csv.reader(read_url(url+"test.tsv").decode().splitlines(),
                 delimiter="\t", quoting=csv.QUOTE_NONE) if len(row) >= 4}
@@ -87,6 +105,22 @@ def fixtures(root):
                 result[lang+"/"+key] = checked(entry, archive.extractfile(item).read(), refs[name][3])
                 if not needed:
                     break
+        if needed:
+            raise ValueError("Incomplete FLEURS test set")
+    if live_auto:
+        # Two simultaneous tracks in each section. Change clip order per track.
+        # This is a stress test made from public read speech, not a meeting.
+        for i, track in enumerate(("microphone", "system")):
+            def section(group, seconds):
+                clips = [group[key][1] for key in sorted(group)]
+                data = np.concatenate(clips[i:] + clips[:i])
+                return np.resize(data, 16000 * seconds)
+            pcm = np.concatenate([section(hi, 10), section(en, 10), section(ta, 40),
+                                  section(hi, 20), section(en, 20)])
+            data = np.rint(pcm * 32768).astype("<i2").tobytes()
+            (root / f"live-auto-{track}.pcm").write_bytes(data)
+            print("Live Auto test PCM", track, len(data) / 32000, digest(data))
+        return
     query = urlencode({"dataset": public["INDIAN"], "config": "default", "split": "train"})
     rows = json.loads(read_url(public["VIEWER"]+query, 4_000_000))["rows"]
     by_id = {row["row_idx"]: row["row"] for row in rows}
@@ -146,4 +180,5 @@ def convert(root):
 if __name__ == "__main__":
     base = Path(os.environ["RUNNER_TEMP"]) / "trelis-probe"
     base.mkdir(exist_ok=True)
-    {"source": source, "fixtures": fixtures, "convert": convert}[sys.argv[1]](base)
+    {"source": source, "fixtures": fixtures, "convert": convert,
+     "live-auto": lambda root: fixtures(root, live_auto=True)}[sys.argv[1]](base)

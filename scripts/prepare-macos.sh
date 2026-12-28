@@ -20,6 +20,15 @@ if [[ "${1:-}" != --check ]]; then
   for file in setup_macos.py macos-py312.lock.txt model_assets.py install_local_worker.py provision_local_asr.py; do
     cp "stt_lab/tools/$file" "$dest/stt_lab/tools/"
   done
+  if [[ "$arch" == aarch64 ]]; then
+    # Reuse the tested Metal environment plus the same two multilingual
+    # wheels as Intel. The installer checks all hashes and runs pip check.
+    {
+      cat scripts/trelis_native/macos-py312.lock.txt
+      printf '\n'
+      grep '^sherpa-onnx' stt_lab/tools/macos-py312.lock.txt
+    } > "$dest/stt_lab/tools/macos-py312.lock.txt"
+  fi
   exit 0
 fi
 # Validate the exact payload, including wheel availability for this architecture.

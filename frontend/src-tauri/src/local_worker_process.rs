@@ -28,6 +28,9 @@ impl WorkerProcess {
     pub(super) fn keep_startup_directory(&mut self, directory: tempfile::TempDir) {
         self.startup_directory = Some(directory);
     }
+    pub(super) fn take_pipes(&mut self) -> io::Result<(std::process::ChildStdin, std::process::ChildStdout)> {
+        self.child.stdin.take().zip(self.child.stdout.take()).ok_or_else(|| io::Error::other("Worker pipes unavailable"))
+    }
     pub(super) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         let result = self.child.try_wait()?;
         // A CLI descendant must not keep running after the owned Python exits.

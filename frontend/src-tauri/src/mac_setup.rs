@@ -28,6 +28,10 @@ pub(crate) fn mac_setup_status(window: tauri::WebviewWindow) -> Result<Option<St
     let state = INSTALL.lock().map_err(|e| e.to_string())?.clone();
     let profiles = crate::local_transcription::get_local_stt_profiles()?;
     let available = |model: &str| profiles.iter().any(|p| p["model"] == model && p["available"] == true);
+    let native_live = profiles.iter().any(|p| p["id"] == "trelis-auto" && p["available"] == true
+        && p["backend"] == "mlx" && p["live_replay_supported"] == true
+        && p["available_language_modes"].as_array().is_some_and(|langs|
+            ["english", "hindi", "hinglish"].iter().all(|lang| langs.iter().any(|item| item == *lang))));
     let english = profiles.iter().any(|p| p["id"] == "nemotron-20" && p["preview_english"] == true
         && p["streaming_language_modes"].as_array().is_some_and(|langs| langs.iter().any(|lang| lang == "english")));
     let can_install_english = !crate::local_workspace::data_root()?.join("runtime.json").exists()
@@ -38,9 +42,9 @@ pub(crate) fn mac_setup_status(window: tauri::WebviewWindow) -> Result<Option<St
         running: state.0,
         english_ready: english,
         can_install_english,
-        ready: available("trelis") && profiles.iter().any(|p| p["id"] == "nemotron-20"
+        ready: native_live || (available("trelis") && profiles.iter().any(|p| p["id"] == "nemotron-20"
             && (option_env!("NEXT_PUBLIC_OATS_LIVE_PREVIEW") != Some("1") || p["preview_english"] == true)
-            && p["streaming_language_modes"].as_array().is_some_and(|langs| langs.iter().any(|lang| lang == "english"))),
+            && p["streaming_language_modes"].as_array().is_some_and(|langs| langs.iter().any(|lang| lang == "english")))),
         multilingual: available("nemotron") && available("indicconformer"),
         error: state.1,
     }))

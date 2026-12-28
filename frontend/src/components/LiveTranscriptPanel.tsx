@@ -88,8 +88,8 @@ export function LiveTranscriptPanel() {
   const fastEnglish = run?.preferences.streaming && run.preferences.languageMode === 'english'
     && state.profiles?.some(item => item.id === profile && item.preview_english);
   const model = (run?.job?.live_engine === 'zipformer' || fastEnglish) ? 'Zipformer'
-    : localModelName(profile) ?? 'The local model';
-  const windows = (run?.preferences.streaming || run?.job?.stream_id) ? 'one-second updates' : model === 'Trelis' ? trelisWindowDescription(trelisRunProfile(profile))
+    : localModelName(run?.job?.live_profile ?? profile) ?? 'The local model';
+  const windows = (run?.preferences.streaming || run?.job?.stream_id) ? 'one-second updates' : model === 'Trelis' || run?.job?.live_auto ? trelisWindowDescription(trelisRunProfile(profile))
     : `${profileChunkSeconds(profile) || 20}-second windows`;
   const caption = isFallback ? 'Apex fallback · separate version · Roman Hinglish' : isLegacyDraft ? 'Apex live draft · Trelis final after the call' : `${model} · ${windows} plus processing`;
   const failureMessage = `Transcription needs attention. ${isRecording ? 'Your recording continues independently.' : 'Your saved audio is kept.'} Open Recording options to retry.`;

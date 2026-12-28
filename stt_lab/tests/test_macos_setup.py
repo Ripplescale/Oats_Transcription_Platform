@@ -94,7 +94,11 @@ class MacSetupTests(unittest.TestCase):
             config = read_json(self.root / "runtime.json")
             self.assertTrue(Path(config["worker_script"]).is_file())
             self.assertTrue(Path(config["registry_path"]).is_file())
-            self.assertEqual(config["models"]["trelis"]["device"], "cpu")
+            self.assertEqual(config["models"]["trelis"]["device"], "gpu")
+            self.assertEqual(config["models"]["trelis"]["backend"], "mlx")
+            self.assertTrue(config["models"]["trelis"]["mlx_pair"])
+            self.assertEqual(config["models"]["trelis"]["mlx_schedule"], "pipeline")
+            self.assertTrue((Path(config["worker_script"]).parent / "sttbench/live_auto.py").is_file())
             self.assertTrue(config["models"]["trelis"]["mac_live_ready"])
             self.assertFalse(config["network_inference"])
             self.assertEqual([call.args[0]["id"] for call in run.call_args_list], ["trelis", "nemotron"])
@@ -114,6 +118,17 @@ class MacSetupTests(unittest.TestCase):
             setup.provision(self.root, False, False)
             self.assertFalse(read_json(self.root / "runtime.json")["models"]["trelis"]["mac_live_ready"])
             self.assertEqual(read_json(next((self.root / "runtime").glob("previous-*.json"))), config)
+
+    def test_clean_mac_installs_indic_languages_without_a_benchmark_folder(self):
+        models = setup.multilingual
+        tree = {f"{code}/model.int8.onnx": {} for code in models.INDIC_LANGUAGES}
+        tree["tokens.txt"] = {}
+        with patch.object(models, "hf_tree", return_value=tree), \
+             patch.object(models, "stage_file", return_value="verified") as stage:
+            result = models.stage_indic(None, self.root)
+        self.assertIn("ta", result)
+        self.assertEqual(stage.call_count, 1 + len(models.INDIC_LANGUAGES))
+        self.assertTrue(all(call.kwargs["seed"] is None for call in stage.call_args_list))
 
     def test_multilingual_smoke_checks_each_installed_family(self):
         config = {"registry_path": str(setup.TOOLS.parent / "models.json"),

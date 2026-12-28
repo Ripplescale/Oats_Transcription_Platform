@@ -97,9 +97,13 @@ impl Profile {
         let model = &config["models"][self.model];
         match self.model {
             "nemotron" => true,
-            "trelis" if cfg!(target_os = "macos") && model["backend"] == "transformers" =>
-                cfg!(target_arch = "aarch64") && model["device"] == "cpu" && model["dtype"] == "float32" &&
-                model["mac_live_ready"] == true,
+            "trelis" if cfg!(target_os = "macos") && matches!(model["backend"].as_str(), Some("transformers" | "mlx")) =>
+                cfg!(target_arch = "aarch64") && model["mac_live_ready"] == true && match model["backend"].as_str() {
+                    Some("transformers") => model["device"] == "cpu" && model["dtype"] == "float32",
+                    Some("mlx") => model["device"] == "gpu" && model["mlx_schedule"] == "pipeline"
+                        && model["mlx_pair"] == true,
+                    _ => false,
+                },
             "trelis" => model["backend"] == "openvino" && model["device"] == "GPU" &&
                 model["export_path"].as_str().is_some_and(|p| Path::new(p).join("conversion-provenance.json").is_file()),
             _ => false,
@@ -150,6 +154,15 @@ mod tests {
         config["models"]["trelis"]["dtype"] = "bfloat16".into();
         config["models"]["trelis"]["device"] = "mps".into();
         assert!(!profile.supports_live(&config));
+        config["models"]["trelis"] = json!({"backend":"mlx","device":"gpu","mlx_schedule":"pipeline","mlx_pair":true});
+        assert!(!profile.supports_live(&config));
+        config["models"]["trelis"]["mac_live_ready"] = true.into();
+        assert_eq!(profile.supports_live(&config), cfg!(target_arch = "aarch64"));
+        for (key, value) in [("mlx_pair", json!(false)), ("mlx_schedule", json!("serial")), ("device", json!("cpu"))] {
+            let mut changed = config.clone();
+            changed["models"]["trelis"][key] = value;
+            assert!(!profile.supports_live(&changed));
+        }
     }
 
     #[test]

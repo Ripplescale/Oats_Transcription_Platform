@@ -4,7 +4,7 @@ import { useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { useLocalWorkflow } from '@/contexts/LocalWorkflowContext';
 import { isLocalLanguageMode, LOCAL_TRANSCRIPTION_LANGUAGES, localModelName, type LocalLanguageMode } from '@/lib/local-transcription-languages';
-import type { WorkflowRun } from '@/lib/local-transcription-workflow';
+import { isTerminalJob, type WorkflowRun } from '@/lib/local-transcription-workflow';
 
 export function RecordingLanguageStatus({ run }: { run: WorkflowRun }) {
   const { workflow } = useLocalWorkflow();
@@ -13,6 +13,18 @@ export function RecordingLanguageStatus({ run }: { run: WorkflowRun }) {
   const [error, setError] = useState('');
   const detection = run.languageDetection;
   if (!detection || run.needsRecovery) return null;
+  if (detection.state === 'background') {
+    const job = run.job;
+    const language = job?.live_language ?? 'hinglish';
+    const name = localModelName(job?.live_profile ?? run.preferences.profile);
+    if (!run.recording && job && isTerminalJob(job.state) && !job.live_auto_error) return null;
+    return <div role="status">
+      <p>Auto · {LOCAL_TRANSCRIPTION_LANGUAGES[language]} · {name}</p>
+      {job?.phase === 'switching_language' ? <p>Updating the draft from the start of the language change…</p>
+        : detection.status === 'unavailable' ? <p>Language checks unavailable. Continuing with {name}.</p> : null}
+      {job?.live_auto_error && <p className="text-amber-800">{job.live_auto_error}</p>}
+    </div>;
+  }
   if (detection.state === 'detecting') return <p role="status">Detecting the recording language…</p>;
   if (detection.state !== 'unresolved') return <p role="status">
     {LOCAL_TRANSCRIPTION_LANGUAGES[detection.language]} {detection.state === 'detected' ? 'detected' : 'selected'} · {localModelName(run.preferences.profile)}

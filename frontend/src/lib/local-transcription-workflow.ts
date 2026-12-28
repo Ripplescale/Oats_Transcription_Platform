@@ -9,17 +9,23 @@ export type WorkflowRole = 'live-draft' | 'final' | 'live-final' | 'fallback';
 export type LocalProfileId = ActiveLocalProfile | 'apex-20';
 export interface LocalProfile { id: string; model: string; chunk_seconds: number; available: boolean; reason?: string; live_qualified: boolean; recommended_timing?: LocalPreferences['timing']; live_replay_supported?: boolean; language_modes?: string[]; available_language_modes?: string[]; preview_english?: boolean; streaming_language_modes?: string[] }
 export interface LocalSegment extends TranscriptSegmentMetadata { provisional?: boolean; id: string; text: string; source_track: string; start_seconds?: number; end_seconds?: number; recognition_original?: { text?: string } }
-export interface LocalJob { job_id: string; stream_id?: string; live_engine?: string; live_speaker_error?: string; session_dir: string; profile: string; final_profile?: TrelisRunProfileId; state: string; phase?: string; workflow_role?: WorkflowRole; capture_session_id?: string; language_mode?: string; processed_audio_seconds?: number; available_audio_seconds?: number; backlog_seconds?: number; segments?: LocalSegment[]; live_partials?: LocalSegment[]; segments_revision?: number; superseded_segments?: TranscriptArchivedSegment[]; error?: string }
+export interface LocalJob {
+  live_auto?: boolean; live_language?: LocalLanguageMode; live_profile?: ActiveLocalProfile; live_auto_error?: string;
+  job_id: string; stream_id?: string; live_engine?: string; live_speaker_error?: string; session_dir: string; profile: string; final_profile?: TrelisRunProfileId; state: string; phase?: string; workflow_role?: WorkflowRole; capture_session_id?: string; language_mode?: string; processed_audio_seconds?: number; available_audio_seconds?: number; backlog_seconds?: number; segments?: LocalSegment[]; live_partials?: LocalSegment[]; segments_revision?: number; superseded_segments?: TranscriptArchivedSegment[]; error?: string }
 export interface LocalPreferences { streaming?: boolean; profile: LocalProfileId; languageMode: LocalLanguageMode; timing: 'after-recording' | 'during-recording'; trelisChunkProfile?: TrelisProfileId; detectLanguage?: boolean }
 export interface SpeakerJob { job_id: string; state: string; error?: string; result?: unknown }
 export interface CaptureSession { session_id: string; session_dir: string }
 type LanguageDetection =
+  | { state: 'background'; status?: BackgroundLanguageResult['state']; finished?: boolean }
   | { state: 'detecting' }
   | { state: 'unresolved'; reason: string; suggestedLanguage?: LocalLanguageMode }
   | { state: 'detected' | 'manual'; language: LocalLanguageMode };
 type LanguageDetectionResult =
   | { state: 'detected'; language: string }
   | { state: 'unresolved'; reason: string };
+type BackgroundLanguageResult = {
+  state: 'warming' | 'monitoring' | 'suggested' | 'unavailable' | 'stopped';
+};
 const LANGUAGE_DETECTION_REASONS: Readonly<Record<string, string>> = {
   insufficient_speech: 'There was too little clear speech to detect the language.',
   low_confidence: 'Oats could not confidently detect the language.',
@@ -119,11 +125,38 @@ export class LocalWorkflow {
   private profilesConfigured = false;
   private profileProbe?: Promise<void>;
   private detecting = new Set<string>();
+  private backgroundEnabled = false;
+  private backgroundReady = false;
+  private backgroundConfiguration = Promise.resolve();
   constructor(private dependencies: Dependencies, previous?: Partial<WorkflowState>) {
     this.state = { preferences: readPreferences(previous?.preferences), runs: Array.isArray(previous?.runs) ? previous.runs : [], currentSession: previous?.currentSession };
   }
-  private changed() { this.state = { ...this.state, runs: [...this.state.runs] }; this.dependencies.changed(this.state); }
+  private changed() {
+    this.state = { ...this.state, runs: [...this.state.runs] };
+    const enabled = this.supportsLiveAuto() || this.state.runs.some(run =>
+      run.languageDetection?.state === 'background' && !run.languageDetection.finished && !run.needsRecovery);
+    if (enabled !== this.backgroundEnabled) {
+      this.backgroundEnabled = enabled;
+      this.backgroundConfiguration = this.backgroundConfiguration.then(async () => {
+        if (this.backgroundEnabled !== enabled) return;
+        this.backgroundReady = false;
+        try {
+          if (enabled && !await this.dependencies.invoke<boolean>('get_local_language_detection_ready')) return;
+          await this.dependencies.invoke('configure_background_language_detection', { enabled });
+          this.backgroundReady = enabled;
+        } catch { /* New calls can still use the single-language detector. */ }
+      });
+    }
+    this.dependencies.changed(this.state);
+  }
   setPreferences(preferences: LocalPreferences) { this.state.preferences = readPreferences(preferences); this.changed(); }
+  languageDetectorInstalled() {
+    // A saved Auto preference can precede installation or repair of AmberNet.
+    if (!this.backgroundReady && this.backgroundEnabled) {
+      this.backgroundEnabled = false;
+      this.changed();
+    }
+  }
   configureProfiles(profiles: LocalProfile[]) {
     this.state.profiles = profiles.filter(profile => localActiveProfile(profile.id));
     this.state.profileError = undefined;
@@ -145,14 +178,24 @@ export class LocalWorkflow {
     return this.profileProbe;
   }
   nextRecordingPreferences(): LocalPreferences {
-    return this.recordingPreferences(this.state.preferences);
+    const preferences = this.state.preferences;
+    return this.recordingPreferences(preferences.detectLanguage
+      ? readPreferences({ ...preferences, profile: preferences.trelisChunkProfile, languageMode: 'hinglish' })
+      : preferences);
+  }
+  supportsLiveAuto(): boolean {
+    if (!this.state.preferences.detectLanguage || this.state.profileError) return false;
+    const preferences = this.nextRecordingPreferences();
+    const profile = this.state.profiles?.find(item => item.id === preferences.profile);
+    return localModelName(preferences.profile) === 'Trelis' && profile?.recommended_timing === 'during-recording'
+      && localProfileAvailable(profile, 'hinglish');
   }
   private recordingPreferences(preferences: LocalPreferences): LocalPreferences {
     const { profiles, profileError } = this.state;
     const { profile, languageMode } = preferences;
     // Preserve fixed windows for saved versions and for historical jobs.
     const streaming = profiles?.find(item => item.id === 'nemotron-20');
-    if (streaming?.available && streaming.streaming_language_modes?.includes(languageMode)
+    if (!preferences.detectLanguage && streaming?.available && streaming.streaming_language_modes?.includes(languageMode)
       && streaming.live_replay_supported && streaming.recommended_timing === 'during-recording') {
       return { ...preferences, profile: 'nemotron-20', streaming: true, timing: 'during-recording' };
     }
@@ -194,9 +237,30 @@ export class LocalWorkflow {
   }
   private detectRecordingLanguage(run: WorkflowRun) {
     const key = pathKey(run.capture.session_dir);
-    if (run.languageDetection?.state !== 'detecting' || run.job || run.needsRecovery || !run.meetingId || this.detecting.has(key)) return;
+    if (run.needsRecovery || !run.meetingId || this.detecting.has(key)) return;
+    const detection = run.languageDetection;
+    const background = detection?.state === 'background' && !detection.finished && (run.recording || run.captureEnded);
+    if (!background && (detection?.state !== 'detecting' || run.job)) return;
     this.detecting.add(key);
-    void this.resolveRecordingLanguage(run).finally(() => this.detecting.delete(key));
+    const check = background ? this.checkBackgroundLanguage(run) : this.resolveRecordingLanguage(run);
+    void check.finally(() => this.detecting.delete(key));
+  }
+  private async checkBackgroundLanguage(run: WorkflowRun) {
+    let result: BackgroundLanguageResult;
+    try {
+      await this.backgroundConfiguration;
+      result = await this.dependencies.invoke('get_background_language_detection', { sessionDir: run.capture.session_dir });
+    } catch {
+      result = { state: 'unavailable' };
+    }
+    await this.serialize(run.capture.session_id, async () => {
+      const existing = run.languageDetection;
+      if (this.deleting || !this.state.runs.includes(run) || run.needsRecovery || existing?.state !== 'background' || existing.finished) return;
+      const finished = run.captureEnded === true && (result.state === 'stopped' || result.state === 'unavailable');
+      if (existing.status === result.state && !!existing.finished === finished) return;
+      run.languageDetection = { state: 'background', status: result.state, finished };
+      this.changed();
+    });
   }
   private async resolveRecordingLanguage(run: WorkflowRun) {
     await this.prepareProfiles();
@@ -254,7 +318,9 @@ export class LocalWorkflow {
       } : this.nextRecordingPreferences();
       const role = localModelName(preferences.profile) === 'Trelis' || preferences.timing === 'during-recording' ? 'live-final' : 'final';
       run = { capture, role, primary: true, recording, captureEnded: !recording, preferences,
-        ...(preferences.detectLanguage ? { languageDetection: { state: 'detecting' } } : {}),
+        ...(preferences.detectLanguage ? { languageDetection: {
+          state: recording && this.supportsLiveAuto() && this.backgroundReady ? 'background' : 'detecting',
+        } } : {}),
         meetingId: fallback?.meetingId, pausedByUser: !!fallback, fallbackRequested: !!fallback };
       this.state.runs.push(run);
     }
@@ -287,6 +353,7 @@ export class LocalWorkflow {
   }
   async captureStarted(capture: CaptureSession) {
     await this.prepareProfiles();
+    if (this.supportsLiveAuto()) await this.backgroundConfiguration;
     await this.serialize(capture.session_id, async () => {
       const legacy = this.legacy(capture);
       if (legacy) {
@@ -418,6 +485,10 @@ export class LocalWorkflow {
     try {
       const args: Record<string, unknown> = { sessionDir: run.capture.session_dir, profile: run.preferences.profile, languageMode: run.preferences.languageMode, projectId: null };
       if (run.role) args.workflowRole = run.role;
+      if (run.primary && run.role === 'live-final' && run.preferences.timing === 'during-recording'
+          && run.languageDetection?.state === 'background' && run.preferences.languageMode === 'hinglish') {
+        args.liveAuto = true;
+      }
       if (run.finalProfile) args.finalProfile = run.finalProfile;
       const job = await this.dependencies.invoke<LocalJob>('start_local_transcription', args);
       // A duplicated start can attach to an existing fixed-window job.
@@ -513,6 +584,7 @@ export class LocalWorkflow {
       if (!role && primary) legacyPrimary = true;
       this.state.runs.push({ capture, meetingId: base.meeting_id, role, primary,
         recording: !!role || primary, captureEnded: role ? false : undefined,
+        ...(job.live_auto && primary ? { languageDetection: { state: 'background' as const } } : {}),
         preferences: jobPreferences(job, this.state.preferences.languageMode), finalProfile: job.final_profile, job });
     }
     if (matching.some(job => job.workflow_role === 'fallback')) {

@@ -8,13 +8,14 @@ use sha2::{Digest, Sha256};
 pub(crate) static CALLHOME_MODEL: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 const FILES: &[(&str, &[u8])] = &[
-    ("worker.py", b"import runpy\nrunpy.run_module('sttbench.local_worker', run_name='__main__')\n"),
+    ("worker.py", b"import runpy\nrunpy.run_module('sttbench.local_worker', run_name='__main__', alter_sys=True)\n"),
     ("models.json", include_bytes!("../../../stt_lab/models.json")),
     ("sttbench/__init__.py", include_bytes!("../../../stt_lab/sttbench/__init__.py")),
     ("sttbench/__main__.py", include_bytes!("../../../stt_lab/sttbench/__main__.py")),
     ("sttbench/cli.py", include_bytes!("../../../stt_lab/sttbench/cli.py")),
     ("sttbench/execution.py", include_bytes!("../../../stt_lab/sttbench/execution.py")),
     ("sttbench/local_worker.py", include_bytes!("../../../stt_lab/sttbench/local_worker.py")),
+    ("sttbench/live_auto.py", include_bytes!("../../../stt_lab/sttbench/live_auto.py")),
     ("sttbench/live_stream.py", include_bytes!("../../../stt_lab/sttbench/live_stream.py")),
     ("sttbench/live_english.py", include_bytes!("../../../stt_lab/sttbench/live_english.py")),
     ("sttbench/live_speakers.py", include_bytes!("../../../stt_lab/sttbench/live_speakers.py")),
@@ -32,6 +33,7 @@ const FILES: &[(&str, &[u8])] = &[
     ("sttbench/runtime/__init__.py", include_bytes!("../../../stt_lab/sttbench/runtime/__init__.py")),
     ("sttbench/runtime/api.py", include_bytes!("../../../stt_lab/sttbench/runtime/api.py")),
     ("sttbench/runtime/sherpa.py", include_bytes!("../../../stt_lab/sttbench/runtime/sherpa.py")),
+    ("sttbench/runtime/trelis_mlx.py", include_bytes!("../../../stt_lab/sttbench/runtime/trelis_mlx.py")),
     ("sttbench/runtime/assets.py", include_bytes!("../../../stt_lab/sttbench/runtime/assets.py")),
     ("sttbench/runtime/direct_openvino.py", include_bytes!("../../../stt_lab/sttbench/runtime/direct_openvino.py")),
     ("sttbench/runtime/direct_openvino_assets.py", include_bytes!("../../../stt_lab/sttbench/runtime/direct_openvino_assets.py")),

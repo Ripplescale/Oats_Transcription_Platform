@@ -42,6 +42,9 @@ mod bundled_asr_runtime;
 #[cfg(test)]
 #[path = "../../src/local_transcription/language_detection/decision.rs"]
 mod language_decision;
+#[cfg(test)]
+#[path = "../../src/local_transcription/language_detection/observation.rs"]
+mod background_observation;
 
 #[cfg(test)]
 #[path = "../../src/dictation/engine.rs"]

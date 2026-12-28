@@ -133,7 +133,7 @@ def stage_indic(benchmark, assets):
     seed = benchmark / "assets/models/indicconformer" if benchmark is not None else None
     base = f"{INDIC_BASE}/resolve/{INDIC_REVISION}"
     tokens = stage_file(target / "tokens.txt", lambda path: hf_file_matches(path, tree["tokens.txt"]),
-                        seed=seed / "tokens.txt", url=f"{base}/tokens.txt")
+                        seed=seed / "tokens.txt" if seed else None, url=f"{base}/tokens.txt")
     languages = {}
     for language, name in model_names.items():
         digest = stage_file(target / name, lambda path: hf_file_matches(path, tree[name]),
