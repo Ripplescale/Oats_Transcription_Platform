@@ -1,16 +1,18 @@
-# Oats for Mac 0.9.4 preview
+# Oats for Mac preview
 
 Use an Apple silicon Mac (M1 or newer) with macOS 15 or later. Check **Apple menu → About This Mac → Chip**. The disk image below is for Apple silicon only.
 
-## Install the 0.9.4 preview
+## Install the latest preview
 
-1. Download [Oats-arm64.dmg](https://github.com/Ripplescale/Oats_Transcription_Platform/releases/download/v0.9.4/Oats-arm64.dmg). No GitHub account is required. If you have an earlier preview, finish any recordings and quit Oats first.
+1. Download [Oats-arm64.dmg](https://github.com/Ripplescale/Oats_Transcription_Platform/releases/latest/download/Oats-arm64.dmg). No GitHub account is required. If you have an earlier preview, finish any recordings and quit Oats first.
 2. Open the disk image, drag **oats** to **Applications**, then eject the disk image. Start Oats from Applications.
 3. In **Settings → Transcription**, choose **Download full speech setup**. Leave about 10 GB free, or 14 GB with the extra languages for Tamil. Keep Oats open until setup finishes. It includes its own Python environment.
 
 This preview is ad hoc signed and lacks Apple Developer ID signing and notarization. macOS or workplace policy may block the app or its login helper. Keep system protections enabled.
 
-For an optional integrity check, download [MAC-SHA256SUMS.txt](https://github.com/Ripplescale/Oats_Transcription_Platform/releases/download/v0.9.4/MAC-SHA256SUMS.txt) into the same folder as the disk image. Run `shasum -a 256 -c MAC-SHA256SUMS.txt` in that folder. The [Mac build source](https://github.com/Ripplescale/Oats_Transcription_Platform/tree/cfafa4361182b131cb5c316e6f22ff6c4e87b467) is tracked separately from the Windows source.
+For an optional integrity check, download [MAC-SHA256SUMS.txt](https://github.com/Ripplescale/Oats_Transcription_Platform/releases/latest/download/MAC-SHA256SUMS.txt) into the same folder as the disk image. Run `shasum -a 256 -c MAC-SHA256SUMS.txt` in that folder. [MAC-SOURCE-COMMIT.txt](https://github.com/Ripplescale/Oats_Transcription_Platform/releases/latest/download/MAC-SOURCE-COMMIT.txt) identifies the source used to build the image.
+
+To update an existing Mac installation, repeat the steps above with the latest disk image. Oats keeps your notes, recordings and speech setup in your data folder. The in-app updater currently runs on Windows.
 
 ## Switch between Hinglish and Tamil during a call
 
@@ -77,4 +79,4 @@ cd frontend
 NEXT_PUBLIC_OATS_MAC=1 NEXT_PUBLIC_OATS_LIVE_PREVIEW=1 pnpm exec tauri build --bundles app,dmg -- --locked
 ```
 
-The app is under `target/release/bundle/macos` and its disk image is under `target/release/bundle/dmg` at the repository root. The workflow uploads checksummed test artifacts only. It never publishes a release or changes the Windows update feed.
+The app is under `target/release/bundle/macos` and its disk image is under `target/release/bundle/dmg` at the repository root. Standalone preview runs upload test artifacts. The [stable release workflow](UPDATES.md) publishes the verified Apple silicon image alongside Windows.

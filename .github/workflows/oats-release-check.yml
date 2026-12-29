@@ -1,0 +1,33 @@
+name: Check Windows and Mac release packaging
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/oats-release-check.yml'
+      - '.github/workflows/oats-windows-release.yml'
+      - '.github/workflows/oats-macos.yml'
+      - '.github/actions/receive-mac/**'
+      - 'scripts/mac-release*.cjs'
+      - 'scripts/verify-macos.sh'
+permissions:
+  contents: read
+jobs:
+  mac:
+    uses: ./.github/workflows/oats-macos.yml
+    with:
+      for_release: true
+  verify-handoff:
+    needs: mac
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22.22.3'
+      - uses: ./.github/actions/receive-mac
+        with:
+          digest: ${{ needs.mac.outputs.dmg_sha256 }}
+      - run: node --test scripts/mac-release.test.cjs scripts/windows-update-feed.test.cjs

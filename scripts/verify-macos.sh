@@ -12,6 +12,11 @@ hdiutil detach "$stage/volume"
 app="$stage/oats.app"
 codesign --verify --deep --strict "$app"
 plist="$app/Contents/Info.plist"
+if [[ -n "${OATS_EXPECTED_MAC_VERSION:-}" ]]; then
+  built=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$plist")
+  echo "Mounted Mac application version $built, expected $OATS_EXPECTED_MAC_VERSION"
+  test "$built" = "$OATS_EXPECTED_MAC_VERSION"
+fi
 exe=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$plist")
 for key in NSMicrophoneUsageDescription NSAudioCaptureUsageDescription; do
   /usr/libexec/PlistBuddy -c "Print :$key" "$plist"
