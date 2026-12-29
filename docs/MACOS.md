@@ -14,7 +14,7 @@ For an optional integrity check, download [MAC-SHA256SUMS.txt](https://github.co
 
 ## Update Oats
 
-**On 0.9.4 or earlier?** Once the first release with Mac updates is available, follow steps 1 and 2 above one more time. Choose **Replace** when prompted. You can keep your existing speech setup, notes and recordings.
+**On 0.9.4 or earlier?** Install 0.9.5 or newer by following steps 1 and 2 above one more time. Choose **Replace** when prompted. You can keep your existing speech setup, notes and recordings.
 
 After that, start Oats from **Applications**. Oats automatically checks for updates when it opens and periodically while it runs. You can also use **About → Check for updates**.
 
