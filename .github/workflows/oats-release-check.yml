@@ -8,6 +8,10 @@ on:
       - '.github/workflows/oats-macos.yml'
       - '.github/actions/receive-mac/**'
       - 'scripts/mac-release*.cjs'
+      - 'scripts/sign-mac-update.ps1'
+      - 'scripts/windows-update-feed*.cjs'
+      - 'frontend/src-tauri/src/updates.rs'
+      - 'frontend/src-tauri/src/updates/**'
       - 'scripts/verify-macos.sh'
 permissions:
   contents: read
@@ -29,5 +33,24 @@ jobs:
           node-version: '22.22.3'
       - uses: ./.github/actions/receive-mac
         with:
-          digest: ${{ needs.mac.outputs.dmg_sha256 }}
+          digest: ${{ needs.mac.outputs.package_sha256 }}
       - run: node --test scripts/mac-release.test.cjs scripts/windows-update-feed.test.cjs
+      - name: Sign the received archive with a disposable test key and check the feed
+        shell: pwsh
+        env:
+          OATS_MAC_DIGEST: ${{ needs.mac.outputs.package_sha256 }}
+        run: |
+          npm install --global pnpm@9.15.9 --ignore-scripts --no-audit --no-fund
+          pnpm --dir frontend install --frozen-lockfile --ignore-scripts
+          if ($LASTEXITCODE) { throw 'Could not install the locked signer.' }
+          $cli = 'frontend/node_modules/@tauri-apps/cli/tauri.js'
+          $env:OATS_RELEASE_VERSION = (Get-Content frontend/package.json -Raw | ConvertFrom-Json).version
+          $env:OATS_RELEASE_NOTES = 'docs/MACOS.md'
+          $env:TAURI_SIGNING_PRIVATE_KEY_PATH = Join-Path $env:RUNNER_TEMP 'disposable.key'
+          $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = [guid]::NewGuid().ToString()
+          $env:OATS_RELEASE_KEY_PATH = "$env:TAURI_SIGNING_PRIVATE_KEY_PATH.pub"
+          node $cli signer generate --ci -p $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD -w $env:TAURI_SIGNING_PRIVATE_KEY_PATH *> $null
+          if ($LASTEXITCODE) { throw 'Could not create the disposable key.' }
+          ./scripts/sign-mac-update.ps1 -Cli $cli
+          node scripts/mac-release.cjs final "$env:RUNNER_TEMP/oats-mac"
+          if ($LASTEXITCODE) { throw 'Invalid Mac update feed.' }

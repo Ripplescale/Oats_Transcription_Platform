@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const { createHash } = require('node:crypto');
-const { checkVersion, verify } = require('./mac-release.cjs');
+const { checkVersion, verify, ARCHIVE } = require('./mac-release.cjs');
 
 function scratch(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oats-release-'));
@@ -43,15 +43,20 @@ test('Windows accepts only the exact image produced by the Mac job', t => {
   const write = (name, value) => fs.writeFileSync(path.join(dir, name), value);
   const image = 'Oats-arm64.dmg';
   const checksum = content => createHash('sha256').update(content).digest('hex');
+  const archive = Buffer.from([31, 139, 8, 1]);
   const prepare = content => {
     write(image, content);
-    write('MAC-SHA256SUMS.txt', checksum(content) + '  ' + image + '\n');
+    write(ARCHIVE, archive);
+    write('MAC-SHA256SUMS.txt', checksum(content) + '  ' + image + '\n' + checksum(archive) + '  ' + ARCHIVE + '\n');
   };
   assert.throws(() => verify(dir, commit), /Unexpected Mac assets/);
   write('MAC-SOURCE-COMMIT.txt', commit + '\n');
   prepare('sample image');
   const digest = verify(dir, commit);
-  assert.equal(verify(dir, commit, digest), checksum('sample image'));
+  assert.equal(verify(dir, commit, digest), digest);
+  write(ARCHIVE, Buffer.from([31, 139, 8, 2]));
+  assert.throws(() => verify(dir, commit, digest), /checksum/);
+  write(ARCHIVE, archive);
   assert.throws(() => verify(dir, 'b'.repeat(40), digest), /source commit/);
   write(image, 'changed');
   assert.throws(() => verify(dir, commit, digest), /checksum/);

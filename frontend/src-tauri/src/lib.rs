@@ -501,6 +501,7 @@ fn trelis_startup_preference(window: &tauri::WebviewWindow, change: Option<bool>
             return Err("Install the full Apple silicon speech setup before enabling Trelis at sign-in.".into());
         }
         let status = if let Some(enabled) = change {
+            let _update = updates::start_lease()?;
             let _guard = local_transcription::mac_trelis::startup_change()?;
             if local_transcription::update_work_active()? || dictation::is_busy()
                 || audio::recording_commands::capture_in_progress() {

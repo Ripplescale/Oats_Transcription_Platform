@@ -36,6 +36,7 @@ export function UpdateDialog({ open, onOpenChange, updateInfo: info, checkError,
   const description = info?.state === 'unconfigured' ? 'In-app updates are not configured in this build.'
     : info?.state === 'checking' ? 'Checking GitHub for a newer release…'
     : info?.state === 'idle' ? 'Check for a newer published version of oats.'
+    : downloaded && info?.mac_restart ? 'Your download is verified. Oats will reopen automatically after installation.'
     : downloaded ? 'Your download is verified. Install when you are ready to close oats.'
     : info?.version ? 'Version ' + info.version + ' is available.' : 'Check for a newer published version of oats.';
   return <Dialog open={open} modal onOpenChange={value => { if (!busy && !acting.current) onOpenChange(value); }}>

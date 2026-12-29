@@ -58,6 +58,7 @@ pub(crate) fn mac_setup_status(window: tauri::WebviewWindow) -> Result<Option<St
 pub(crate) async fn install_mac_speech(window: tauri::WebviewWindow, multilingual: bool,
                                       english_only: Option<bool>) -> Result<(), String> {
     check_window(&window)?;
+    let update_lease = crate::updates::start_lease()?;
     let payload = window.app_handle().path().resource_dir().map_err(|e| e.to_string())?.join("mac-setup");
     let root = crate::local_workspace::data_root()?;
     let english_only = english_only.unwrap_or(false);
@@ -73,7 +74,11 @@ pub(crate) async fn install_mac_speech(window: tauri::WebviewWindow, multilingua
         if state.0 { return Err("Speech setup is already running.".into()); }
         *state = (true, None);
     }
-    let result = tauri::async_runtime::spawn_blocking(move || install(&payload, &root, multilingual, english_only))
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        // Setup reads resources inside oats.app until its last step.
+        let _lease = update_lease;
+        install(&payload, &root, multilingual, english_only)
+    })
         .await.map_err(|e| e.to_string()).and_then(|result| result);
     *INSTALL.lock().map_err(|e| e.to_string())? = (false, result.clone().err());
     result

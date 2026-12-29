@@ -198,7 +198,11 @@ test('install preflight keeps dialog modal and non-dismissible until failure, wi
       install: () => { installCalls++; return new Promise((_, fail) => { reject = fail; }); } } },
   }).UpdateDialog;
   let renderer;
-  await act(async () => { renderer = create(React.createElement(Component, { open: true, onOpenChange: x => closes.push(x), updateInfo: { ...available(), state: 'downloaded' }, onCheck: async () => {} })); });
+  const props = { open: true, onOpenChange: x => closes.push(x), updateInfo: { ...available(), state: 'downloaded' }, onCheck: async () => {} };
+  await act(async () => { renderer = create(React.createElement(Component, props)); });
+  assert.match(JSON.stringify(renderer.toJSON()), /ready to close oats/);
+  await act(async () => { renderer.update(React.createElement(Component, { ...props, updateInfo: { ...props.updateInfo, mac_restart: true } })); });
+  assert.match(JSON.stringify(renderer.toJSON()), /reopen automatically/);
   const install = () => renderer.root.findAllByType('button').find(node => node.children.includes('Install now'));
   await act(async () => { install().props.onClick(); install().props.onClick(); await flush(); });
   assert.equal(installCalls, 1); assert.equal(renderer.root.findByType(Dialog).props.modal, true);

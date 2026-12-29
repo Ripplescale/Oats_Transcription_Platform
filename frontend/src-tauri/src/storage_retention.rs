@@ -31,6 +31,11 @@ fn window_name(name: &str) -> bool {
 }
 
 pub fn worker_guard(job: &Path) -> Result<fs::File> {
+    if !cfg!(windows) { bail!("Window retention requires the Windows exclusive worker handle"); }
+    update_worker_guard(job)
+}
+
+fn update_worker_guard(job: &Path) -> Result<fs::File> {
     for ancestor in job.ancestors().filter(|p| !p.as_os_str().is_empty()) { regular(ancestor, true)?; }
     if !matches!(job.parent().and_then(Path::file_name).and_then(|s|s.to_str()), Some("jobs" | "speaker-jobs")) {
         bail!("Expected a direct worker job directory");
@@ -41,9 +46,24 @@ pub fn worker_guard(job: &Path) -> Result<fs::File> {
     options.read(true).write(true).create(true);
     #[cfg(windows)]
     { use std::os::windows::fs::OpenOptionsExt; options.share_mode(0); }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(0x100); // Darwin O_NOFOLLOW
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     bail!("Window retention requires the Windows exclusive worker handle");
     let mut file = options.open(path).context("Worker still owns its job; retention skipped")?;
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        extern "C" { fn flock(fd: i32, operation: i32) -> i32; }
+        // SAFETY: the file owns this descriptor. Match the Python worker's
+        // LOCK_EX | LOCK_NB. Keep the descriptor open through app replacement.
+        if unsafe { flock(file.as_raw_fd(), 2 | 4) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
     if file.metadata()?.len() == 0 {
         use std::io::Write;
         file.write_all(b"0")?;
@@ -55,6 +75,14 @@ pub fn worker_guard(job: &Path) -> Result<fs::File> {
 /// Guard every existing job, including a worker started outside this app.
 /// Caller excludes native launches while these handles are held.
 pub fn all_worker_guards(root: &Path) -> Result<Vec<fs::File>> {
+    collect_guards(root, worker_guard)
+}
+
+pub fn update_guards(root: &Path) -> Result<Vec<fs::File>> {
+    collect_guards(root, update_worker_guard)
+}
+
+fn collect_guards(root: &Path, reserve: fn(&Path) -> Result<fs::File>) -> Result<Vec<fs::File>> {
     let mut guards = Vec::new();
     for kind in ["jobs", "speaker-jobs"] {
         let parent = root.join(kind);
@@ -66,10 +94,31 @@ pub fn all_worker_guards(root: &Path) -> Result<Vec<fs::File>> {
             // Reserve even a not-yet-launched request's lock. Python opens it
             // before reading source audio, so it cannot race this maintenance.
             regular(&job.join("request.json"), false)?;
-            guards.push(worker_guard(&job)?);
+            guards.push(reserve(&job)?);
         }
     }
     Ok(guards)
+}
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+#[test]
+fn update_guards_exclude_active_workers_and_release_on_retry() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    for kind in ["jobs", "speaker-jobs"] {
+        let job = root.join(kind).join("finished");
+        fs::create_dir_all(&job).unwrap();
+        fs::write(job.join("request.json"), b"{}").unwrap();
+        let busy = update_worker_guard(&job).unwrap();
+        assert!(update_guards(&root).is_err());
+        drop(busy);
+        let held = update_guards(&root).unwrap();
+        assert!(update_worker_guard(&job).is_err());
+        drop(held);
+        assert!(update_guards(&root).is_ok());
+        #[cfg(target_os = "macos")]
+        assert!(worker_guard(&job).is_err());
+    }
 }
 
 /// Only derived windows from a durable complete checkpoint are candidates.

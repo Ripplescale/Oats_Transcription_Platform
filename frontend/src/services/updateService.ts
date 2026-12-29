@@ -6,6 +6,7 @@ export interface UpdateInfo {
   state: UpdateState;
   current_version: string;
   configured?: boolean;
+  mac_restart?: boolean;
   version?: string | null;
   notes?: string | null;
   published_at?: string | null;
@@ -98,7 +99,7 @@ export class UpdateService {
     try {
       await this.prepare();
       // Native code repeats busy checks under its recording-start lock.
-      // The Windows installer can exit oats; no JS relaunch is used.
+      // Native code handles Windows installer exit and Mac relaunch.
       const result = await this.call<UpdateInfo>('updates_install', { version });
       if (result) {
         this.accept(result);

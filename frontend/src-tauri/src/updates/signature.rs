@@ -14,7 +14,7 @@ pub fn decode_public_key(key: &str) -> Result<minisign_verify::PublicKey, String
         .map_err(|_| "The build's updater public key is invalid.".into())
 }
 
-pub fn verify(bytes: &[u8], signature: &str, key: &str, version: &str) -> Result<(), String> {
+pub fn verify(bytes: &[u8], signature: &str, key: &str, version: &str) -> Result<String, String> {
     if signature.len() > 16_384 {
         return Err("The update signature is invalid.".into());
     }
@@ -31,7 +31,8 @@ pub fn verify(bytes: &[u8], signature: &str, key: &str, version: &str) -> Result
         })?;
     // The global Minisign signature authenticates this comment. Check it only
     // after verification so unsigned feed metadata cannot relabel an old binary.
-    super::policy::signed_version_matches(signature.trusted_comment(), version)
+    super::policy::signed_version_matches(signature.trusted_comment(), version)?;
+    Ok(signature.trusted_comment().to_owned())
 }
 
 #[cfg(test)]
