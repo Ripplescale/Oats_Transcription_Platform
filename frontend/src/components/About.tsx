@@ -16,7 +16,7 @@ export function About() {
       <p className="flex items-center gap-3"><Languages size={17} className="text-[var(--xx-accent)]" />Trelis, Nemotron and IndicConformer serve the selected recording language.</p>
       <p className="flex items-center gap-3"><Headphones size={17} className="text-[var(--xx-accent)]" />Listen, correct, and keep your own notes.</p>
     </div>
-    <p className="border-t border-[var(--xx-border)] pt-4 text-xs leading-6 text-[var(--xx-muted)]">Version {version} · Local Windows workspace<br />You choose when to send an exported transcript to Claude.</p>
+    <p className="border-t border-[var(--xx-border)] pt-4 text-xs leading-6 text-[var(--xx-muted)]">Version {version} · Local {process.env.NEXT_PUBLIC_OATS_MAC === '1' ? 'Mac' : 'Windows'} workspace<br />You choose when to send an exported transcript to Claude.</p>
     <button type="button" className="xx-button-secondary mt-4 text-sm" onClick={() => { showUpdateDialog(); void checkForUpdates(true); }}>Check for updates</button>
     <p className="mt-2 text-xs leading-5 text-[var(--xx-muted)]">{updateInfo?.state === 'unconfigured' ? 'In-app updates are not configured in this build.' : 'oats notifies you first. Download and install only when you choose.'}</p>
   </div>;

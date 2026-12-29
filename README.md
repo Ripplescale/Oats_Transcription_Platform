@@ -128,7 +128,9 @@ Once setup is complete, recording and speech recognition can run without interne
 
 ### Already installed?
 
-Use the app's update notification or **About → Check for updates**. Update checks run automatically; you choose when to download and install. The smaller app update reuses prepared speech models and keeps local work. Fully quit other oats copies before installing an update.
+Use the app's update notification or **About → Check for updates**. You choose when to download and install. Updates keep your speech models and local work. Quit any other copies of oats first.
+
+On Mac 0.9.4 or earlier, install the [first Mac release with in-app updates](docs/MACOS.md#update-oats) from its disk image once it's available. Future updates can run directly from oats.
 
 If a download is interrupted, reopen setup and choose the same download folder. If a meeting says **Transcription needs attention**, update oats, open **Tools → Transcription & versions**, and retry the saved audio. [Setup and repair help](docs/COMPLETE_SETUP.md#if-transcription-says-needs-attention).
 

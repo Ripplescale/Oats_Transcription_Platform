@@ -7,6 +7,33 @@ const ASSET_PREFIX: &str =
     "https://github.com/Ripplescale/Oats_Transcription_Platform/releases/download/";
 const LEGACY_ASSET_PREFIX: &str =
     "https://github.com/Ripplescale/Hinglish-Transcription-Platform/releases/download/";
+pub const MAC_ARCHIVE: &str = "Oats-arm64.app.tar.gz";
+
+pub fn approved_mac_asset(address: &str, version: &str) -> bool {
+    let mut parts = version.split('.');
+    (0..3).all(|_| parts.next().is_some_and(|part| {
+        !part.is_empty() && (part == "0" || !part.starts_with('0'))
+            && part.bytes().all(|b| b.is_ascii_digit())
+    })) && parts.next().is_none()
+        && address == format!("{ASSET_PREFIX}v{version}/{MAC_ARCHIVE}")
+}
+
+pub fn installed_mac_app(exe: &std::path::Path, home: &std::path::Path) -> bool {
+    let Some(bundle) = exe.ancestors().nth(3) else { return false; };
+    let Some(parent) = bundle.parent() else { return false; };
+    bundle.extension().is_some_and(|ext| ext == "app")
+        && exe.parent().is_some_and(|p| p == bundle.join("Contents/MacOS"))
+        && (parent == std::path::Path::new("/Applications") || parent == home.join("Applications"))
+}
+
+pub fn mac_signature_matches(comment: &str, bytes: &[u8]) -> Result<(), String> {
+    let mut names = comment.split('\t').filter_map(|f| f.strip_prefix("file:"));
+    if names.next() != Some(MAC_ARCHIVE) || names.next().is_some() || !bytes.starts_with(&[0x1f, 0x8b, 8]) {
+        return Err("This update is not a signed Apple silicon app archive.".into());
+    }
+    Ok(())
+}
+
 pub fn approved_asset(address: &str, version: &str) -> bool {
     let Some(rest) = address.strip_prefix(ASSET_PREFIX).or_else(|| address.strip_prefix(LEGACY_ASSET_PREFIX)) else {
         return false;
@@ -160,6 +187,35 @@ pub fn download_size(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mac_updates_require_the_exact_version_platform_and_authenticated_archive_name() {
+        let url = format!("{ASSET_PREFIX}v0.9.6/{MAC_ARCHIVE}");
+        assert!(approved_mac_asset(&url, "0.9.6"));
+        assert!(!approved_asset(&url, "0.9.6"));
+        assert!(!approved_mac_asset(&url, "0.9.7"));
+        for bad in [url.replace("arm64", "x64"), url.replace("Ripplescale", "other"),
+                    url.replace(".app.tar.gz", ".dmg"), format!("{url}?other"),
+                    url.replace(MAC_ARCHIVE, "oats_0.9.6_x64-setup.exe")] {
+            assert!(!approved_mac_asset(&bad, "0.9.6"));
+        }
+        let gzip = &[31, 139, 8];
+        let comment = format!("timestamp:1\tfile:{MAC_ARCHIVE}\tversion:0.9.6");
+        assert!(mac_signature_matches(&comment, gzip).is_ok());
+        assert!(mac_signature_matches(&comment, b"MZ").is_err());
+        assert!(mac_signature_matches("file:Oats-Setup.exe", gzip).is_err());
+        assert!(mac_signature_matches(&format!("{comment}\tfile:{MAC_ARCHIVE}"), gzip).is_err());
+    }
+    #[test]
+    fn mac_installs_only_replace_a_local_app_in_applications() {
+        use std::path::Path;
+        let home = Path::new("/Users/test");
+        let allowed = |exe: &str| installed_mac_app(Path::new(exe), home);
+        assert!(allowed("/Applications/oats.app/Contents/MacOS/xx"));
+        assert!(allowed("/Users/test/Applications/oats.app/Contents/MacOS/xx"));
+        assert!(!allowed("/Volumes/oats/oats.app/Contents/MacOS/xx"));
+        assert!(!allowed("/private/var/AppTranslocation/test/d/oats.app/Contents/MacOS/xx"));
+        assert!(!allowed("/Applications/xx"));
+    }
     #[test]
     fn retained_dictation_text_requires_dismissal_even_after_copy() {
         for phase in ["ready", "error"] {

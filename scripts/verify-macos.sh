@@ -22,6 +22,22 @@ for key in NSMicrophoneUsageDescription NSAudioCaptureUsageDescription; do
   /usr/libexec/PlistBuddy -c "Print :$key" "$plist"
 done
 lipo "$app/Contents/MacOS/$exe" -verify_arch "$arch"
+if [[ -n "${OATS_EXPECTED_MAC_VERSION:-}" ]]; then
+  # Package the actual app from the mounted image. Tauri strips the top-level
+  # oats.app directory when swapping the bundle. Exclude AppleDouble metadata.
+  LC_ALL=C grep -aFq "${OATS_UPDATER_PUBLIC_KEY:?}" "$app/Contents/MacOS/$exe"
+  archive="$(dirname "$image")/Oats-arm64.app.tar.gz"
+  COPYFILE_DISABLE=1 tar -czf "$archive" -C "$stage" oats.app
+  mkdir "$stage/update"
+  tar -xzf "$archive" -C "$stage/update"
+  codesign --verify --deep --strict "$stage/update/oats.app"
+  diff -qr "$app" "$stage/update/oats.app"
+  test -x "$stage/update/oats.app/Contents/MacOS/$exe"
+  # Run the launch and speech checks on the restored copy as well as checking
+  # its bytes against the app from the disk image.
+  app="$stage/update/oats.app"
+  echo "Verified the embedded updater key and the Apple silicon update archive."
+fi
 "$app/Contents/MacOS/ffmpeg" -version > "$stage/ffmpeg.txt"
 head -n 1 "$stage/ffmpeg.txt"
 mkdir "$stage/data"

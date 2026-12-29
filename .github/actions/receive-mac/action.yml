@@ -2,7 +2,7 @@ name: Receive the verified Apple silicon build
 description: Check the disk image from this workflow run before signing or publishing
 inputs:
   digest:
-    description: SHA-256 reported by the Mac job
+    description: SHA-256 of both checksums reported by the Mac job
     required: true
 runs:
   using: composite

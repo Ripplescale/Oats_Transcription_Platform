@@ -38,6 +38,9 @@ mod capture_removal;
 pub mod source_archive;
 #[path = "../../src/storage_retention.rs"]
 pub mod storage_retention;
+#[cfg(test)]
+#[path = "../../src/updates/policy.rs"]
+mod update_policy;
 
 #[cfg(test)]
 #[path = "../../src/bundled_asr_runtime.rs"]

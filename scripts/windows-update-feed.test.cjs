@@ -34,6 +34,28 @@ function fixture() {
   fs.writeFileSync(notes, 'Synthetic signed release. हिंदी');
   return { dir, installer, filename, key, notes, ...values };
 }
+test('Mac feed binds a signed Apple silicon archive to its file, version and repository', () => {
+  const { macFeed, ARCHIVE } = require('./mac-release.cjs');
+  const dir = temporary();
+  const archive = path.join(dir, ARCHIVE);
+  const bytes = Buffer.from([31, 139, 8, 1]);
+  fs.writeFileSync(archive, bytes);
+  const valid = signed(bytes, '0.8.3', 'ED', 'timestamp:1\tfile:' + ARCHIVE + '\tversion:0.8.3');
+  fs.writeFileSync(archive + '.sig', valid.signature);
+  const feed = (key = valid.publicKey, version = '0.8.3') => macFeed(dir, version, key, 'notes', new Date().toISOString());
+  assert.deepEqual(feed().platforms, { 'darwin-aarch64': {
+    url: 'https://github.com/Ripplescale/Oats_Transcription_Platform/releases/download/v0.8.3/Oats-arm64.app.tar.gz',
+    signature: valid.signature,
+  } });
+  assert.throws(() => feed(valid.publicKey, '0.8.4'), /exact release version/);
+  fs.writeFileSync(archive, Buffer.from([31, 139, 8, 2]));
+  assert.throws(() => feed(), /verification/);
+  fs.writeFileSync(archive, bytes);
+  const other = signed(bytes);
+  fs.writeFileSync(archive + '.sig', other.signature);
+  assert.throws(() => feed(other.publicKey), /Oats-arm64/);
+  assert.throws(() => verifySignedInstaller(bytes, valid.signature, valid.publicKey, '0.8.3'), /Windows/);
+});
 test('creates a verified Windows feed and refuses replacing release metadata', () => {
   const f = fixture();
   const summary = createFeed('0.8.3', f.filename, f.key, f.notes, f.dir);

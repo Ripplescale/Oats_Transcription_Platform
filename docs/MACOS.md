@@ -10,9 +10,17 @@ Use an Apple silicon Mac (M1 or newer) with macOS 15 or later. Check **Apple men
 
 This preview is ad hoc signed and lacks Apple Developer ID signing and notarization. macOS or workplace policy may block the app or its login helper. Keep system protections enabled.
 
-For an optional integrity check, download [MAC-SHA256SUMS.txt](https://github.com/Ripplescale/Oats_Transcription_Platform/releases/latest/download/MAC-SHA256SUMS.txt) into the same folder as the disk image. Run `shasum -a 256 -c MAC-SHA256SUMS.txt` in that folder. [MAC-SOURCE-COMMIT.txt](https://github.com/Ripplescale/Oats_Transcription_Platform/releases/latest/download/MAC-SOURCE-COMMIT.txt) identifies the source used to build the image.
+For an optional integrity check, download [MAC-SHA256SUMS.txt](https://github.com/Ripplescale/Oats_Transcription_Platform/releases/latest/download/MAC-SHA256SUMS.txt) into the same folder as the disk image. Run `grep '  Oats-arm64.dmg$' MAC-SHA256SUMS.txt | shasum -a 256 -c -` in that folder. [MAC-SOURCE-COMMIT.txt](https://github.com/Ripplescale/Oats_Transcription_Platform/releases/latest/download/MAC-SOURCE-COMMIT.txt) identifies the source used to build the image.
 
-To update an existing Mac installation, repeat the steps above with the latest disk image. Oats keeps your notes, recordings and speech setup in your data folder. The in-app updater currently runs on Windows.
+## Update Oats
+
+**On 0.9.4 or earlier?** Once the first release with Mac updates is available, follow steps 1 and 2 above one more time. Choose **Replace** when prompted. You can keep your existing speech setup, notes and recordings.
+
+After that, start Oats from **Applications**. Oats automatically checks for updates when it opens and periodically while it runs. You can also use **About → Check for updates**.
+
+1. Choose **View update** and **Download update**, or choose **Later**.
+2. Finish recording, dictation or speech setup and save your work. Choose **Install now**. Oats verifies the signed update, replaces the app and reopens.
+3. If macOS asks, review your microphone, system audio and Login Items permissions. If your organization restricts updates, ask your administrator for help.
 
 ## Switch between Hinglish and Tamil during a call
 

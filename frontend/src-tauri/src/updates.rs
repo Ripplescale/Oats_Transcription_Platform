@@ -11,7 +11,12 @@ use std::{
 use tauri::{Emitter, Manager};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
-const ENDPOINT: &str = "https://github.com/Ripplescale/Oats_Transcription_Platform/releases/latest/download/latest.json";
+const MAC: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+const ENDPOINT: &str = if MAC {
+    "https://github.com/Ripplescale/Oats_Transcription_Platform/releases/latest/download/mac-latest.json"
+} else {
+    "https://github.com/Ripplescale/Oats_Transcription_Platform/releases/latest/download/latest.json"
+};
 const MAX_DOWNLOAD: u64 = 512 * 1024 * 1024;
 static HANDOFF: Lazy<policy::HandoffGate> = Lazy::new(policy::HandoffGate::default);
 
@@ -22,8 +27,8 @@ pub(crate) fn start_lease() -> Result<policy::StartLease, String> {
 }
 
 fn public_key() -> Result<&'static str, String> {
-    if !cfg!(windows) {
-        return Err("In-app installation is available for the Windows release.".into());
+    if !cfg!(all(windows, target_arch = "x86_64")) && !MAC {
+        return Err("In-app updates support Windows x64 and Apple silicon.".into());
     }
     let key = option_env!("OATS_UPDATER_PUBLIC_KEY")
         .map(str::trim)
@@ -33,7 +38,14 @@ fn public_key() -> Result<&'static str, String> {
     Ok(key)
 }
 fn verify_signature(bytes: &[u8], signature: &str, version: &str) -> Result<(), String> {
-    signature::verify(bytes, signature, public_key()?, version)
+    let comment = signature::verify(bytes, signature, public_key()?, version)?;
+    if MAC {
+        policy::mac_signature_matches(&comment, bytes)
+    } else if bytes.starts_with(b"MZ") {
+        Ok(())
+    } else {
+        Err("This update is not a Windows installer.".into())
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -41,6 +53,7 @@ pub struct Snapshot {
     state: String,
     current_version: String,
     configured: bool,
+    mac_restart: bool,
     version: Option<String>,
     notes: Option<String>,
     published_at: Option<String>,
@@ -97,6 +110,7 @@ pub fn init(app: &tauri::AppHandle) {
                 .into(),
                 current_version: app.package_info().version.to_string(),
                 configured: configuration.is_ok(),
+                mac_restart: MAC,
                 version: None,
                 notes: None,
                 published_at: None,
@@ -126,7 +140,11 @@ fn allowed(window: &tauri::WebviewWindow) -> Result<(), String> {
     }
 }
 fn asset_allowed(update: &Update) -> bool {
-    policy::approved_asset(update.download_url.as_str(), &update.version)
+    if MAC {
+        policy::approved_mac_asset(update.download_url.as_str(), &update.version)
+    } else {
+        policy::approved_asset(update.download_url.as_str(), &update.version)
+    }
 }
 
 #[tauri::command]
@@ -188,7 +206,7 @@ pub async fn updates_check(
         if let Some(update) = &candidate {
             if !asset_allowed(update) || update.signature.is_empty() {
                 return Err(
-                    "The release does not contain an approved signed Windows installer.".into(),
+                    "The release does not contain an approved signed update for this device.".into(),
                 );
             }
         }
@@ -358,8 +376,16 @@ pub async fn updates_install(
     let result = tokio::task::spawn_blocking(move || {
         let _operation = operation;
         // Reservation precedes the checks and stays held until install returns
-        // with an error or Windows exits. Racing starts cannot cross this point.
+        // with an error or the app exits. Racing starts cannot cross this point.
         let _handoff = HANDOFF.install()?;
+        #[cfg(target_os = "macos")]
+        {
+            let exe = std::env::current_exe().map_err(|_| "Cannot locate the running app.")?;
+            let home = dirs::home_dir().ok_or("Cannot locate the home folder.")?;
+            if !policy::installed_mac_app(&exe, &home) {
+                return Err("Move oats to Applications and open it there before installing updates.".to_owned());
+            }
+        }
         let _capture = crate::audio::recording_commands::CAPTURE_START_LOCK
             .try_lock()
             .map_err(|_| {
@@ -372,21 +398,36 @@ pub async fn updates_install(
             local_jobs: crate::local_transcription::update_work_active()?,
             pending_dictation: crate::dictation::has_pending_result(&install_app)?,
         })?;
+        let root = crate::local_workspace::data_root()?;
         let _external_workers =
-            crate::storage_retention::all_worker_guards(&crate::local_workspace::data_root()?)
+            crate::storage_retention::update_guards(&root)
                 .map_err(|_| {
                     "Local speech work still owns saved audio. Install after it finishes."
                 })?;
         verify_signature(&bytes, &candidate.signature, &candidate.version)?;
         crate::local_workspace::preserve_data_root()?;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let _startup = crate::local_transcription::mac_trelis::startup_change()?;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let _pause = crate::local_transcription::mac_trelis::pause(&root);
         install_app.state::<Service>().change(&install_app, |s| {
             s.status.state = "installing".into();
             s.status.blocked_reason = None;
             s.status.error = None;
         })?;
         candidate.install(bytes.as_slice()).map_err(|_| {
-            "The installer could not start. Your downloaded update is still available.".to_owned()
-        })
+            if MAC {
+                "Could not replace oats. Check disk space and permission to update Applications, then try again.".to_owned()
+            } else {
+                "The installer could not start. Your downloaded update is still available.".to_owned()
+            }
+        })?;
+        // On Mac install returns after the bundle swap. Restart from the
+        // blocking thread so Exit cleanup runs while starts remain excluded.
+        #[cfg(target_os = "macos")]
+        install_app.restart();
+        #[cfg(not(target_os = "macos"))]
+        Ok(())
     })
     .await
     .unwrap_or_else(|_| {

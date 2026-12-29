@@ -6,9 +6,9 @@ on:
         type: boolean
         required: true
     outputs:
-      dmg_sha256:
-        description: SHA-256 of the tested Apple silicon disk image
-        value: ${{ jobs.package.outputs.dmg_sha256 }}
+      package_sha256:
+        description: SHA-256 of the disk image and updater checksum list
+        value: ${{ jobs.package.outputs.package_sha256 }}
   workflow_dispatch:
   push:
     branches: [codex/oats-mac-low-memory, codex/mac-live-language-parity, codex/mac-main-integration]
@@ -133,7 +133,7 @@ jobs:
           bash scripts/check-macos-speech.sh "$RUNNER_TEMP/Oats test" "$RUNNER_TEMP/test.wav"
   package:
     outputs:
-      dmg_sha256: ${{ steps.mac_metadata.outputs.dmg_sha256 }}
+      package_sha256: ${{ steps.mac_metadata.outputs.package_sha256 }}
     strategy:
       fail-fast: false
       matrix:
@@ -156,6 +156,8 @@ jobs:
           node-version: '22'
       - name: Check the release version before building
         if: inputs.for_release
+        env:
+          OATS_UPDATER_PUBLIC_KEY: ${{ vars.OATS_UPDATER_PUBLIC_KEY }}
         run: node scripts/mac-release.cjs version
       - name: Prepare native toolchain
         run: |
@@ -183,14 +185,14 @@ jobs:
         run: bash scripts/prepare-macos.sh --check
       - name: Test recording workflow
         working-directory: frontend
-        run: node --test tests/lib/local-transcription-workflow.test.cjs tests/lib/transcript-workspace.test.cjs tests/components/trelis-startup.test.cjs tests/components/mac-speech-setup.test.cjs
+        run: node --test tests/lib/updates.test.cjs tests/lib/local-transcription-workflow.test.cjs tests/lib/transcript-workspace.test.cjs tests/components/trelis-startup.test.cjs tests/components/mac-speech-setup.test.cjs
       # A single arm64 runner can verify capture, setup and live speech directly
       # from the DMG without queuing two more Macs or downloading models twice.
       - name: Check native capture and live language decisions on the preview Mac
         if: matrix.arch == 'arm64'
         run: |
           export TMPDIR="$(cd "$TMPDIR" && pwd -P)"
-          cargo test --locked --manifest-path frontend/src-tauri/capture-core-tests/Cargo.toml --lib -- tap_packets recording_state durable_capture transcription_profiles live_projection memory_policy english_preview_only_returns_drafts_until_stop observation mac_trelis bundled_asr_runtime
+          cargo test --locked --manifest-path frontend/src-tauri/capture-core-tests/Cargo.toml --lib -- tap_packets recording_state durable_capture transcription_profiles live_projection memory_policy english_preview_only_returns_drafts_until_stop observation mac_trelis bundled_asr_runtime update_policy update_guards
       - name: Build native application
         working-directory: frontend
         run: pnpm exec tauri build --bundles app,dmg -- --locked
@@ -218,14 +220,14 @@ jobs:
           shasum -a 256 *.dmg > SHA256SUMS
       - name: Verify the app and generated speech from the disk image
         run: bash scripts/verify-macos.sh "preview/Oats-${{ matrix.arch }}.dmg"
-      - name: Bind the tested disk image to this release
+      - name: Bind the tested disk image and app archive to this release
         id: mac_metadata
         if: inputs.for_release
         run: |
-          mv preview/SHA256SUMS preview/MAC-SHA256SUMS.txt
+          (cd preview && shasum -a 256 Oats-arm64.app.tar.gz >> SHA256SUMS && mv SHA256SUMS MAC-SHA256SUMS.txt)
           printf '%s\n' "$GITHUB_SHA" > preview/MAC-SOURCE-COMMIT.txt
           digest=$(node scripts/mac-release.cjs verify preview)
-          echo "dmg_sha256=$digest" >> "$GITHUB_OUTPUT"
+          echo "package_sha256=$digest" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: Oats-Mac-${{ matrix.arch }}

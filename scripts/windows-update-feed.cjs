@@ -38,6 +38,9 @@ function parsePublicKey(encoded) {
 }
 function verifySignedInstaller(installer, signature, publicKey, version) {
   requireThat(installer.length > 2 && installer.length <= MAX_INSTALLER && installer.subarray(0, 2).toString() === 'MZ', 'Expected the raw Windows NSIS installer.');
+  verifySignedBytes(installer, signature, publicKey, version);
+}
+function verifySignedBytes(installer, signature, publicKey, version) {
   const key = parsePublicKey(publicKey);
   const lines = base64(signature.trim()).toString('utf8').trimEnd().split(/\r?\n/);
   requireThat(lines.length === 4 && lines[0].startsWith('untrusted comment: ') && lines[2].startsWith('trusted comment: '), 'Invalid Minisign signature.');
@@ -54,6 +57,7 @@ function verifySignedInstaller(installer, signature, publicKey, version) {
   requireThat(crypto.verify(null, Buffer.concat([signed.subarray(10), Buffer.from(lines[2].slice(17))]), key.key, globalSignature), 'Signature comment verification failed.');
   const signedVersions = lines[2].slice(17).split('\t').filter((part) => part.startsWith('version:')).map((part) => part.slice(8));
   requireThat(signedVersions.length === 1 && signedVersions[0] === version, 'The signature must authenticate the exact release version. Use a Tauri CLI with --app-version support.');
+  return lines[2].slice(17);
 }
 function validateManifest(manifest, installerPath, publicKey) {
   const asset = versionName(manifest.version);
@@ -113,7 +117,7 @@ function prepareStage(root, version) {
   fs.copyFileSync(path.join(root, 'scripts', 'public-release-WINDOWS.txt'), path.join(nativeRoot, 'INSTALL-WINDOWS.txt'));
   requireThat(!fs.existsSync(path.join(nativeRoot, 'binaries', 'sttapp-local-install.json')), 'A workstation marker must never enter the release stage.');
 }
-module.exports = { REPOSITORY, DOWNLOAD_REPOSITORY, MAX_INSTALLER, versionName, parsePublicKey, verifySignedInstaller, validateManifest, createFeed, prepareStage };
+module.exports = { REPOSITORY, DOWNLOAD_REPOSITORY, MAX_INSTALLER, versionName, parsePublicKey, verifySignedBytes, verifySignedInstaller, validateManifest, createFeed, prepareStage };
 if (require.main === module) {
   try {
     const [command, ...args] = process.argv.slice(2);

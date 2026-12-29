@@ -71,7 +71,7 @@ jobs:
         if: github.event_name == 'push'
         uses: ./.github/actions/receive-mac
         with:
-          digest: ${{ needs.mac-release.outputs.dmg_sha256 }}
+          digest: ${{ needs.mac-release.outputs.package_sha256 }}
       - name: Provision public build dependencies
         run: |
           $ErrorActionPreference = 'Stop'
@@ -156,10 +156,18 @@ jobs:
             "$((Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $setupRoot $name)).Hash.ToLowerInvariant())  $name"
           }
           $checksums | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $setupRoot 'SETUP-SHA256SUMS.txt')
+      - name: Sign and verify the Mac update with the existing release signer
+        if: github.event_name == 'push'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.OATS_UPDATER_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.OATS_UPDATER_PRIVATE_KEY_PASSWORD }}
+          OATS_MAC_DIGEST: ${{ needs.mac-release.outputs.package_sha256 }}
+        run: |
+          ./scripts/sign-mac-update.ps1 -Cli 'C:\OatsBuild\source\frontend\node_modules\@tauri-apps\cli\tauri.js'
       - name: Publish the complete verified release
         env:
           GH_TOKEN: ${{ github.token }}
-          OATS_MAC_DIGEST: ${{ needs.mac-release.outputs.dmg_sha256 }}
+          OATS_MAC_DIGEST: ${{ needs.mac-release.outputs.package_sha256 }}
         run: |
           $ErrorActionPreference = 'Stop'
           function Confirm-UploadedRelease([string]$tag, [string[]]$paths) {
@@ -201,9 +209,9 @@ jobs:
             throw 'Windows and Mac must share the tagged source commit.'
           }
           $macRoot = Join-Path $env:RUNNER_TEMP 'oats-mac'
-          node scripts/mac-release.cjs receive $macRoot
+          node scripts/mac-release.cjs final $macRoot
           if ($LASTEXITCODE) { throw 'Mac build failed final verification.' }
-          $macFiles = @('Oats-arm64.dmg', 'MAC-SHA256SUMS.txt', 'MAC-SOURCE-COMMIT.txt') | ForEach-Object { Join-Path $macRoot $_ }
+          $macFiles = @('Oats-arm64.dmg', 'MAC-SHA256SUMS.txt', 'MAC-SOURCE-COMMIT.txt', 'Oats-arm64.app.tar.gz', 'Oats-arm64.app.tar.gz.sig', 'mac-latest.json') | ForEach-Object { Join-Path $macRoot $_ }
           $files += $extras + $setup + $macFiles
           $releaseNotes = Join-Path $env:RUNNER_TEMP 'desktop-release.md'
           $download = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:RELEASE_TAG"

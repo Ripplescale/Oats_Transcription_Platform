@@ -4,12 +4,12 @@
 
 1. Choose a version higher than the latest public version. Update `frontend/package.json`, `frontend/src-tauri/tauri.conf.json`, `frontend/src-tauri/Cargo.toml` and the workspace Cargo lockfile together. Commit `docs/releases/X.Y.Z.md` with the changes.
 2. Merge the reviewed changes into main and push the matching stable `vX.Y.Z` tag. Let GitHub Actions create the release. Creating a public release by hand first prevents the workflow from safely publishing it.
-3. Check **Actions → Publish oats for Windows and Apple silicon**. It builds the Apple silicon preview first and tests the app inside the disk image, including speech setup. Windows checks the Mac source commit and image hash, builds and signs the Windows installer and setup, then verifies the combined GitHub draft before promoting it to latest.
-4. Check the [Windows setup](https://github.com/Ripplescale/Oats_Transcription_Platform/releases/latest/download/Oats-Setup.exe), [Mac disk image](https://github.com/Ripplescale/Oats_Transcription_Platform/releases/latest/download/Oats-arm64.dmg) and [Windows feed](https://github.com/Ripplescale/Oats_Transcription_Platform/releases/latest/download/latest.json). All three links follow the latest stable release.
+3. Check **Actions → Publish oats for Windows and Apple silicon**. It packages the Mac updater from the disk image, compares both copies and tests the restored app. Windows verifies both hashes and the commit, signs the Mac archive and Windows installers, then verifies the combined GitHub draft before promoting it to latest.
+4. Check the [Windows setup](https://github.com/Ripplescale/Oats_Transcription_Platform/releases/latest/download/Oats-Setup.exe), [Mac disk image](https://github.com/Ripplescale/Oats_Transcription_Platform/releases/latest/download/Oats-arm64.dmg) and the update feeds. The Windows feed uses `latest.json`. The first release with Mac updates also publishes `mac-latest.json` for `darwin-aarch64`. Confirm both announce the same version.
 
 If a build or validation fails, the previous public downloads remain available. Review any partial draft before retrying. The publisher refuses to replace an existing release. Use **Actions → Check Windows and Mac release packaging** for a read-only rehearsal without signing or publishing. The manual action on the publishing workflow is reserved for the historical 0.9.2 setup repair.
 
-Windows users receive the usual in-app update notification. Mac users download the new [Apple silicon preview](MACOS.md) and replace the app in Applications. Mac images use ad hoc signing and lack Apple notarization. Ordinary branch pushes never publish an update.
+Both platforms notify users before downloading. Mac 0.9.4 and earlier need [one manual upgrade](MACOS.md#update-oats). The Mac job embeds the public key only. The Windows signer binds the version and filename to `Oats-arm64.app.tar.gz`. The rehearsal uses a disposable signing key. Mac images still use ad hoc signing and lack Apple notarization. Ordinary branch pushes never publish an update.
 
 ## Signed Windows updates
 
