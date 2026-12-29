@@ -62,6 +62,22 @@ def registry_sha256():
     return hashlib.sha256(data).hexdigest()
 
 
+def check_reusable_payload(manifest):
+    """Keep the payload's own registry hash. The signed app supplies live settings."""
+    current = registry_sha256()
+    packaged = manifest.get("speech_registry_sha256")
+    # The 0.9.5 worker adds only Nemotron prompts and a one-second profile.
+    # Pin both versions and the original payload. Model changes need a new build.
+    live_settings_only = (
+        manifest.get("payload_id") == "907f355c7f1179c7c91e"
+        and manifest.get("payload_manifest_sha256") == "91f2fef23c7af13fd79e6697866e7a61e2dbbd2a2678650bf06e3e0c4f3dd74e"
+        and packaged == "94c24a9a37b62f8db124da01535b5444f507c69568f382931587cbccef2c9123"
+        and current == "8e0cb3c758583e638d3bc55862ecbd561cb58b354e62606f2c96d11391145767"
+    )
+    if manifest.get("sherpa_python") != SHERPA_PYTHON or (packaged != current and not live_settings_only):
+        raise ValueError("A multilingual setup needs fresh payload parts or a verified multilingual bundle")
+
+
 def safe_name(name):
     if not name or len(name) > 220 or "\\" in name:
         raise ValueError("Invalid package path: " + name)
@@ -519,9 +535,7 @@ def main():
         raise ValueError("Build output already exists; choose a new identity")
     if args.reuse_bundle:
         manifest = read(args.reuse_bundle)
-        if (manifest.get("speech_registry_sha256") != registry_sha256()
-                or manifest.get("sherpa_python") != SHERPA_PYTHON):
-            raise ValueError("A multilingual setup needs fresh payload parts or a verified multilingual bundle")
+        check_reusable_payload(manifest)
         manifest["payload_id"] = manifest.get("payload_id", manifest["id"])
         manifest["id"] = identity
         folder.mkdir(parents=True)

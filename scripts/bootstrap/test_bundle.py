@@ -17,6 +17,25 @@ import configure
 
 
 class BundleTests(unittest.TestCase):
+    def test_published_windows_payload_matches_every_model_except_live_settings(self):
+        payload = builder.read(Path(__file__).with_name("windows-payload.json"))
+        builder.check_reusable_payload(payload)
+        if payload["speech_registry_sha256"] == builder.registry_sha256():
+            return
+        registry = builder.read(builder.REPO / "stt_lab/models.json")
+        model = next(m for m in registry["models"] if m["id"] == "nemotron")
+        self.assertEqual(model.pop("live_language_prompts"),
+                         {"english": "en-US", "hindi": "hi-IN", "hinglish": "auto"})
+        self.assertEqual(registry["application_profiles"]["nemotron"], [1, 20])
+        registry["application_profiles"]["nemotron"] = [20]
+        self.assertEqual(hashlib.sha256(builder.encoded(registry)).hexdigest(),
+                         payload["speech_registry_sha256"])
+        for field in ("payload_id", "payload_manifest_sha256", "speech_registry_sha256", "sherpa_python"):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                builder.check_reusable_payload({**payload, field: "changed"})
+        with patch.object(builder, "registry_sha256", return_value="0" * 64), self.assertRaises(ValueError):
+            builder.check_reusable_payload(payload)
+
     def signed_app_fixture(self, directory, version=None):
         node = os.environ.get("OATS_BOOTSTRAP_TEST_NODE") or shutil.which("node")
         if not node:
